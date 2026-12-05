@@ -67,12 +67,15 @@ struct PleParams {
     float table_scale;
 };
 struct GdnConvParams {
-    uint32_t n, dim, taps;
+    uint32_t n, dim, taps, snap_first;
 };
+// Recurrent snapshots kept per batch (as the CPU Session's kSnapshotSteps): the
+// states before each of its last tokens, so a rollback steps back over them.
+constexpr std::size_t kSnapshotSteps = 8;
 struct GdnStepParams {
     uint32_t n, qkv_dim, inner, heads, dim, k_off, v_off;
     float eps, q_scale;
-    uint32_t k_heads, sigmoid_gate;
+    uint32_t k_heads, sigmoid_gate, snap_first;
 };
 struct GateParams {
     uint32_t n, heads, head_dim;
@@ -216,10 +219,10 @@ struct MetalSession::Impl {
                   x_h = nil;       // Gemma 4
     id<MTLBuffer> conv_buf = nil;  // LFM2: [token][3 * embd] from in_proj
     id<MTLBuffer> qkv_buf = nil, qkv_conv = nil, z_buf = nil, alpha_buf = nil, beta_buf = nil, qgate = nil,
-                  agate = nil;      // Qwen3.5
-    std::size_t snap_position = 0;  // Qwen3.5: the position the snapshots belong to
-    bool snap_valid = false;
-    bool tiles_fit = false;  // every matrix has rows and columns in multiples of 64, as the tiled kernel needs
+                  agate = nil;   // Qwen3.5
+    std::size_t snap_first = 0;  // recurrent models: the position of snapshot slot 0
+    std::size_t snap_count = 0;  // and the slots held
+    bool tiles_fit = false;      // every matrix has rows and columns in multiples of 64, as the tiled kernel needs
 
     // The mapped files, wrapped without copying in windows of at most the
     // device's largest buffer (a shard can be larger), each tensor in one.
@@ -849,7 +852,7 @@ struct MetalSession::Impl {
                 ng_conv_in = make(kMaxBatch * residual * 4);
                 ng_ring = make(ring);
                 ng_ring_next = make(ring);
-                ng_ring_snap = make(ring);
+                ng_ring_snap = make(kSnapshotSteps * ring);
                 std::memset(ng_ring.contents, 0, ng_ring.length);
             }
         }
@@ -869,10 +872,10 @@ struct MetalSession::Impl {
                 const std::size_t state_bytes = std::size_t{c.ssm_v_heads} * c.ssm_state * c.ssm_state * 4;
                 const std::size_t ring_bytes = (c.ssm_conv - 1) * qkv_dim * 4;
                 layers[l].ssm_state = make(state_bytes);
-                layers[l].ssm_state_snap = make(state_bytes);
+                layers[l].ssm_state_snap = make(kSnapshotSteps * state_bytes);
                 layers[l].ssm_ring = make(ring_bytes);
                 layers[l].ssm_ring_next = make(ring_bytes);
-                layers[l].ssm_ring_snap = make(ring_bytes);
+                layers[l].ssm_ring_snap = make(kSnapshotSteps * ring_bytes);
                 std::memset(layers[l].ssm_state.contents, 0, state_bytes);
                 std::memset(layers[l].ssm_ring.contents, 0, ring_bytes);
             }
@@ -1230,7 +1233,8 @@ struct MetalSession::Impl {
                 enc, {Target{&g.ssm_alpha, heads, Act{alpha_buf, nil}}, Target{&g.ssm_beta, heads, Act{beta_buf, nil}}},
                 embd, normed_a, n, kStore, nil, 0, true);  // 16 rows: no tile
         checkpoint("matmul");
-        const GdnConvParams cp{static_cast<uint32_t>(n), static_cast<uint32_t>(qkv_dim), c.ssm_conv};
+        const uint32_t snap_from = static_cast<uint32_t>(n - std::min(n, kSnapshotSteps));
+        const GdnConvParams cp{static_cast<uint32_t>(n), static_cast<uint32_t>(qkv_dim), c.ssm_conv, snap_from};
         [enc setComputePipelineState:gdn_conv];
         set(enc, qkv_buf, 0);
         set(enc, g.ssm_conv_w, 1);
@@ -1244,7 +1248,7 @@ struct MetalSession::Impl {
         set(enc, g.ssm_ring_next, 2);
         set(enc, g.ssm_ring_snap, 3);
         bytes(enc, cp, 4);
-        [enc dispatchThreads:MTLSizeMake((c.ssm_conv - 1) * qkv_dim, 1, 1)
+        [enc dispatchThreads:MTLSizeMake((c.ssm_conv - 1) * qkv_dim * (1 + n - snap_from), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         const GdnStepParams sp{static_cast<uint32_t>(n),
                                static_cast<uint32_t>(qkv_dim),
@@ -1256,7 +1260,8 @@ struct MetalSession::Impl {
                                c.rms_epsilon,
                                1.0f / std::sqrt(static_cast<float>(dim)),
                                c.ssm_k_heads,
-                               c.ssm_sigmoid_gate ? 1u : 0u};
+                               c.ssm_sigmoid_gate ? 1u : 0u,
+                               snap_from};
         if (dim == 128) {
             // Columns in parallel: q/k normalised and the gates computed first, the scan, the gated norm.
             [enc setComputePipelineState:gdn_prep];
@@ -1805,15 +1810,16 @@ struct MetalSession::Impl {
         dispatch(n * residual);
         // The ring for the next batch and the snapshot from before the last token.
         const std::size_t keep = std::size_t{c.ngram_conv - 1} * c.ngram_size;
+        const uint32_t snap_from = static_cast<uint32_t>(n - std::min(n, kSnapshotSteps));
         const GdnConvParams rp{static_cast<uint32_t>(n), static_cast<uint32_t>(residual),
-                               static_cast<uint32_t>(keep + 1)};
+                               static_cast<uint32_t>(keep + 1), snap_from};
         [enc setComputePipelineState:gdn_ring];
         set(enc, ng_conv_in, 0);
         set(enc, ng_ring, 1);
         set(enc, ng_ring_next, 2);
         set(enc, ng_ring_snap, 3);
         bytes(enc, rp, 4);
-        dispatch(keep * residual);
+        dispatch(keep * residual * (1 + n - snap_from));
         checkpoint("ngram");
     }
 
@@ -2143,8 +2149,8 @@ struct MetalSession::Impl {
             if (ng_ring != nil) {
                 std::swap(ng_ring, ng_ring_next);
             }
-            snap_position = position + n - 1;
-            snap_valid = true;
+            snap_first = position + n - std::min(n, kSnapshotSteps);
+            snap_count = std::min(n, kSnapshotSteps);
         }
         position += n;
     }
@@ -2197,15 +2203,20 @@ void MetalSession::rollback(std::size_t position) {
     }
     const ModelConfig& c = impl_->model.config();
     if (c.has_recurrent() && position != impl_->position) {
-        // As on the CPU: step back one token from the snapshots, or start over.
-        const bool restore = impl_->snap_valid && impl_->snap_position == position;
+        // As on the CPU: step back to a snapshot from the latest batch, or start over.
+        const bool restore = position >= impl_->snap_first && position < impl_->snap_first + impl_->snap_count;
+        const std::size_t slot = restore ? position - impl_->snap_first : 0;
         for (auto& g : impl_->layers) {
             if (g.ssm_state == nil) {
                 continue;
             }
             if (restore) {
-                std::memcpy(g.ssm_state.contents, g.ssm_state_snap.contents, g.ssm_state.length);
-                std::memcpy(g.ssm_ring.contents, g.ssm_ring_snap.contents, g.ssm_ring.length);
+                std::memcpy(g.ssm_state.contents,
+                            static_cast<const std::byte*>(g.ssm_state_snap.contents) + slot * g.ssm_state.length,
+                            g.ssm_state.length);
+                std::memcpy(g.ssm_ring.contents,
+                            static_cast<const std::byte*>(g.ssm_ring_snap.contents) + slot * g.ssm_ring.length,
+                            g.ssm_ring.length);
             } else {
                 std::memset(g.ssm_state.contents, 0, g.ssm_state.length);
                 std::memset(g.ssm_ring.contents, 0, g.ssm_ring.length);
@@ -2213,12 +2224,14 @@ void MetalSession::rollback(std::size_t position) {
         }
         if (impl_->ng_ring != nil) {
             if (restore) {
-                std::memcpy(impl_->ng_ring.contents, impl_->ng_ring_snap.contents, impl_->ng_ring.length);
+                std::memcpy(impl_->ng_ring.contents,
+                            static_cast<const std::byte*>(impl_->ng_ring_snap.contents) + slot * impl_->ng_ring.length,
+                            impl_->ng_ring.length);
             } else {
                 std::memset(impl_->ng_ring.contents, 0, impl_->ng_ring.length);
             }
         }
-        impl_->snap_valid = false;
+        impl_->snap_count = 0;
         if (!restore) {
             position = 0;
         }

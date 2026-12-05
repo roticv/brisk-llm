@@ -887,7 +887,7 @@ void Session::reset_recurrent() {
         std::fill(ring.begin(), ring.end(), 0.0f);
     }
     std::fill(ngram_ring_.begin(), ngram_ring_.end(), 0.0f);
-    snapshot_.valid = false;
+    snapshot_.count = 0;
 }
 
 void Session::rollback(std::size_t position) {
@@ -896,15 +896,16 @@ void Session::rollback(std::size_t position) {
     }
     if (model_.config().has_recurrent() && position != position_) {
         // The recurrent layers' states absorb every token: they can step back to
-        // the snapshot taken before the latest batch's last token, or start over.
-        // Any other position becomes a restart; position() tells the caller.
-        if (snapshot_.valid && snapshot_.position == position) {
-            ssm_state_ = snapshot_.state;
-            ssm_ring_ = snapshot_.ring;
+        // a snapshot from before one of the latest batch's last tokens, or start
+        // over. Any other position becomes a restart; position() tells the caller.
+        if (position >= snapshot_.first && position < snapshot_.first + snapshot_.count) {
+            const std::size_t s = position - snapshot_.first;
+            ssm_state_ = snapshot_.state[s];
+            ssm_ring_ = snapshot_.ring[s];
             if (!ngram_ring_.empty()) {
-                ngram_ring_ = snapshot_.ngram_ring;
+                ngram_ring_ = snapshot_.ngram_ring[s];
             }
-            snapshot_.valid = false;
+            snapshot_.count = 0;  // the states after it are gone
         } else {
             reset_recurrent();
             position = 0;
@@ -958,24 +959,25 @@ void Session::forward_recurrent(std::size_t l, std::size_t n) {
             out[ch] = out[ch] / (1.0f + std::exp(-out[ch]));
         }
     });
-    // The snapshot: states as they are before the batch's last token.
-    if (snapshot_.state.size() != ssm_state_.size()) {
-        snapshot_.state.resize(ssm_state_.size());
-        snapshot_.ring.resize(ssm_ring_.size());
-    }
-    {
-        std::vector<float>& ring_before = snapshot_.ring[l];
+    // The snapshots: states as they are before each of the batch's last tokens (first_snapshot on).
+    const std::size_t first_snapshot = n - std::min(n, kSnapshotSteps);
+    snapshot_.state.resize(kSnapshotSteps);
+    snapshot_.ring.resize(kSnapshotSteps);
+    for (std::size_t t = first_snapshot; t < n; ++t) {
+        snapshot_.state[t - first_snapshot].resize(ssm_state_.size());
+        snapshot_.ring[t - first_snapshot].resize(ssm_ring_.size());
+        std::vector<float>& ring_before = snapshot_.ring[t - first_snapshot][l];
         ring_before.resize(ring.size());
-        for (std::size_t i = 0; i + 1 < taps; ++i) {  // the taps - 1 inputs before token n - 1
-            std::copy_n(input_row(static_cast<std::ptrdiff_t>(n) - 1 - static_cast<std::ptrdiff_t>(taps - 1) +
+        for (std::size_t i = 0; i + 1 < taps; ++i) {  // the taps - 1 inputs before token t
+            std::copy_n(input_row(static_cast<std::ptrdiff_t>(t) - static_cast<std::ptrdiff_t>(taps - 1) +
                                   static_cast<std::ptrdiff_t>(i)),
                         qkv_dim, ring_before.data() + i * qkv_dim);
         }
     }
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(dim));
     for (std::size_t t = 0; t < n; ++t) {
-        if (t + 1 == n) {
-            snapshot_.state[l] = state;
+        if (t >= first_snapshot) {
+            snapshot_.state[t - first_snapshot][l] = state;
         }
         pool_.run(heads, [&](std::size_t h) {
             const float* row = ssm_conv_out_.data() + t * qkv_dim;
@@ -1039,8 +1041,8 @@ void Session::forward_recurrent(std::size_t l, std::size_t n) {
                               static_cast<std::ptrdiff_t>(i)),
                     qkv_dim, ring.data() + i * qkv_dim);
     }
-    snapshot_.position = position_ + n - 1;
-    snapshot_.valid = true;
+    snapshot_.first = position_ + first_snapshot;
+    snapshot_.count = n - first_snapshot;
     multiply(layer.ssm_out, attended_.data(), n, projected_.data());
 }
 

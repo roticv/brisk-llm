@@ -1,6 +1,7 @@
 #include "speculative.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace brisk {
 
@@ -15,7 +16,13 @@ Token argmax(std::span<const float> logits) {
 // ---- ModelDrafter -----------------------------------------------------------
 
 ModelDrafter::ModelDrafter(const Model& model, std::size_t threads, std::size_t max_context)
-    : session_(model, threads, max_context) {}
+    : session_(model, threads, max_context) {
+    // Its guesses are evaluated one at a time and then rolled back together; a
+    // recurrent model keeps snapshots of the latest batch only.
+    if (model.config().has_recurrent()) {
+        throw std::runtime_error("a recurrent model (Qwen3.5, Qwen4) cannot be the draft model; --draft lookup works");
+    }
+}
 
 void ModelDrafter::observe(std::span<const Token> tokens) {
     // The draft model is kept exactly one token behind what was observed, so
@@ -39,6 +46,9 @@ std::vector<Token> ModelDrafter::draft(std::size_t count) {
         }
     }
     session_.rollback(base);  // the guesses are not part of the sequence until accepted
+    if (session_.position() != base) {
+        throw std::runtime_error("the draft model could not roll back its guesses");
+    }
     return guesses;
 }
 
@@ -107,6 +117,9 @@ std::vector<Token> Speculator::step() {
 
     // Keep only carry + accepted guesses in the cache; `next` becomes the new carry.
     target_.rollback(base + 1 + accepted);
+    if (target_.position() != base + 1 + accepted) {  // a recurrent model that could not step back
+        throw std::runtime_error("the model could not roll back the rejected guesses");
+    }
     drafter_.observe(settled);
     carry_ = next;
 

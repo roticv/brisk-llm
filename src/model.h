@@ -366,14 +366,17 @@ private:
     std::vector<std::vector<std::uint16_t>> conv_cache_;  // LFM2: per conv layer, b*x per position (the conv's state)
     std::vector<float> conv_;                             // [token][3 * embd]: the in_proj output
     // Qwen3.5 recurrent layers: per layer the delta-rule state (v heads x state x
-    // state) and the conv's last ssm_conv - 1 inputs; a snapshot of both from just
-    // before the last token of the latest batch, so one token can be stepped back.
+    // state) and the conv's last ssm_conv - 1 inputs; snapshots of both (and of
+    // Qwen4's n-gram ring) from before each of the latest batch's last
+    // kSnapshotSteps tokens, so a rollback can step back over them (a
+    // speculative round's rejected guesses).
     std::vector<std::vector<float>> ssm_state_, ssm_ring_;
+    static constexpr std::size_t kSnapshotSteps = 8;
     struct Snapshot {
-        std::size_t position = 0;  // the position the states belong to (tokens before it are absorbed)
-        bool valid = false;
-        std::vector<std::vector<float>> state, ring;
-        std::vector<float> ngram_ring;  // Qwen4: the n-gram conv's inputs
+        std::size_t first = 0;  // the position of snapshot 0 (the states before token `first`)
+        std::size_t count = 0;  // snapshots held, for positions first .. first + count - 1
+        std::vector<std::vector<std::vector<float>>> state, ring;  // [snapshot][layer]
+        std::vector<std::vector<float>> ngram_ring;                // [snapshot] (Qwen4: the n-gram conv's inputs)
     } snapshot_;
     std::vector<float> ssm_qkv_, ssm_z_, ssm_ab_, ssm_conv_out_, attention_gate_, query_gate_;
     void reset_recurrent();

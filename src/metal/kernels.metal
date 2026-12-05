@@ -294,6 +294,7 @@ kernel void shortconv(device const float* in [[buffer(0)]], device const float* 
 // last taps - 1 inputs.
 struct GdnConvParams {
     uint n, dim, taps;
+    uint snap_first;  // gdn_ring: snapshots of the ring before tokens snap_first .. n - 1
 };
 
 kernel void gdn_conv(device const float* in [[buffer(0)]], device const float* w [[buffer(1)]],
@@ -312,21 +313,26 @@ kernel void gdn_conv(device const float* in [[buffer(0)]], device const float* w
     out[i] = sum / (1.0f + exp(-sum));
 }
 
-// The ring after the batch (the last taps - 1 inputs) and the snapshot ring
-// from before the batch's last token, both written fresh (the old ring is read).
+// The ring after the batch (the last taps - 1 inputs) and the snapshot rings
+// from before each of tokens snap_first .. n - 1 (slot t - snap_first), all
+// written fresh (the old ring is read). Threads: ring size x (1 + snapshots).
 kernel void gdn_ring(device const float* in [[buffer(0)]], device const float* ring_old [[buffer(1)]],
                      device float* ring_new [[buffer(2)]], device float* ring_snap [[buffer(3)]],
                      constant GdnConvParams& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
-    const uint keep = p.taps - 1;
-    if (i >= keep * p.dim) {
+    const uint keep = p.taps - 1, size = keep * p.dim;
+    if (i >= size * (1 + p.n - p.snap_first)) {
         return;
     }
-    const uint r = i / p.dim, ch = i % p.dim;
+    const uint slot = i / size, e = i % size, r = e / p.dim, ch = e % p.dim;
     auto input = [&](int tt) -> float {
         return tt >= 0 ? in[uint(tt) * p.dim + ch] : ring_old[uint(tt + int(keep)) * p.dim + ch];
     };
-    ring_new[i] = input(int(p.n) - int(keep) + int(r));
-    ring_snap[i] = input(int(p.n) - 1 - int(keep) + int(r));
+    if (slot == 0) {
+        ring_new[e] = input(int(p.n) - int(keep) + int(r));
+    } else {
+        const uint t = p.snap_first + slot - 1;
+        ring_snap[(ulong)(slot - 1) * size + e] = input(int(t) - int(keep) + int(r));
+    }
 }
 
 // One threadgroup per head, dim threads (thread j owns value row j of the
@@ -339,6 +345,7 @@ struct GdnStepParams {
     float eps, q_scale;
     uint k_heads;       // value head h reads key head h % k_heads
     uint sigmoid_gate;  // the output gate is sigmoid(z) (Qwen4), else silu(z)
+    uint snap_first;    // the states before tokens snap_first .. n - 1 go to snapshot slots 0 ..
 };
 
 kernel void gdn_step(device const float* conv [[buffer(0)]], device const float* z [[buffer(1)]],
@@ -381,8 +388,8 @@ kernel void gdn_step(device const float* conv [[buffer(0)]], device const float*
         const float softplus = a > 20.0f ? a : log(1.0f + exp(a));
         const float decay = exp(softplus * A[h]);
         const float b = 1.0f / (1.0f + exp(-beta[t * p.heads + h]));
-        if (t + 1 == p.n) {
-            device float* Ss = snap + h * dim * dim;
+        if (t >= p.snap_first) {
+            device float* Ss = snap + ((ulong)(t - p.snap_first) * p.heads + h) * dim * dim;
             for (uint i = 0; i < dim; ++i) {
                 Ss[i * dim + j] = S[i * dim + j];
             }
@@ -469,8 +476,8 @@ kernel void gdn_scan(device const float* conv [[buffer(0)]], device const float*
         const float4 k = ((device const float4*)(row + p.k_off + kh * 128))[lane];
         const float v = row[p.v_off + h * 128 + j];
         const float g = decay[t * p.heads + h], b = beta[t * p.heads + h];
-        if (t + 1 == p.n) {
-            ((device float4*)(snap + (ulong)item * 128))[lane] = s;
+        if (t >= p.snap_first) {
+            ((device float4*)(snap + ((ulong)(t - p.snap_first) * p.heads * 128 + item) * 128))[lane] = s;
         }
         s *= g;
         const float d = (v - simd_sum(dot(s, k))) * b;

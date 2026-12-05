@@ -817,8 +817,9 @@ void Session::forward_ngram(std::size_t l, std::size_t n) {
             }
         });
     }
-    // The ring as it is before the batch's last token (the snapshot rollback
-    // steps back to), then after the batch: the `history` inputs before offset `end`.
+    // The ring as it is before each of the batch's last tokens (the snapshots a
+    // rollback steps back to, as forward_recurrent takes them), then after the
+    // batch: the `history` inputs before offset `end`.
     auto ring_ending = [&](std::ptrdiff_t end, std::vector<float>& out) {
         std::vector<float> rows(history * residual);
         for (std::size_t i = 0; i < history; ++i) {
@@ -827,7 +828,11 @@ void Session::forward_ngram(std::size_t l, std::size_t n) {
         }
         out.swap(rows);
     };
-    ring_ending(static_cast<std::ptrdiff_t>(n) - 1, snapshot_.ngram_ring);
+    const std::size_t first_snapshot = n - std::min(n, kSnapshotSteps);
+    snapshot_.ngram_ring.resize(kSnapshotSteps);
+    for (std::size_t t = first_snapshot; t < n; ++t) {
+        ring_ending(static_cast<std::ptrdiff_t>(t), snapshot_.ngram_ring[t - first_snapshot]);
+    }
     ring_ending(static_cast<std::ptrdiff_t>(n), ngram_ring_);
 }
 
