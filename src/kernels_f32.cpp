@@ -46,9 +46,13 @@ float dot_f32(const float* a, const float* b, std::size_t n) {
         acc2 = vmlaq_f32(acc2, vld1q_f32(a + i + 8), vld1q_f32(b + i + 8));
         acc3 = vmlaq_f32(acc3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
     }
-    for (; i + 4 <= n; i += 4) acc0 = vmlaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
+    for (; i + 4 <= n; i += 4) {
+        acc0 = vmlaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
+    }
     float sum = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
-    for (; i < n; ++i) sum += a[i] * b[i];
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
     return sum;
 }
 
@@ -61,8 +65,12 @@ void axpy_f32(float scale, const float* x, float* out, std::size_t n) {
         vst1q_f32(out + i + 8, vmlaq_f32(vld1q_f32(out + i + 8), s, vld1q_f32(x + i + 8)));
         vst1q_f32(out + i + 12, vmlaq_f32(vld1q_f32(out + i + 12), s, vld1q_f32(x + i + 12)));
     }
-    for (; i + 4 <= n; i += 4) vst1q_f32(out + i, vmlaq_f32(vld1q_f32(out + i), s, vld1q_f32(x + i)));
-    for (; i < n; ++i) out[i] += scale * x[i];
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(out + i, vmlaq_f32(vld1q_f32(out + i), s, vld1q_f32(x + i)));
+    }
+    for (; i < n; ++i) {
+        out[i] += scale * x[i];
+    }
 }
 
 void softmax_f32(std::span<float> x) {
@@ -70,9 +78,13 @@ void softmax_f32(std::span<float> x) {
     float* p = x.data();
     float32x4_t vmax = vdupq_n_f32(-INFINITY);
     std::size_t i = 0;
-    for (; i + 4 <= n; i += 4) vmax = vmaxq_f32(vmax, vld1q_f32(p + i));
+    for (; i + 4 <= n; i += 4) {
+        vmax = vmaxq_f32(vmax, vld1q_f32(p + i));
+    }
     float max = vmaxvq_f32(vmax);
-    for (; i < n; ++i) max = std::max(max, p[i]);
+    for (; i < n; ++i) {
+        max = std::max(max, p[i]);
+    }
 
     const float32x4_t vm = vdupq_n_f32(max);
     float32x4_t vsum = vdupq_n_f32(0.0f);
@@ -87,8 +99,12 @@ void softmax_f32(std::span<float> x) {
         sum += p[i];
     }
     const float scale = static_cast<float>(1.0 / sum);
-    for (i = 0; i + 4 <= n; i += 4) vst1q_f32(p + i, vmulq_n_f32(vld1q_f32(p + i), scale));
-    for (; i < n; ++i) p[i] *= scale;
+    for (i = 0; i + 4 <= n; i += 4) {
+        vst1q_f32(p + i, vmulq_n_f32(vld1q_f32(p + i), scale));
+    }
+    for (; i < n; ++i) {
+        p[i] *= scale;
+    }
 }
 
 namespace {
@@ -96,21 +112,28 @@ namespace {
 // 4 queries x 4 keys: 16 vector accumulators, each reduced once at the end.
 inline float32x4_t load_half4(const std::uint16_t* p) { return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p))); }
 
-inline void score_block_4x4(const float* const q[4], const std::uint16_t* const k[4], std::size_t dim, float scale, float* out[4],
-                            std::size_t nq, std::size_t np) {
+inline void score_block_4x4(const float* const q[4], const std::uint16_t* const k[4], std::size_t dim, float scale,
+                            float* out[4], std::size_t nq, std::size_t np) {
     float32x4_t acc[4][4];
     for (int i = 0; i < 4; ++i) {
-        for (int j = 0; j < 4; ++j) acc[i][j] = vdupq_n_f32(0.0f);
+        for (int j = 0; j < 4; ++j) {
+            acc[i][j] = vdupq_n_f32(0.0f);
+        }
     }
     for (std::size_t d = 0; d < dim; d += 4) {
-        const float32x4_t kv[4] = {load_half4(k[0] + d), load_half4(k[1] + d), load_half4(k[2] + d), load_half4(k[3] + d)};
+        const float32x4_t kv[4] = {load_half4(k[0] + d), load_half4(k[1] + d), load_half4(k[2] + d),
+                                   load_half4(k[3] + d)};
         for (int i = 0; i < 4; ++i) {
             const float32x4_t qv = vld1q_f32(q[i] + d);
-            for (int j = 0; j < 4; ++j) acc[i][j] = vmlaq_f32(acc[i][j], qv, kv[j]);
+            for (int j = 0; j < 4; ++j) {
+                acc[i][j] = vmlaq_f32(acc[i][j], qv, kv[j]);
+            }
         }
     }
     for (std::size_t i = 0; i < nq; ++i) {
-        for (std::size_t j = 0; j < np; ++j) out[i][j] = vaddvq_f32(acc[i][j]) * scale;
+        for (std::size_t j = 0; j < np; ++j) {
+            out[i][j] = vaddvq_f32(acc[i][j]) * scale;
+        }
     }
 }
 
@@ -118,18 +141,26 @@ inline void score_block_4x4(const float* const q[4], const std::uint16_t* const 
 
 void store_f16(const float* x, std::uint16_t* out, std::size_t n) {
     std::size_t i = 0;
-    for (; i + 4 <= n; i += 4) vst1_u16(out + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(x + i))));
-    for (; i < n; ++i) out[i] = float_to_half(x[i]);
+    for (; i + 4 <= n; i += 4) {
+        vst1_u16(out + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(x + i))));
+    }
+    for (; i < n; ++i) {
+        out[i] = float_to_half(x[i]);
+    }
 }
 
 void load_f16(const std::uint16_t* x, float* out, std::size_t n) {
     std::size_t i = 0;
-    for (; i + 4 <= n; i += 4) vst1q_f32(out + i, load_half4(x + i));
-    for (; i < n; ++i) out[i] = half_to_float(x[i]);
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(out + i, load_half4(x + i));
+    }
+    for (; i < n; ++i) {
+        out[i] = half_to_float(x[i]);
+    }
 }
 
-void scores_f32(const float* const* queries, std::size_t nq, const std::uint16_t* keys, std::size_t key_stride, std::size_t np,
-                std::size_t dim, float scale, float* const* scores) {
+void scores_f32(const float* const* queries, std::size_t nq, const std::uint16_t* keys, std::size_t key_stride,
+                std::size_t np, std::size_t dim, float scale, float* const* scores) {
     for (std::size_t q0 = 0; q0 < nq; q0 += 4) {
         const std::size_t qn = std::min<std::size_t>(4, nq - q0);
         // Missing queries/keys in a partial block repeat the block's last one; their results are discarded.
@@ -142,9 +173,13 @@ void scores_f32(const float* const* queries, std::size_t nq, const std::uint16_t
         for (std::size_t p0 = 0; p0 < np; p0 += 4) {
             const std::size_t pn = std::min<std::size_t>(4, np - p0);
             const std::uint16_t* k[4];
-            for (std::size_t j = 0; j < 4; ++j) k[j] = keys + (p0 + std::min(j, pn - 1)) * key_stride;
+            for (std::size_t j = 0; j < 4; ++j) {
+                k[j] = keys + (p0 + std::min(j, pn - 1)) * key_stride;
+            }
             float* o[4];
-            for (std::size_t i = 0; i < 4; ++i) o[i] = out[i] + p0;
+            for (std::size_t i = 0; i < 4; ++i) {
+                o[i] = out[i] + p0;
+            }
             score_block_4x4(q, k, dim, scale, o, qn, pn);
         }
     }
@@ -183,9 +218,13 @@ void weighted_sum_f32(const std::uint16_t* values, std::size_t value_stride, std
                         b[i] = vmlaq_f32(b[i], s1, vv);
                     }
                 }
-                for (int i = 0; i < 8; ++i) vst1q_f32(o0 + d + 4 * static_cast<std::size_t>(i), a[i]);
+                for (int i = 0; i < 8; ++i) {
+                    vst1q_f32(o0 + d + 4 * static_cast<std::size_t>(i), a[i]);
+                }
                 if (nh == 2) {
-                    for (int i = 0; i < 8; ++i) vst1q_f32(o1 + d + 4 * static_cast<std::size_t>(i), b[i]);
+                    for (int i = 0; i < 8; ++i) {
+                        vst1q_f32(o1 + d + 4 * static_cast<std::size_t>(i), b[i]);
+                    }
                 }
             }
         }
@@ -203,7 +242,9 @@ void silu_mul_f32(float* gate, const float* up, std::size_t n) {
         inv = vmulq_f32(inv, vrecpsq_f32(denom, inv));
         vst1q_f32(gate + i, vmulq_f32(vmulq_f32(g, inv), vld1q_f32(up + i)));
     }
-    for (; i < n; ++i) gate[i] = gate[i] / (1.0f + std::exp(-gate[i])) * up[i];
+    for (; i < n; ++i) {
+        gate[i] = gate[i] / (1.0f + std::exp(-gate[i])) * up[i];
+    }
 }
 
 void gelu_mul_f32(float* gate, const float* up, std::size_t n) {
@@ -233,32 +274,46 @@ float dot_f32(const float* a, const float* b, std::size_t n) {
     float lanes[kLanes] = {};
     std::size_t i = 0;
     for (; i + kLanes <= n; i += kLanes) {
-        for (std::size_t j = 0; j < kLanes; ++j) lanes[j] += a[i + j] * b[i + j];
+        for (std::size_t j = 0; j < kLanes; ++j) {
+            lanes[j] += a[i + j] * b[i + j];
+        }
     }
     float sum = 0.0f;
-    for (; i < n; ++i) sum += a[i] * b[i];
-    for (const float lane : lanes) sum += lane;
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    for (const float lane : lanes) {
+        sum += lane;
+    }
     return sum;
 }
 
 void axpy_f32(float scale, const float* x, float* out, std::size_t n) {
-    for (std::size_t i = 0; i < n; ++i) out[i] += scale * x[i];
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] += scale * x[i];
+    }
 }
 
 void store_f16(const float* x, std::uint16_t* out, std::size_t n) {
-    for (std::size_t i = 0; i < n; ++i) out[i] = float_to_half(x[i]);
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = float_to_half(x[i]);
+    }
 }
 
 void load_f16(const std::uint16_t* x, float* out, std::size_t n) {
-    for (std::size_t i = 0; i < n; ++i) out[i] = half_to_float(x[i]);
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = half_to_float(x[i]);
+    }
 }
 
-void scores_f32(const float* const* queries, std::size_t nq, const std::uint16_t* keys, std::size_t key_stride, std::size_t np,
-                std::size_t dim, float scale, float* const* scores) {
+void scores_f32(const float* const* queries, std::size_t nq, const std::uint16_t* keys, std::size_t key_stride,
+                std::size_t np, std::size_t dim, float scale, float* const* scores) {
     std::vector<float> key(dim);
     for (std::size_t p = 0; p < np; ++p) {
         load_f16(keys + p * key_stride, key.data(), dim);
-        for (std::size_t i = 0; i < nq; ++i) scores[i][p] = dot_f32(queries[i], key.data(), dim) * scale;
+        for (std::size_t i = 0; i < nq; ++i) {
+            scores[i][p] = dot_f32(queries[i], key.data(), dim) * scale;
+        }
     }
 }
 
@@ -268,7 +323,9 @@ void weighted_sum_f32(const std::uint16_t* values, std::size_t value_stride, std
     std::vector<float> v(dim);
     for (std::size_t p = 0; p < count; ++p) {
         load_f16(values + p * value_stride, v.data(), dim);
-        for (std::size_t h = 0; h < heads; ++h) axpy_f32(weights[h * stride + p], v.data(), out + h * dim, dim);
+        for (std::size_t h = 0; h < heads; ++h) {
+            axpy_f32(weights[h * stride + p], v.data(), out + h * dim, dim);
+        }
     }
 }
 
@@ -280,12 +337,15 @@ void softmax_f32(std::span<float> x) {
         sum += v;
     }
     const float scale = static_cast<float>(1.0 / sum);
-    for (float& v : x) v *= scale;
+    for (float& v : x) {
+        v *= scale;
+    }
 }
 
-
 void silu_mul_f32(float* gate, const float* up, std::size_t n) {
-    for (std::size_t i = 0; i < n; ++i) gate[i] = gate[i] / (1.0f + std::exp(-gate[i])) * up[i];
+    for (std::size_t i = 0; i < n; ++i) {
+        gate[i] = gate[i] / (1.0f + std::exp(-gate[i])) * up[i];
+    }
 }
 
 void gelu_mul_f32(float* gate, const float* up, std::size_t n) {

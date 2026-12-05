@@ -54,15 +54,15 @@ void matmul_q4_0_neon(const void* w, std::size_t rows, std::size_t cols, const v
                       std::size_t out_stride);
 void matvec_q4_0_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
 void matmul_q4_0_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride);
+                         std::size_t out_stride);
 void matmul_q4_0_i8mm(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
                       std::size_t out_stride);
 void matvec_q4_kx4_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
 void matmul_q4_kx4_i8mm(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride);
+                        std::size_t out_stride);
 void matvec_q6_kx4_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
 void matmul_q6_kx4_i8mm(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride);
+                        std::size_t out_stride);
 // Activation preparation shared by the smmla tiles of all 256-element formats.
 void prepare_k_i8mm(const void* x, std::size_t n, std::size_t blocks, void* out);
 std::size_t prepared_bytes_k_i8mm(std::size_t n, std::size_t blocks);
@@ -75,10 +75,10 @@ void matmul_tq2_0x16_neon(const void* w, std::size_t rows, std::size_t cols, con
                           std::size_t out_stride);
 void matvec_tq2_0x4_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
 void matmul_tq2_0x4_i8mm(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride);
+                         std::size_t out_stride);
 void matvec_q4_0x4_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
 void matmul_q4_0x4_i8mm(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride);
+                        std::size_t out_stride);
 void prepare_q4_0x4_i8mm(const void* x, std::size_t n, std::size_t blocks, void* out);
 std::size_t prepared_bytes_q4_0x4_i8mm(std::size_t n, std::size_t blocks);
 void matvec_q4_1_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
@@ -106,7 +106,7 @@ void matmul_q8_0_i8mm(const void* w, std::size_t rows, std::size_t cols, const v
                       std::size_t out_stride);
 void matvec_q4_1_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
 void matmul_q4_1_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride);
+                         std::size_t out_stride);
 void matvec_q5_k_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
 void matmul_q5_k_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
                       std::size_t out_stride);
@@ -118,19 +118,19 @@ void matmul_q4_k_neon(const void* w, std::size_t rows, std::size_t cols, const v
                       std::size_t out_stride);
 void matvec_q4_k_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
 void matmul_q4_k_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride);
+                         std::size_t out_stride);
 void matvec_tq2_0_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
 void matmul_tq2_0_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride);
+                       std::size_t out_stride);
 void matvec_tq2_0_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
 void matmul_tq2_0_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride);
+                          std::size_t out_stride);
 void matvec_q6_k_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
 void matmul_q6_k_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
                       std::size_t out_stride);
 void matvec_q6_k_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out);
 void matmul_q6_k_dotprod(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride);
+                         std::size_t out_stride);
 // Every NEON kernel set for `format`, best last; empty where only the generic exists.
 struct NamedKernels {
     std::string_view name;

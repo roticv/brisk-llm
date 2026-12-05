@@ -51,8 +51,8 @@ private:
 };
 
 struct SpeculativeStats {
-    std::size_t rounds = 0;   // rounds that drafted
-    std::size_t plain = 0;    // rounds that decoded one token without drafting (backed off)
+    std::size_t rounds = 0;  // rounds that drafted
+    std::size_t plain = 0;   // rounds that decoded one token without drafting (backed off)
     std::size_t drafted = 0;
     std::size_t accepted = 0;
 };
@@ -80,7 +80,7 @@ private:
     Drafter& drafter_;
     Token carry_;
     std::size_t draft_tokens_;
-    std::size_t backoff_ = 0;    // plain rounds to run before drafting again
+    std::size_t backoff_ = 0;  // plain rounds to run before drafting again
     std::size_t last_backoff_ = 0;
     SpeculativeStats stats_;
     std::vector<Token> batch_;

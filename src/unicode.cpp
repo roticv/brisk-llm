@@ -94,7 +94,9 @@ void append_utf8(std::uint32_t cp, std::string& out) {
 }
 
 bool is_letter(std::uint32_t cp) {
-    if (cp < 0x80) return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z');
+    if (cp < 0x80) {
+        return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z');
+    }
     return in_ranges(kLetterRanges, cp);
 }
 
@@ -103,7 +105,9 @@ bool is_symbol(std::uint32_t cp) { return in_ranges(kSymbolRanges, cp); }
 bool is_mark(std::uint32_t cp) { return in_ranges(kMarkRanges, cp); }
 
 bool is_number(std::uint32_t cp) {
-    if (cp < 0x80) return cp >= '0' && cp <= '9';
+    if (cp < 0x80) {
+        return cp >= '0' && cp <= '9';
+    }
     return in_ranges(kNumberRanges, cp);
 }
 

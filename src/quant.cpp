@@ -12,13 +12,18 @@ namespace brisk {
 
 std::size_t block_elements(WeightFormat format) {
     switch (format) {
-        case WeightFormat::F32: return 1;
+        case WeightFormat::F32:
+            return 1;
         case WeightFormat::Q4_0:
         case WeightFormat::Q4_0x4:
-        case WeightFormat::Q4_1: return kBlockSize;
-        case WeightFormat::Q5_0: return kBlockSize;
-        case WeightFormat::Q5_0x4: return kBlockSize;
-        case WeightFormat::Q8_0: return kBlockSize;
+        case WeightFormat::Q4_1:
+            return kBlockSize;
+        case WeightFormat::Q5_0:
+            return kBlockSize;
+        case WeightFormat::Q5_0x4:
+            return kBlockSize;
+        case WeightFormat::Q8_0:
+            return kBlockSize;
         case WeightFormat::Q4_K:
         case WeightFormat::Q5_K:
         case WeightFormat::Q6_K:
@@ -26,36 +31,52 @@ std::size_t block_elements(WeightFormat format) {
         case WeightFormat::TQ2_0x4:
         case WeightFormat::TQ2_0x16:
         case WeightFormat::Q4_Kx4:
-        case WeightFormat::Q6_Kx4: return kSuperBlockSize;
+        case WeightFormat::Q6_Kx4:
+            return kSuperBlockSize;
     }
     return 1;
 }
 
 std::size_t block_bytes(WeightFormat format) {
     switch (format) {
-        case WeightFormat::F32: return sizeof(float);
-        case WeightFormat::Q4_0: return sizeof(BlockQ4_0);
-        case WeightFormat::Q4_0x4: return sizeof(BlockQ4_0x4) / 4;  // per row
-        case WeightFormat::Q4_1: return sizeof(BlockQ4_1);
-        case WeightFormat::Q5_0: return sizeof(BlockQ5_0);
-        case WeightFormat::Q5_0x4: return sizeof(BlockQ5_0x4) / 4;  // per row
-        case WeightFormat::Q8_0: return sizeof(BlockQ8_0);
-        case WeightFormat::Q4_K: return sizeof(BlockQ4_K);
-        case WeightFormat::Q5_K: return sizeof(BlockQ5_K);
-        case WeightFormat::Q6_K: return sizeof(BlockQ6_K);
-        case WeightFormat::TQ2_0: return sizeof(BlockTQ2_0);
-        case WeightFormat::TQ2_0x4: return sizeof(BlockTQ2_0x4) / 4;  // per row
-        case WeightFormat::TQ2_0x16: return sizeof(BlockTQ2_0x16) / 16;
-        case WeightFormat::Q4_Kx4: return sizeof(BlockQ4_Kx4) / 4;
-        case WeightFormat::Q6_Kx4: return sizeof(BlockQ6_Kx4) / 4;
+        case WeightFormat::F32:
+            return sizeof(float);
+        case WeightFormat::Q4_0:
+            return sizeof(BlockQ4_0);
+        case WeightFormat::Q4_0x4:
+            return sizeof(BlockQ4_0x4) / 4;  // per row
+        case WeightFormat::Q4_1:
+            return sizeof(BlockQ4_1);
+        case WeightFormat::Q5_0:
+            return sizeof(BlockQ5_0);
+        case WeightFormat::Q5_0x4:
+            return sizeof(BlockQ5_0x4) / 4;  // per row
+        case WeightFormat::Q8_0:
+            return sizeof(BlockQ8_0);
+        case WeightFormat::Q4_K:
+            return sizeof(BlockQ4_K);
+        case WeightFormat::Q5_K:
+            return sizeof(BlockQ5_K);
+        case WeightFormat::Q6_K:
+            return sizeof(BlockQ6_K);
+        case WeightFormat::TQ2_0:
+            return sizeof(BlockTQ2_0);
+        case WeightFormat::TQ2_0x4:
+            return sizeof(BlockTQ2_0x4) / 4;  // per row
+        case WeightFormat::TQ2_0x16:
+            return sizeof(BlockTQ2_0x16) / 16;
+        case WeightFormat::Q4_Kx4:
+            return sizeof(BlockQ4_Kx4) / 4;
+        case WeightFormat::Q6_Kx4:
+            return sizeof(BlockQ6_Kx4) / 4;
     }
     return 0;
 }
 
 bool takes_q8_k(WeightFormat format) {
-    return format == WeightFormat::Q4_K || format == WeightFormat::Q5_K || format == WeightFormat::Q6_K || format == WeightFormat::TQ2_0 ||
-           format == WeightFormat::TQ2_0x4 || format == WeightFormat::TQ2_0x16 || format == WeightFormat::Q4_Kx4 ||
-           format == WeightFormat::Q6_Kx4;
+    return format == WeightFormat::Q4_K || format == WeightFormat::Q5_K || format == WeightFormat::Q6_K ||
+           format == WeightFormat::TQ2_0 || format == WeightFormat::TQ2_0x4 || format == WeightFormat::TQ2_0x16 ||
+           format == WeightFormat::Q4_Kx4 || format == WeightFormat::Q6_Kx4;
 }
 
 float half_to_float(std::uint16_t half) {
@@ -94,21 +115,29 @@ std::uint16_t float_to_half(float f) {
     if (((bits >> 23) & 0xFF) == 0xFF) {  // infinity or NaN
         return static_cast<std::uint16_t>(sign | 0x7C00 | (mantissa != 0 ? 0x200 : 0));
     }
-    if (exponent >= 0x1F) return static_cast<std::uint16_t>(sign | 0x7C00);  // overflow to infinity
+    if (exponent >= 0x1F) {
+        return static_cast<std::uint16_t>(sign | 0x7C00);  // overflow to infinity
+    }
     if (exponent <= 0) {
-        if (exponent < -10) return static_cast<std::uint16_t>(sign);  // underflow to zero
+        if (exponent < -10) {
+            return static_cast<std::uint16_t>(sign);  // underflow to zero
+        }
         // Subnormal half: include the implicit bit and shift right, rounding to nearest even.
         mantissa |= 0x800000;
         const std::uint32_t shift = static_cast<std::uint32_t>(14 - exponent);
         std::uint32_t half = mantissa >> shift;
         const std::uint32_t remainder = mantissa & ((1u << shift) - 1);
         const std::uint32_t halfway = 1u << (shift - 1);
-        if (remainder > halfway || (remainder == halfway && (half & 1))) ++half;
+        if (remainder > halfway || (remainder == halfway && (half & 1))) {
+            ++half;
+        }
         return static_cast<std::uint16_t>(sign | half);
     }
     std::uint32_t half = (static_cast<std::uint32_t>(exponent) << 10) | (mantissa >> 13);
     const std::uint32_t remainder = mantissa & 0x1FFF;
-    if (remainder > 0x1000 || (remainder == 0x1000 && (half & 1))) ++half;  // may carry into the exponent, correctly
+    if (remainder > 0x1000 || (remainder == 0x1000 && (half & 1))) {
+        ++half;  // may carry into the exponent, correctly
+    }
     return static_cast<std::uint16_t>(sign | half);
 }
 
@@ -116,7 +145,9 @@ void quantize_q8_0(const float* x, BlockQ8_0* out, std::size_t count) {
     for (std::size_t b = 0; b < count / kBlockSize; ++b) {
         const float* block = x + b * kBlockSize;
         float amax = 0.0f;
-        for (std::size_t i = 0; i < kBlockSize; ++i) amax = std::max(amax, std::fabs(block[i]));
+        for (std::size_t i = 0; i < kBlockSize; ++i) {
+            amax = std::max(amax, std::fabs(block[i]));
+        }
         // As llama.cpp does: the scale is stored as half, but the values are
         // computed from the unrounded scale, with round-to-nearest-even.
         const float d = amax / 127.0f;
@@ -186,7 +217,9 @@ void quantize_q8_k(const float* x, BlockQ8_K* out, std::size_t count, int bits) 
         }
         for (std::size_t g = 0; g < kSuperBlockSize / 16; ++g) {
             int sum = 0;
-            for (std::size_t i = 0; i < 16; ++i) sum += y.qs[g * 16 + i];
+            for (std::size_t i = 0; i < 16; ++i) {
+                sum += y.qs[g * 16 + i];
+            }
             y.bsums[g] = static_cast<std::int16_t>(sum);
         }
 #endif
@@ -205,7 +238,8 @@ void dequantize_q4_0(const BlockQ4_0* blocks, float* out, std::size_t count) {
 }
 
 void dequantize_iq4_nl(const BlockQ4_0* blocks, float* out, std::size_t count) {
-    static constexpr std::int8_t kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    static constexpr std::int8_t kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                                1,    13,   25,  38,  53,  69,  89,  113};
     for (std::size_t b = 0; b < count / kBlockSize; ++b) {
         const float d = half_to_float(blocks[b].d);
         float* y = out + b * kBlockSize;
@@ -246,7 +280,9 @@ void dequantize_q5_0(const BlockQ5_0* blocks, float* out, std::size_t count) {
 void dequantize_q8_0(const BlockQ8_0* blocks, float* out, std::size_t count) {
     for (std::size_t b = 0; b < count / kBlockSize; ++b) {
         const float d = half_to_float(blocks[b].d);
-        for (std::size_t i = 0; i < kBlockSize; ++i) out[b * kBlockSize + i] = static_cast<float>(blocks[b].qs[i]) * d;
+        for (std::size_t i = 0; i < kBlockSize; ++i) {
+            out[b * kBlockSize + i] = static_cast<float>(blocks[b].qs[i]) * d;
+        }
     }
 }
 
@@ -285,7 +321,8 @@ void dequantize_q5_k(const BlockQ5_K* blocks, float* out, std::size_t count) {
             q4_k_scale_min(block.scales, 2 * chunk + 1, scale, min);
             const float d2 = d * scale, m2 = dmin * min;
             const std::uint8_t* q = block.qs + chunk * 32;
-            const std::uint8_t lo_bit = static_cast<std::uint8_t>(1u << (2 * chunk)), hi_bit = static_cast<std::uint8_t>(lo_bit << 1);
+            const std::uint8_t lo_bit = static_cast<std::uint8_t>(1u << (2 * chunk)),
+                               hi_bit = static_cast<std::uint8_t>(lo_bit << 1);
             for (int i = 0; i < 32; ++i) {
                 y[chunk * 64 + i] = d1 * static_cast<float>((q[i] & 0xF) | ((block.qh[i] & lo_bit) ? 16 : 0)) - m1;
                 y[chunk * 64 + 32 + i] = d2 * static_cast<float>((q[i] >> 4) | ((block.qh[i] & hi_bit) ? 16 : 0)) - m2;
@@ -314,7 +351,9 @@ void dequantize_q6_k(const BlockQ6_K* blocks, float* out, std::size_t count) {
         const float d = half_to_float(blocks[b].d);
         unpack_q6_k(blocks[b], q);
         float* y = out + b * kSuperBlockSize;
-        for (std::size_t i = 0; i < kSuperBlockSize; ++i) y[i] = d * blocks[b].scales[i / 16] * q[i];
+        for (std::size_t i = 0; i < kSuperBlockSize; ++i) {
+            y[i] = d * blocks[b].scales[i / 16] * q[i];
+        }
     }
 }
 
@@ -410,7 +449,8 @@ void dequantize_q5_0x4_row(const BlockQ5_0x4* group, std::size_t row_in_group, f
             int bit;
             q4_0x4_position(row_in_group, e, byte, high);
             q5_0x4_bit_position(row_in_group, e, hbyte, bit);
-            const int q = (high ? (group[b].qs[byte] >> 4) : (group[b].qs[byte] & 0x0F)) | (((group[b].qh[hbyte] >> bit) & 1) << 4);
+            const int q = (high ? (group[b].qs[byte] >> 4) : (group[b].qs[byte] & 0x0F)) |
+                          (((group[b].qh[hbyte] >> bit) & 1) << 4);
             out[b * kBlockSize + e] = static_cast<float>(q - 16) * d;
         }
     }
@@ -427,7 +467,8 @@ void dot_q5_0x4_q8_0(const BlockQ5_0x4* w, const BlockQ8_0* x, std::size_t block
                 int bit;
                 q4_0x4_position(r, e, byte, high);
                 q5_0x4_bit_position(r, e, hbyte, bit);
-                const int q = (high ? (w[b].qs[byte] >> 4) : (w[b].qs[byte] & 0x0F)) | (((w[b].qh[hbyte] >> bit) & 1) << 4);
+                const int q =
+                        (high ? (w[b].qs[byte] >> 4) : (w[b].qs[byte] & 0x0F)) | (((w[b].qh[hbyte] >> bit) & 1) << 4);
                 acc += (q - 16) * x[b].qs[e];
             }
             sum += static_cast<float>(acc) * half_to_float(w[b].d[r]) * half_to_float(x[b].d);
@@ -487,7 +528,9 @@ float dot_q8_0_q8_0(const BlockQ8_0* w, const BlockQ8_0* x, std::size_t blocks) 
     float sum = 0.0f;
     for (std::size_t b = 0; b < blocks; ++b) {
         std::int32_t acc = 0;
-        for (std::size_t i = 0; i < kBlockSize; ++i) acc += w[b].qs[i] * x[b].qs[i];
+        for (std::size_t i = 0; i < kBlockSize; ++i) {
+            acc += w[b].qs[i] * x[b].qs[i];
+        }
         sum += static_cast<float>(acc) * half_to_float(w[b].d) * half_to_float(x[b].d);
     }
     return sum;
@@ -504,7 +547,8 @@ float dot_q4_1_q8_0(const BlockQ4_1* w, const BlockQ8_0* x, std::size_t blocks) 
             xsum += x[b].qs[i] + x[b].qs[i + kBlockSize / 2];
         }
         const float dx = half_to_float(x[b].d);
-        sum += static_cast<float>(acc) * half_to_float(w[b].d) * dx + half_to_float(w[b].m) * (dx * static_cast<float>(xsum));
+        sum += static_cast<float>(acc) * half_to_float(w[b].d) * dx +
+               half_to_float(w[b].m) * (dx * static_cast<float>(xsum));
     }
     return sum;
 }
@@ -523,11 +567,14 @@ float dot_q4_k_q8_k(const BlockQ4_K* w, const BlockQ8_K* x, std::size_t blocks) 
             const std::uint8_t* q = wb.qs + (sb / 2) * 32;
             const std::int8_t* xq = xb.qs + sb * 32;
             std::int32_t dot = 0;
-            for (int i = 0; i < 32; ++i) dot += ((sb % 2 == 0) ? (q[i] & 0xF) : (q[i] >> 4)) * xq[i];
+            for (int i = 0; i < 32; ++i) {
+                dot += ((sb % 2 == 0) ? (q[i] & 0xF) : (q[i] >> 4)) * xq[i];
+            }
             weighted += scale * dot;
             offsets += min * (xb.bsums[2 * sb] + xb.bsums[2 * sb + 1]);
         }
-        sum += xb.d * (half_to_float(wb.d) * static_cast<float>(weighted) - half_to_float(wb.dmin) * static_cast<float>(offsets));
+        sum += xb.d * (half_to_float(wb.d) * static_cast<float>(weighted) -
+                       half_to_float(wb.dmin) * static_cast<float>(offsets));
     }
     return sum;
 }
@@ -553,7 +600,8 @@ float dot_q5_k_q8_k(const BlockQ5_K* w, const BlockQ8_K* x, std::size_t blocks) 
             weighted += scale * dot;
             offsets += min * (xb.bsums[2 * sb] + xb.bsums[2 * sb + 1]);
         }
-        sum += xb.d * (half_to_float(wb.d) * static_cast<float>(weighted) - half_to_float(wb.dmin) * static_cast<float>(offsets));
+        sum += xb.d * (half_to_float(wb.d) * static_cast<float>(weighted) -
+                       half_to_float(wb.dmin) * static_cast<float>(offsets));
     }
     return sum;
 }
@@ -566,7 +614,9 @@ float dot_q6_k_q8_k(const BlockQ6_K* w, const BlockQ8_K* x, std::size_t blocks) 
         std::int32_t weighted = 0;
         for (int g = 0; g < 16; ++g) {
             std::int32_t dot = 0;
-            for (int i = 0; i < 16; ++i) dot += q[g * 16 + i] * x[b].qs[g * 16 + i];
+            for (int i = 0; i < 16; ++i) {
+                dot += q[g * 16 + i] * x[b].qs[g * 16 + i];
+            }
             weighted += w[b].scales[g] * dot;
         }
         sum += x[b].d * half_to_float(w[b].d) * static_cast<float>(weighted);
@@ -597,11 +647,15 @@ float dot_tq2_0_q8_k(const BlockTQ2_0* w, const BlockQ8_K* x, std::size_t blocks
         std::size_t i = 0;
         for (std::size_t j = 0; j < 64; j += 32) {
             for (std::size_t l = 0; l < 4; ++l) {
-                for (std::size_t m = 0; m < 32; ++m) acc += ((w[b].qs[j + m] >> (2 * l)) & 3) * x[b].qs[i++];
+                for (std::size_t m = 0; m < 32; ++m) {
+                    acc += ((w[b].qs[j + m] >> (2 * l)) & 3) * x[b].qs[i++];
+                }
             }
         }
         std::int32_t xsum = 0;
-        for (const std::int16_t s : x[b].bsums) xsum += s;
+        for (const std::int16_t s : x[b].bsums) {
+            xsum += s;
+        }
         sum += x[b].d * half_to_float(w[b].d) * static_cast<float>(acc - xsum);
     }
     return sum;
@@ -655,14 +709,22 @@ void tq2_0_pair_indices(const BlockTQ2_0& block, std::uint8_t idx[128]) {
             const uint8x16_t mask = vdupq_n_u8(3);
             for (int h = 0; h < 2; ++h) {
                 const uint8x16_t v = vld1q_u8(block.qs + 32 * j + 16 * h);
-                const uint8x16_t c = vandq_u8(l == 0 ? v : l == 1 ? vshrq_n_u8(v, 2) : l == 2 ? vshrq_n_u8(v, 4) : vshrq_n_u8(v, 6), mask);
+                const uint8x16_t c = vandq_u8(l == 0   ? v
+                                              : l == 1 ? vshrq_n_u8(v, 2)
+                                              : l == 2 ? vshrq_n_u8(v, 4)
+                                                       : vshrq_n_u8(v, 6),
+                                              mask);
                 vst1q_u8(codes + 16 * h, c);
             }
 #else
-            for (int m = 0; m < 32; ++m) codes[m] = static_cast<std::uint8_t>((block.qs[32 * j + m] >> (2 * l)) & 3);
+            for (int m = 0; m < 32; ++m) {
+                codes[m] = static_cast<std::uint8_t>((block.qs[32 * j + m] >> (2 * l)) & 3);
+            }
 #endif
             std::uint8_t* out = idx + (j * 128 + 32 * l) / 2;  // these 32 elements start at j * 128 + 32 l
-            for (int m = 0; m < 32; m += 2) out[m / 2] = static_cast<std::uint8_t>(codes[m] * 3 + codes[m + 1]);
+            for (int m = 0; m < 32; m += 2) {
+                out[m / 2] = static_cast<std::uint8_t>(codes[m] * 3 + codes[m + 1]);
+            }
         }
     }
 }
@@ -677,7 +739,9 @@ void repack_tq2_0x16_scalar(const BlockTQ2_0* in, std::size_t rows, std::size_t 
                 packed.d[r] = block.d;
                 std::uint8_t idx[128];
                 tq2_0_pair_indices(block, idx);
-                for (std::size_t p = 0; p < 128; p += 2) packed.qs[(p / 2) * 16 + r] = static_cast<std::uint8_t>(idx[p] | (idx[p + 1] << 4));
+                for (std::size_t p = 0; p < 128; p += 2) {
+                    packed.qs[(p / 2) * 16 + r] = static_cast<std::uint8_t>(idx[p] | (idx[p + 1] << 4));
+                }
             }
         }
     }
@@ -693,9 +757,18 @@ inline void tq2_0_packed_row(const BlockTQ2_0& block, std::uint8_t out[64]) {
     for (int j = 0; j < 2; ++j) {
         const uint8x16_t v0 = vld1q_u8(block.qs + 32 * j), v1 = vld1q_u8(block.qs + 32 * j + 16);
         for (int l = 0; l < 4; ++l) {
-            const uint8x16_t c0 = vandq_u8(l == 0 ? v0 : l == 1 ? vshrq_n_u8(v0, 2) : l == 2 ? vshrq_n_u8(v0, 4) : vshrq_n_u8(v0, 6), mask);
-            const uint8x16_t c1 = vandq_u8(l == 0 ? v1 : l == 1 ? vshrq_n_u8(v1, 2) : l == 2 ? vshrq_n_u8(v1, 4) : vshrq_n_u8(v1, 6), mask);
-            const uint8x16_t pair = vmlaq_u8(vuzp2q_u8(c0, c1), vuzp1q_u8(c0, c1), three);  // even * 3 + odd: 16 pair indices
+            const uint8x16_t c0 = vandq_u8(l == 0   ? v0
+                                           : l == 1 ? vshrq_n_u8(v0, 2)
+                                           : l == 2 ? vshrq_n_u8(v0, 4)
+                                                    : vshrq_n_u8(v0, 6),
+                                           mask);
+            const uint8x16_t c1 = vandq_u8(l == 0   ? v1
+                                           : l == 1 ? vshrq_n_u8(v1, 2)
+                                           : l == 2 ? vshrq_n_u8(v1, 4)
+                                                    : vshrq_n_u8(v1, 6),
+                                           mask);
+            const uint8x16_t pair =
+                    vmlaq_u8(vuzp2q_u8(c0, c1), vuzp1q_u8(c0, c1), three);  // even * 3 + odd: 16 pair indices
             const uint8x8_t even = vget_low_u8(vuzp1q_u8(pair, pair)), odd = vget_low_u8(vuzp2q_u8(pair, pair));
             vst1_u8(out + (j * 4 + l) * 8, vorr_u8(even, vshl_n_u8(odd, 4)));
         }
@@ -709,14 +782,22 @@ struct Transpose16 {
     int column_of[16];
     Transpose16() {
         std::uint8_t pattern[16][16];
-        for (int r = 0; r < 16; ++r) for (int c = 0; c < 16; ++c) pattern[r][c] = static_cast<std::uint8_t>(c);
+        for (int r = 0; r < 16; ++r) {
+            for (int c = 0; c < 16; ++c) {
+                pattern[r][c] = static_cast<std::uint8_t>(c);
+            }
+        }
         uint8x16_t v[16];
         raw(pattern, v);
-        for (int k = 0; k < 16; ++k) column_of[k] = vgetq_lane_u8(v[k], 0);
+        for (int k = 0; k < 16; ++k) {
+            column_of[k] = vgetq_lane_u8(v[k], 0);
+        }
     }
     static void raw(const std::uint8_t in[16][16], uint8x16_t v[16]) {
         uint8x16_t r[16];
-        for (int i = 0; i < 16; ++i) r[i] = vld1q_u8(in[i]);
+        for (int i = 0; i < 16; ++i) {
+            r[i] = vld1q_u8(in[i]);
+        }
         uint8x16_t a[16];
         for (int i = 0; i < 16; i += 2) {
             const uint8x16x2_t t = vtrnq_u8(r[i], r[i + 1]);
@@ -747,7 +828,9 @@ struct Transpose16 {
     void apply(const std::uint8_t in[16][16], std::uint8_t* out /* 16 columns of 16 */) const {
         uint8x16_t v[16];
         raw(in, v);
-        for (int k = 0; k < 16; ++k) vst1q_u8(out + column_of[k] * 16, v[k]);
+        for (int k = 0; k < 16; ++k) {
+            vst1q_u8(out + column_of[k] * 16, v[k]);
+        }
     }
 };
 
@@ -771,7 +854,9 @@ void repack_tq2_0x16(const BlockTQ2_0* in, std::size_t rows, std::size_t blocks,
             }
             for (int chunk = 0; chunk < 4; ++chunk) {
                 alignas(16) std::uint8_t tile[16][16];
-                for (int r = 0; r < 16; ++r) std::memcpy(tile[r], rowbytes[r] + chunk * 16, 16);
+                for (int r = 0; r < 16; ++r) {
+                    std::memcpy(tile[r], rowbytes[r] + chunk * 16, 16);
+                }
                 transpose.apply(tile, packed.qs + chunk * 256);
             }
         }
@@ -954,7 +1039,8 @@ void repack_q6_kx4(const BlockQ6_K* in, std::size_t rows, std::size_t blocks, Bl
                     bool low_high;
                     unsigned high_shift;
                     q6_kx4_position(r, e, low_byte, low_high, high_byte, high_shift);
-                    (&packed.low[0][0][0])[low_byte] |= static_cast<std::uint8_t>(low_high ? (v & 0xF) << 4 : (v & 0xF));
+                    (&packed.low[0][0][0])[low_byte] |=
+                            static_cast<std::uint8_t>(low_high ? (v & 0xF) << 4 : (v & 0xF));
                     (&packed.high[0][0][0])[high_byte] |= static_cast<std::uint8_t>((v >> 4) << high_shift);
                 }
             }
@@ -980,8 +1066,8 @@ void dequantize_q6_kx4_row(const BlockQ6_Kx4* group, std::size_t row_in_group, f
     for (std::size_t b = 0; b < count / kSuperBlockSize; ++b) {
         const float d = half_to_float(group[b].d[row_in_group]);
         for (std::size_t e = 0; e < kSuperBlockSize; ++e) {
-            out[b * kSuperBlockSize + e] =
-                d * group[b].scales[row_in_group][e / 16] * static_cast<float>(q6_kx4_value(group[b], row_in_group, e));
+            out[b * kSuperBlockSize + e] = d * group[b].scales[row_in_group][e / 16] *
+                                           static_cast<float>(q6_kx4_value(group[b], row_in_group, e));
         }
     }
 }

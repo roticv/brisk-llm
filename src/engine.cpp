@@ -8,7 +8,9 @@
 namespace brisk {
 
 double Engine::log_likelihood(std::span<const Token> tokens) {
-    if (tokens.size() < 2) throw std::runtime_error("need at least two tokens to score");
+    if (tokens.size() < 2) {
+        throw std::runtime_error("need at least two tokens to score");
+    }
     // BRISK_EVAL_CHUNK caps the tokens scored per call, to exercise the
     // small-batch paths (1 for the gemv) with the perplexity check.
     std::size_t chunk = kMaxScoredTokens;
@@ -25,7 +27,9 @@ double Engine::log_likelihood(std::span<const Token> tokens) {
             const float* row = logits.data() + t * vocab;
             const float max = *std::max_element(row, row + vocab);
             double sum = 0.0;
-            for (std::size_t i = 0; i < vocab; ++i) sum += std::exp(static_cast<double>(row[i] - max));
+            for (std::size_t i = 0; i < vocab; ++i) {
+                sum += std::exp(static_cast<double>(row[i] - max));
+            }
             total += static_cast<double>(row[tokens[begin + t + 1]] - max) - std::log(sum);
         }
     }

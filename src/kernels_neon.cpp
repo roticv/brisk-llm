@@ -29,8 +29,10 @@ inline int32x4_t dot_block(int8x16_t w_low, int8x16_t w_high, const BlockQ8_0& x
 inline int32x4_t dot_block_wide(int8x16_t w_low, int8x16_t w_high, const BlockQ8_0& x) {
     const int8x16_t x_low = vld1q_s8(x.qs);
     const int8x16_t x_high = vld1q_s8(x.qs + 16);
-    const int16x8_t p0 = vmlal_s8(vmull_s8(vget_low_s8(w_low), vget_low_s8(x_low)), vget_high_s8(w_low), vget_high_s8(x_low));
-    const int16x8_t p1 = vmlal_s8(vmull_s8(vget_low_s8(w_high), vget_low_s8(x_high)), vget_high_s8(w_high), vget_high_s8(x_high));
+    const int16x8_t p0 =
+            vmlal_s8(vmull_s8(vget_low_s8(w_low), vget_low_s8(x_low)), vget_high_s8(w_low), vget_high_s8(x_low));
+    const int16x8_t p1 =
+            vmlal_s8(vmull_s8(vget_low_s8(w_high), vget_low_s8(x_high)), vget_high_s8(w_high), vget_high_s8(x_high));
     return vpadalq_s16(vpaddlq_s16(p0), p1);
 }
 
@@ -48,14 +50,18 @@ void matvec_q4_0_neon(const void* w, std::size_t rows, std::size_t cols, const v
     const auto* weights = static_cast<const BlockQ4_0*>(w);
     const auto* activations = static_cast<const BlockQ8_0*>(x);
     const std::size_t blocks = cols / kBlockSize;
-    for (std::size_t r = 0; r < rows; ++r) out[r] = neon::dot_row(weights + r * blocks, activations, blocks, dot_block);
+    for (std::size_t r = 0; r < rows; ++r) {
+        out[r] = neon::dot_row(weights + r * blocks, activations, blocks, dot_block);
+    }
 }
 
 void matvec_q4_1_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out) {
     const auto* weights = static_cast<const BlockQ4_1*>(w);
     const auto* activations = static_cast<const BlockQ8_0*>(x);
     const std::size_t blocks = cols / kBlockSize;
-    for (std::size_t r = 0; r < rows; ++r) out[r] = neon::dot_row_q4_1(weights + r * blocks, activations, blocks, dot_block);
+    for (std::size_t r = 0; r < rows; ++r) {
+        out[r] = neon::dot_row_q4_1(weights + r * blocks, activations, blocks, dot_block);
+    }
 }
 
 void matmul_q4_1_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
@@ -65,7 +71,8 @@ void matmul_q4_1_neon(const void* w, std::size_t rows, std::size_t cols, const v
     const std::size_t blocks = cols / kBlockSize;
     for (std::size_t r = 0; r < rows; ++r) {
         for (std::size_t t = 0; t < n; ++t) {
-            out[t * out_stride + r] = neon::dot_row_q4_1(weights + r * blocks, activations + t * blocks, blocks, dot_block);
+            out[t * out_stride + r] =
+                    neon::dot_row_q4_1(weights + r * blocks, activations + t * blocks, blocks, dot_block);
         }
     }
 }
@@ -102,37 +109,52 @@ void matmul_q8_0_neon(const void* w, std::size_t rows, std::size_t cols, const v
 
 void matmul_q4_0_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
                       std::size_t out_stride) {
-    neon::matmul(static_cast<const BlockQ4_0*>(w), rows, cols, static_cast<const BlockQ8_0*>(x), n, out, out_stride, dot_block);
+    neon::matmul(static_cast<const BlockQ4_0*>(w), rows, cols, static_cast<const BlockQ8_0*>(x), n, out, out_stride,
+                 dot_block);
 }
 
 void matvec_q5_k_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out) {
     neon::matmul_k(static_cast<const BlockQ5_K*>(w), rows, cols, static_cast<const BlockQ8_K*>(x), 1, out, rows,
                    [](const BlockQ5_K* row, const BlockQ8_K* const* xs, std::size_t n, std::size_t blocks, float* o) {
-                       neon::dot_rows_k4_wide(row, xs, n, blocks, o, [](const BlockQ5_K& b, int8x16_t* q, std::uint8_t* sc, std::uint8_t* mn) { neon::unpack_q5_k(b, q, sc, mn); });
+                       neon::dot_rows_k4_wide(row, xs, n, blocks, o,
+                                              [](const BlockQ5_K& b, int8x16_t* q, std::uint8_t* sc, std::uint8_t* mn) {
+                                                  neon::unpack_q5_k(b, q, sc, mn);
+                                              });
                    });
 }
 
 void matmul_q5_k_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
                       std::size_t out_stride) {
-    neon::matmul_k<neon::kWideTokens>(static_cast<const BlockQ5_K*>(w), rows, cols, static_cast<const BlockQ8_K*>(x), n, out, out_stride,
-                   [](const BlockQ5_K* row, const BlockQ8_K* const* xs, std::size_t count, std::size_t blocks, float* o) {
-                       neon::dot_rows_k4_wide(row, xs, count, blocks, o, [](const BlockQ5_K& b, int8x16_t* q, std::uint8_t* sc, std::uint8_t* mn) { neon::unpack_q5_k(b, q, sc, mn); });
-                   });
+    neon::matmul_k<neon::kWideTokens>(
+            static_cast<const BlockQ5_K*>(w), rows, cols, static_cast<const BlockQ8_K*>(x), n, out, out_stride,
+            [](const BlockQ5_K* row, const BlockQ8_K* const* xs, std::size_t count, std::size_t blocks, float* o) {
+                neon::dot_rows_k4_wide(row, xs, count, blocks, o,
+                                       [](const BlockQ5_K& b, int8x16_t* q, std::uint8_t* sc, std::uint8_t* mn) {
+                                           neon::unpack_q5_k(b, q, sc, mn);
+                                       });
+            });
 }
 
 void matvec_q4_k_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out) {
     neon::matmul_k(static_cast<const BlockQ4_K*>(w), rows, cols, static_cast<const BlockQ8_K*>(x), 1, out, rows,
                    [](const BlockQ4_K* row, const BlockQ8_K* const* xs, std::size_t n, std::size_t blocks, float* o) {
-                       neon::dot_rows_k4_wide(row, xs, n, blocks, o, [](const BlockQ4_K& b, int8x16_t* q, std::uint8_t* sc, std::uint8_t* mn) { neon::unpack_q4_k(b, q, sc, mn); });
+                       neon::dot_rows_k4_wide(row, xs, n, blocks, o,
+                                              [](const BlockQ4_K& b, int8x16_t* q, std::uint8_t* sc, std::uint8_t* mn) {
+                                                  neon::unpack_q4_k(b, q, sc, mn);
+                                              });
                    });
 }
 
 void matmul_q4_k_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
                       std::size_t out_stride) {
-    neon::matmul_k<neon::kWideTokens>(static_cast<const BlockQ4_K*>(w), rows, cols, static_cast<const BlockQ8_K*>(x), n, out, out_stride,
-                   [](const BlockQ4_K* row, const BlockQ8_K* const* xs, std::size_t count, std::size_t blocks, float* o) {
-                       neon::dot_rows_k4_wide(row, xs, count, blocks, o, [](const BlockQ4_K& b, int8x16_t* q, std::uint8_t* sc, std::uint8_t* mn) { neon::unpack_q4_k(b, q, sc, mn); });
-                   });
+    neon::matmul_k<neon::kWideTokens>(
+            static_cast<const BlockQ4_K*>(w), rows, cols, static_cast<const BlockQ8_K*>(x), n, out, out_stride,
+            [](const BlockQ4_K* row, const BlockQ8_K* const* xs, std::size_t count, std::size_t blocks, float* o) {
+                neon::dot_rows_k4_wide(row, xs, count, blocks, o,
+                                       [](const BlockQ4_K& b, int8x16_t* q, std::uint8_t* sc, std::uint8_t* mn) {
+                                           neon::unpack_q4_k(b, q, sc, mn);
+                                       });
+            });
 }
 
 void matvec_q6_k_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out) {
@@ -145,9 +167,8 @@ void matvec_q6_k_neon(const void* w, std::size_t rows, std::size_t cols, const v
 void matmul_q6_k_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
                       std::size_t out_stride) {
     neon::matmul_k(static_cast<const BlockQ6_K*>(w), rows, cols, static_cast<const BlockQ8_K*>(x), n, out, out_stride,
-                   [](const BlockQ6_K* row, const BlockQ8_K* const* xs, std::size_t count, std::size_t blocks, float* o) {
-                       neon::dot_rows_q6_k(row, xs, count, blocks, o, dot16);
-                   });
+                   [](const BlockQ6_K* row, const BlockQ8_K* const* xs, std::size_t count, std::size_t blocks,
+                      float* o) { neon::dot_rows_q6_k(row, xs, count, blocks, o, dot16); });
 }
 
 void matvec_tq2_0_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, float* out) {
@@ -158,11 +179,12 @@ void matvec_tq2_0_neon(const void* w, std::size_t rows, std::size_t cols, const 
 }
 
 void matmul_tq2_0_neon(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride) {
-    neon::matmul_k<neon::kTernaryTokens>(static_cast<const BlockTQ2_0*>(w), rows, cols, static_cast<const BlockQ8_K*>(x), n, out, out_stride,
-                   [](const BlockTQ2_0* row, const BlockQ8_K* const* xs, std::size_t count, std::size_t blocks, float* o) {
-                       neon::dot_rows_tq2_0_wide(row, xs, count, blocks, o);
-                   });
+                       std::size_t out_stride) {
+    neon::matmul_k<neon::kTernaryTokens>(
+            static_cast<const BlockTQ2_0*>(w), rows, cols, static_cast<const BlockQ8_K*>(x), n, out, out_stride,
+            [](const BlockTQ2_0* row, const BlockQ8_K* const* xs, std::size_t count, std::size_t blocks, float* o) {
+                neon::dot_rows_tq2_0_wide(row, xs, count, blocks, o);
+            });
 }
 
 // ---- the lookup-table ternary kernel -------------------------------------
@@ -189,7 +211,9 @@ inline void ternary_tables(const BlockQ8_K& x, std::int8_t* tables) {
         t[6] = static_cast<std::int8_t>(x0 - x1);
         t[7] = x0;
         t[8] = static_cast<std::int8_t>(x0 + x1);
-        for (int i = 9; i < 16; ++i) t[i] = 0;
+        for (int i = 9; i < 16; ++i) {
+            t[i] = 0;
+        }
     }
 }
 
@@ -251,11 +275,15 @@ void matmul_tq2_0x16_neon(const void* w, std::size_t rows, std::size_t cols, con
             const BlockTQ2_0x16* group = weights + g * blocks;
             float32x4_t sums[kTile][4];
             for (std::size_t t = 0; t < kTile; ++t) {
-                for (int k = 0; k < 4; ++k) sums[t][k] = vdupq_n_f32(0.0f);
+                for (int k = 0; k < 4; ++k) {
+                    sums[t][k] = vdupq_n_f32(0.0f);
+                }
             }
             for (std::size_t b = 0; b < blocks; ++b) {
                 float32x4_t wd[4];
-                for (int k = 0; k < 4; ++k) wd[k] = neon::half4_to_float4(group[b].d + 4 * k);
+                for (int k = 0; k < 4; ++k) {
+                    wd[k] = neon::half4_to_float4(group[b].d + 4 * k);
+                }
                 for (std::size_t t = t0; t < t1; ++t) {
                     const PreparedBlock& p = prepared[t * blocks + b];
                     int32x4_t acc[4];
@@ -268,7 +296,9 @@ void matmul_tq2_0x16_neon(const void* w, std::size_t rows, std::size_t cols, con
             }
             for (std::size_t t = t0; t < t1; ++t) {
                 float* o = out + t * out_stride + 16 * g;
-                for (int k = 0; k < 4; ++k) vst1q_f32(o + 4 * k, sums[t - t0][k]);
+                for (int k = 0; k < 4; ++k) {
+                    vst1q_f32(o + 4 * k, sums[t - t0][k]);
+                }
             }
         }
     }
@@ -282,7 +312,9 @@ void matvec_tq2_0x16_neon(const void* w, std::size_t rows, std::size_t cols, con
     const std::size_t blocks = cols / kSuperBlockSize;
     const std::size_t groups = rows / 16;
     for (std::size_t g = 0; g < groups; ++g) {
-        for (int k = 0; k < 4; ++k) vst1q_f32(out + 16 * g + 4 * k, vdupq_n_f32(0.0f));
+        for (int k = 0; k < 4; ++k) {
+            vst1q_f32(out + 16 * g + 4 * k, vdupq_n_f32(0.0f));
+        }
     }
     for (std::size_t b = 0; b < blocks; ++b) {
         const PreparedBlock& p = prepared[b];

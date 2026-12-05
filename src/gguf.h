@@ -14,16 +14,46 @@ namespace brisk {
 
 // Metadata value types, numbered as in the GGUF specification.
 enum class GgufType : std::uint32_t {
-    U8 = 0, I8 = 1, U16 = 2, I16 = 3, U32 = 4, I32 = 5, F32 = 6, Bool = 7,
-    String = 8, Array = 9, U64 = 10, I64 = 11, F64 = 12,
+    U8 = 0,
+    I8 = 1,
+    U16 = 2,
+    I16 = 3,
+    U32 = 4,
+    I32 = 5,
+    F32 = 6,
+    Bool = 7,
+    String = 8,
+    Array = 9,
+    U64 = 10,
+    I64 = 11,
+    F64 = 12,
 };
 
 // Tensor storage types, numbered as in ggml. Only the ones brisk can size are named.
 enum class TensorType : std::uint32_t {
-    F32 = 0, F16 = 1, Q4_0 = 2, Q4_1 = 3, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q8_1 = 9,
-    Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, Q8_K = 15, IQ4_NL = 20,
-    I8 = 24, I16 = 25, I32 = 26, I64 = 27, F64 = 28, BF16 = 30,
-    TQ1_0 = 34, TQ2_0 = 35,
+    F32 = 0,
+    F16 = 1,
+    Q4_0 = 2,
+    Q4_1 = 3,
+    Q5_0 = 6,
+    Q5_1 = 7,
+    Q8_0 = 8,
+    Q8_1 = 9,
+    Q2_K = 10,
+    Q3_K = 11,
+    Q4_K = 12,
+    Q5_K = 13,
+    Q6_K = 14,
+    Q8_K = 15,
+    IQ4_NL = 20,
+    I8 = 24,
+    I16 = 25,
+    I32 = 26,
+    I64 = 27,
+    F64 = 28,
+    BF16 = 30,
+    TQ1_0 = 34,
+    TQ2_0 = 35,
 };
 
 std::string_view to_string(GgufType type);
@@ -44,9 +74,8 @@ struct GgufArray {
     std::vector<T> values() const;
 };
 
-using GgufValue = std::variant<std::uint8_t, std::int8_t, std::uint16_t, std::int16_t,
-                               std::uint32_t, std::int32_t, float, bool, std::string_view,
-                               GgufArray, std::uint64_t, std::int64_t, double>;
+using GgufValue = std::variant<std::uint8_t, std::int8_t, std::uint16_t, std::int16_t, std::uint32_t, std::int32_t,
+                               float, bool, std::string_view, GgufArray, std::uint64_t, std::int64_t, double>;
 
 struct TensorInfo {
     std::string_view name;
@@ -82,8 +111,12 @@ public:
     template <typename T>
     std::optional<T> get(std::string_view key) const {
         const GgufValue* value = find(key);
-        if (value == nullptr) return std::nullopt;
-        if (const T* typed = std::get_if<T>(value)) return *typed;
+        if (value == nullptr) {
+            return std::nullopt;
+        }
+        if (const T* typed = std::get_if<T>(value)) {
+            return *typed;
+        }
         return std::nullopt;
     }
 

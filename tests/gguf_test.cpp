@@ -14,12 +14,12 @@ using brisk::GgufFile;
 using brisk::GgufType;
 using brisk::TensorType;
 
-#define CHECK(cond)                                                             \
-    do {                                                                        \
-        if (!(cond)) {                                                          \
+#define CHECK(cond)                                                                       \
+    do {                                                                                  \
+        if (!(cond)) {                                                                    \
             std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
-            std::exit(1);                                                       \
-        }                                                                       \
+            std::exit(1);                                                                 \
+        }                                                                                 \
     } while (0)
 
 // Builds GGUF bytes by hand so the parser is tested against the format, not
@@ -40,7 +40,9 @@ public:
     }
     Builder& type(GgufType t) { return put(static_cast<std::uint32_t>(t)); }
     Builder& pad_to(std::size_t alignment) {
-        while (bytes_.size() % alignment != 0) bytes_.push_back(std::byte{0});
+        while (bytes_.size() % alignment != 0) {
+            bytes_.push_back(std::byte{0});
+        }
         return *this;
     }
     std::vector<std::byte>& bytes() { return bytes_; }
@@ -70,9 +72,13 @@ std::vector<std::byte> sample_file() {
     b.put(static_cast<std::uint32_t>(TensorType::Q4_0)).put<std::uint64_t>(32);
 
     b.pad_to(32);
-    for (int i = 0; i < 6; ++i) b.put(static_cast<float>(i));
+    for (int i = 0; i < 6; ++i) {
+        b.put(static_cast<float>(i));
+    }
     b.pad_to(32);
-    for (int i = 0; i < 36; ++i) b.put(static_cast<std::uint8_t>(i));
+    for (int i = 0; i < 36; ++i) {
+        b.put(static_cast<std::uint8_t>(i));
+    }
     return b.bytes();
 }
 
@@ -188,7 +194,9 @@ void test_rejects_malformed_input() {
         b.str("t").put<std::uint32_t>(1).put<std::uint64_t>(33);
         b.put(static_cast<std::uint32_t>(TensorType::Q4_0)).put<std::uint64_t>(0);
         b.pad_to(32);
-        for (int i = 0; i < 64; ++i) b.put<std::uint8_t>(0);
+        for (int i = 0; i < 64; ++i) {
+            b.put<std::uint8_t>(0);
+        }
         CHECK(throws(b.bytes()));  // 33 weights is not a whole Q4_0 block
     }
 }
@@ -210,7 +218,9 @@ std::vector<std::byte> one_tensor_file(std::string_view name, std::uint8_t tag) 
     b.put(static_cast<std::uint32_t>(TensorType::IQ4_NL)).put<std::uint64_t>(0);
     b.pad_to(32);
     b.put(tag);
-    for (int i = 1; i < 18; ++i) b.put<std::uint8_t>(0);
+    for (int i = 1; i < 18; ++i) {
+        b.put<std::uint8_t>(0);
+    }
     return b.bytes();
 }
 

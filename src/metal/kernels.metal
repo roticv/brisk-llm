@@ -17,12 +17,12 @@ struct Q4Block {
 // What a matmul does with its result, so the elementwise work that follows
 // a projection rides along in the epilogue instead of in its own pass.
 enum : uint {
-    kStore = 0,        // out = acc
-    kResidual = 1,     // out = aux + acc (aux is the residual stream; out may alias it)
-    kSiluMul = 2,      // out = silu(aux) * acc (aux is the gate projection)
-    kReluSqrMul = 3,   // out = relu(aux)^2 * acc
-    kGeluMul = 4,      // out = gelu(aux) * acc (tanh approximation)
-    kMulGelu = 5,      // out = gelu(acc) * aux (Gemma 4's per-layer embedding gate)
+    kStore = 0,       // out = acc
+    kResidual = 1,    // out = aux + acc (aux is the residual stream; out may alias it)
+    kSiluMul = 2,     // out = silu(aux) * acc (aux is the gate projection)
+    kReluSqrMul = 3,  // out = relu(aux)^2 * acc
+    kGeluMul = 4,     // out = gelu(aux) * acc (tanh approximation)
+    kMulGelu = 5,     // out = gelu(acc) * aux (Gemma 4's per-layer embedding gate)
 };
 
 struct MatmulParams {
@@ -48,18 +48,23 @@ struct GemvParams {
 struct NormParams {
     uint dim;
     float eps;
-    uint half_out;  // write the half buffer instead of the float one
-    uint residual;  // add the normalised row to the residual buffer instead (Gemma's post-norms)
-    uint then_norm; // with residual: also write norm(residual) * w2 to out / out_half (the next pre-norm)
-    float out_scale; // with residual: the updated residual is multiplied by this (Gemma 4's layer scalar)
-    uint residual_half; // with residual: also write the updated residual as halves to residual_h (Gemma 4's gate input)
+    uint half_out;       // write the half buffer instead of the float one
+    uint residual;       // add the normalised row to the residual buffer instead (Gemma's post-norms)
+    uint then_norm;      // with residual: also write norm(residual) * w2 to out / out_half (the next pre-norm)
+    float out_scale;     // with residual: the updated residual is multiplied by this (Gemma 4's layer scalar)
+    uint residual_half;  // with residual: also write the updated residual as halves to residual_h (Gemma 4's gate input)
 };
 
 inline float epilogue(uint mode, float acc, float aux) {
     switch (mode) {
-        case kResidual: return aux + acc;
-        case kSiluMul: return aux / (1.0f + exp(-aux)) * acc;
-        case kReluSqrMul: { const float r = max(aux, 0.0f); return r * r * acc; }
+        case kResidual:
+            return aux + acc;
+        case kSiluMul:
+            return aux / (1.0f + exp(-aux)) * acc;
+        case kReluSqrMul: {
+            const float r = max(aux, 0.0f);
+            return r * r * acc;
+        }
         case kGeluMul: {
             // The argument is clamped: tanh is saturated by then, and the fast-math tanh overflows past it.
             const float z = clamp(0.7978845608f * (aux + 0.044715f * aux * aux * aux), -20.0f, 20.0f);
@@ -69,13 +74,14 @@ inline float epilogue(uint mode, float acc, float aux) {
             const float z = clamp(0.7978845608f * (acc + 0.044715f * acc * acc * acc), -20.0f, 20.0f);
             return 0.5f * acc * (1.0f + tanh(z)) * aux;
         }
-        default: return acc;
+        default:
+            return acc;
     }
 }
 
 struct RopeParams {
-    uint n;             // tokens in the batch
-    uint position0;     // position of the batch's first token
+    uint n;          // tokens in the batch
+    uint position0;  // position of the batch's first token
     uint head_count;
     uint kv_head_count;
     uint head_dim;
@@ -101,9 +107,9 @@ struct AttentionParams {
     uint head_dim;
     uint max_context;
     float scale;
-    uint write_half;  // also write the output as half, for the tiled output projection
-    uint splits;      // position ranges per (token block, kv head); > 1 writes partials for attention_combine
-    uint chunk;       // positions per split, a multiple of 8
+    uint write_half;    // also write the output as half, for the tiled output projection
+    uint splits;        // position ranges per (token block, kv head); > 1 writes partials for attention_combine
+    uint chunk;         // positions per split, a multiple of 8
     uint block_tokens;  // tokens per threadgroup of the batched kernel: kMaxQueries / group
     uint window;        // a token sees only the last `window` positions (0: all)
     uint head_blocks;   // threadgroups per (token or token block, kv head, split): the kv head's query heads are
@@ -114,12 +120,9 @@ struct AttentionParams {
 // ---- embedding ---------------------------------------------------------------
 
 // One thread per (token, block of 32): dequantises the token's row.
-kernel void embed_q4_0(device const uchar* table [[buffer(0)]],
-                       device const int* tokens [[buffer(1)]],
-                       device float* out [[buffer(2)]],
-                       constant uint& dim [[buffer(3)]],
-                       constant float& scale [[buffer(4)]],
-                       uint2 gid [[thread_position_in_grid]]) {
+kernel void embed_q4_0(device const uchar* table [[buffer(0)]], device const int* tokens [[buffer(1)]],
+                       device float* out [[buffer(2)]], constant uint& dim [[buffer(3)]],
+                       constant float& scale [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
     const uint block = gid.x, t = gid.y;
     const uint blocks = dim / 32;
     device const Q4Block* b = (device const Q4Block*)(table + ((ulong)tokens[t] * blocks + block) * 18);
@@ -137,27 +140,27 @@ kernel void embed_q4_0(device const uchar* table [[buffer(0)]],
 // ---- RMS norm ----------------------------------------------------------------
 
 // One threadgroup (256 threads) per row: out = x / sqrt(mean(x^2) + eps) * w.
-kernel void rms_norm(device const float* x [[buffer(0)]],
-                     device const float* w [[buffer(1)]],
-                     device float* out [[buffer(2)]],
-                     constant NormParams& p [[buffer(3)]],
-                     device half* out_half [[buffer(4)]],
-                     device float* residual [[buffer(5)]],
-                     device const float* w2 [[buffer(6)]],
-                     device half* residual_h [[buffer(7)]],
-                     uint row [[threadgroup_position_in_grid]],
-                     uint tid [[thread_index_in_threadgroup]],
-                     uint lane [[thread_index_in_simdgroup]],
-                     uint sg [[simdgroup_index_in_threadgroup]]) {
+kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                     device float* out [[buffer(2)]], constant NormParams& p [[buffer(3)]],
+                     device half* out_half [[buffer(4)]], device float* residual [[buffer(5)]],
+                     device const float* w2 [[buffer(6)]], device half* residual_h [[buffer(7)]],
+                     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float partial[8];
     device const float* in = x + row * p.dim;
     float sum = 0.0f;
-    for (uint i = tid; i < p.dim; i += 256) sum += in[i] * in[i];
+    for (uint i = tid; i < p.dim; i += 256) {
+        sum += in[i] * in[i];
+    }
     sum = simd_sum(sum);
-    if (lane == 0) partial[sg] = sum;
+    if (lane == 0) {
+        partial[sg] = sum;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float total = 0.0f;
-    for (uint i = 0; i < 8; ++i) total += partial[i];
+    for (uint i = 0; i < 8; ++i) {
+        total += partial[i];
+    }
     const float scale = rsqrt(total / float(p.dim) + p.eps);
     if (p.residual) {
         device float* r = residual + row * p.dim;
@@ -166,47 +169,63 @@ kernel void rms_norm(device const float* x [[buffer(0)]],
         for (uint i = tid; i < p.dim; i += 256) {
             const float v = (r[i] + in[i] * scale * w[i]) * p.out_scale;
             r[i] = v;
-            if (p.residual_half) rh[i] = half(v);
+            if (p.residual_half) {
+                rh[i] = half(v);
+            }
             sum2 += v * v;
         }
-        if (!p.then_norm) return;
+        if (!p.then_norm) {
+            return;
+        }
         // The next sub-block's pre-norm of the updated residual, in the same pass.
         sum2 = simd_sum(sum2);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0) partial[sg] = sum2;
+        if (lane == 0) {
+            partial[sg] = sum2;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float total2 = 0.0f;
-        for (uint i = 0; i < 8; ++i) total2 += partial[i];
+        for (uint i = 0; i < 8; ++i) {
+            total2 += partial[i];
+        }
         const float scale2 = rsqrt(total2 / float(p.dim) + p.eps);
         if (p.half_out) {
             device half* o = out_half + row * p.dim;
-            for (uint i = tid; i < p.dim; i += 256) o[i] = half(r[i] * scale2 * w2[i]);
+            for (uint i = tid; i < p.dim; i += 256) {
+                o[i] = half(r[i] * scale2 * w2[i]);
+            }
         } else {
             device float* o = out + row * p.dim;
-            for (uint i = tid; i < p.dim; i += 256) o[i] = r[i] * scale2 * w2[i];
+            for (uint i = tid; i < p.dim; i += 256) {
+                o[i] = r[i] * scale2 * w2[i];
+            }
         }
     } else if (p.half_out) {
         device half* o = out_half + row * p.dim;
-        for (uint i = tid; i < p.dim; i += 256) o[i] = half(in[i] * scale * w[i]);
+        for (uint i = tid; i < p.dim; i += 256) {
+            o[i] = half(in[i] * scale * w[i]);
+        }
     } else {
         device float* o = out + row * p.dim;
-        for (uint i = tid; i < p.dim; i += 256) o[i] = in[i] * scale * w[i];
+        for (uint i = tid; i < p.dim; i += 256) {
+            o[i] = in[i] * scale * w[i];
+        }
     }
 }
 
 // Gemma's final logit softcap: x = cap * tanh(x / cap).
-kernel void softcap(device float* x [[buffer(0)]],
-                    constant uint& count [[buffer(1)]],
-                    constant float& cap [[buffer(2)]],
-                    uint i [[thread_position_in_grid]]) {
-    if (i < count) x[i] = cap * precise::tanh(x[i] / cap);
+kernel void softcap(device float* x [[buffer(0)]], constant uint& count [[buffer(1)]],
+                    constant float& cap [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < count) {
+        x[i] = cap * precise::tanh(x[i] / cap);
+    }
 }
 
-kernel void to_half(device const float* in [[buffer(0)]],
-                    device half* out [[buffer(1)]],
-                    constant uint& count [[buffer(2)]],
-                    uint i [[thread_position_in_grid]]) {
-    if (i < count) out[i] = half(in[i]);
+kernel void to_half(device const float* in [[buffer(0)]], device half* out [[buffer(1)]],
+                    constant uint& count [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < count) {
+        out[i] = half(in[i]);
+    }
 }
 
 // LFM2's short convolution. in = [b | c | x] per token (3 * dim); the state
@@ -217,14 +236,13 @@ struct ConvParams {
     uint n, dim, taps, position0, write_half;
 };
 
-kernel void shortconv(device const float* in [[buffer(0)]],
-                      device const float* w [[buffer(1)]],
-                      device half* cache [[buffer(2)]],
-                      device float* out [[buffer(3)]],
-                      device half* out_half [[buffer(4)]],
-                      constant ConvParams& p [[buffer(5)]],
+kernel void shortconv(device const float* in [[buffer(0)]], device const float* w [[buffer(1)]],
+                      device half* cache [[buffer(2)]], device float* out [[buffer(3)]],
+                      device half* out_half [[buffer(4)]], constant ConvParams& p [[buffer(5)]],
                       uint i [[thread_position_in_grid]]) {
-    if (i >= p.n * p.dim) return;
+    if (i >= p.n * p.dim) {
+        return;
+    }
     const uint t = i / p.dim, d = i % p.dim;
     const uint pos = p.position0 + t;
     auto bx_at = [&](uint q) -> float {  // the state at position q
@@ -237,12 +255,16 @@ kernel void shortconv(device const float* in [[buffer(0)]],
     cache[pos * p.dim + d] = half(bx_at(pos));
     float sum = 0.0f;
     for (uint k = 0; k < p.taps; ++k) {
-        if (pos + k + 1 < p.taps) continue;
+        if (pos + k + 1 < p.taps) {
+            continue;
+        }
         sum += w[d * p.taps + k] * bx_at(pos + k + 1 - p.taps);
     }
     const float v = in[t * 3 * p.dim + p.dim + d] * sum;
     out[i] = v;
-    if (p.write_half) out_half[i] = half(v);
+    if (p.write_half) {
+        out_half[i] = half(v);
+    }
 }
 
 // ---- Qwen3.5 Gated DeltaNet ---------------------------------------------------
@@ -254,13 +276,12 @@ struct GdnConvParams {
     uint n, dim, taps;
 };
 
-kernel void gdn_conv(device const float* in [[buffer(0)]],
-                     device const float* w [[buffer(1)]],
-                     device const float* ring [[buffer(2)]],
-                     device float* out [[buffer(3)]],
-                     constant GdnConvParams& p [[buffer(4)]],
-                     uint i [[thread_position_in_grid]]) {
-    if (i >= p.n * p.dim) return;
+kernel void gdn_conv(device const float* in [[buffer(0)]], device const float* w [[buffer(1)]],
+                     device const float* ring [[buffer(2)]], device float* out [[buffer(3)]],
+                     constant GdnConvParams& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.n * p.dim) {
+        return;
+    }
     const uint t = i / p.dim, ch = i % p.dim;
     float sum = 0.0f;
     for (uint k = 0; k < p.taps; ++k) {
@@ -273,14 +294,13 @@ kernel void gdn_conv(device const float* in [[buffer(0)]],
 
 // The ring after the batch (the last taps - 1 inputs) and the snapshot ring
 // from before the batch's last token, both written fresh (the old ring is read).
-kernel void gdn_ring(device const float* in [[buffer(0)]],
-                     device const float* ring_old [[buffer(1)]],
-                     device float* ring_new [[buffer(2)]],
-                     device float* ring_snap [[buffer(3)]],
-                     constant GdnConvParams& p [[buffer(4)]],
-                     uint i [[thread_position_in_grid]]) {
+kernel void gdn_ring(device const float* in [[buffer(0)]], device const float* ring_old [[buffer(1)]],
+                     device float* ring_new [[buffer(2)]], device float* ring_snap [[buffer(3)]],
+                     constant GdnConvParams& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     const uint keep = p.taps - 1;
-    if (i >= keep * p.dim) return;
+    if (i >= keep * p.dim) {
+        return;
+    }
     const uint r = i / p.dim, ch = i % p.dim;
     auto input = [&](int tt) -> float {
         return tt >= 0 ? in[uint(tt) * p.dim + ch] : ring_old[uint(tt + int(keep)) * p.dim + ch];
@@ -299,31 +319,27 @@ struct GdnStepParams {
     float eps, q_scale;
 };
 
-kernel void gdn_step(device const float* conv [[buffer(0)]],
-                     device const float* z [[buffer(1)]],
-                     device const float* alpha [[buffer(2)]],
-                     device const float* beta [[buffer(3)]],
-                     device const float* A [[buffer(4)]],
-                     device const float* dt_bias [[buffer(5)]],
-                     device const float* norm_w [[buffer(6)]],
-                     device float* state [[buffer(7)]],
-                     device float* snap [[buffer(8)]],
-                     device float* out [[buffer(9)]],
-                     device half* out_h [[buffer(10)]],
-                     constant GdnStepParams& p [[buffer(11)]],
-                     uint h [[threadgroup_position_in_grid]],
-                     uint j [[thread_index_in_threadgroup]],
-                     uint lane [[thread_index_in_simdgroup]],
-                     uint sg [[simdgroup_index_in_threadgroup]]) {
+kernel void gdn_step(device const float* conv [[buffer(0)]], device const float* z [[buffer(1)]],
+                     device const float* alpha [[buffer(2)]], device const float* beta [[buffer(3)]],
+                     device const float* A [[buffer(4)]], device const float* dt_bias [[buffer(5)]],
+                     device const float* norm_w [[buffer(6)]], device float* state [[buffer(7)]],
+                     device float* snap [[buffer(8)]], device float* out [[buffer(9)]],
+                     device half* out_h [[buffer(10)]], constant GdnStepParams& p [[buffer(11)]],
+                     uint h [[threadgroup_position_in_grid]], uint j [[thread_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float q[256], k[256], v[256], red[3 * 8];
     const uint dim = p.dim, groups = (dim + 31) / 32;
     device float* S = state + h * dim * dim;
     auto reduce = [&](float x, uint slot) -> float {  // the threadgroup's sum of x
         x = simd_sum(x);
-        if (lane == 0) red[slot * 8 + sg] = x;
+        if (lane == 0) {
+            red[slot * 8 + sg] = x;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float total = 0.0f;
-        for (uint g = 0; g < groups; ++g) total += red[slot * 8 + g];
+        for (uint g = 0; g < groups; ++g) {
+            total += red[slot * 8 + g];
+        }
         return total;
     };
     for (uint t = 0; t < p.n; ++t) {
@@ -344,7 +360,9 @@ kernel void gdn_step(device const float* conv [[buffer(0)]],
         const float b = 1.0f / (1.0f + exp(-beta[t * p.heads + h]));
         if (t + 1 == p.n) {
             device float* Ss = snap + h * dim * dim;
-            for (uint i = 0; i < dim; ++i) Ss[i * dim + j] = S[i * dim + j];
+            for (uint i = 0; i < dim; ++i) {
+                Ss[i * dim + j] = S[i * dim + j];
+            }
         }
         float sk = 0.0f;
         for (uint i = 0; i < dim; ++i) {
@@ -375,25 +393,25 @@ struct GateParams {
     uint n, heads, head_dim;
 };
 
-kernel void split_qgate(device const float* qg [[buffer(0)]],
-                        device float* q [[buffer(1)]],
-                        device float* gate [[buffer(2)]],
-                        constant GateParams& p [[buffer(3)]],
+kernel void split_qgate(device const float* qg [[buffer(0)]], device float* q [[buffer(1)]],
+                        device float* gate [[buffer(2)]], constant GateParams& p [[buffer(3)]],
                         uint i [[thread_position_in_grid]]) {
     const uint qdim = p.heads * p.head_dim;
-    if (i >= p.n * qdim) return;
+    if (i >= p.n * qdim) {
+        return;
+    }
     const uint t = i / qdim, r = i % qdim, h = r / p.head_dim, d = r % p.head_dim;
     device const float* src = qg + t * 2 * qdim + h * 2 * p.head_dim;
     q[i] = src[d];
     gate[i] = src[p.head_dim + d];
 }
 
-kernel void sigmoid_mul(device float* a [[buffer(0)]],
-                        device const float* g [[buffer(1)]],
-                        device half* a_h [[buffer(2)]],
-                        constant uint& count [[buffer(3)]],
+kernel void sigmoid_mul(device float* a [[buffer(0)]], device const float* g [[buffer(1)]],
+                        device half* a_h [[buffer(2)]], constant uint& count [[buffer(3)]],
                         uint i [[thread_position_in_grid]]) {
-    if (i >= count) return;
+    if (i >= count) {
+        return;
+    }
     const float v = a[i] / (1.0f + exp(-g[i]));
     a[i] = v;
     a_h[i] = half(v);
@@ -406,13 +424,13 @@ struct PleParams {
     float table_scale;
 };
 
-kernel void ple_combine(device const float* proj [[buffer(0)]],
-                        device const float* table [[buffer(1)]],
-                        device float* out [[buffer(2)]],
-                        constant PleParams& p [[buffer(3)]],
+kernel void ple_combine(device const float* proj [[buffer(0)]], device const float* table [[buffer(1)]],
+                        device float* out [[buffer(2)]], constant PleParams& p [[buffer(3)]],
                         uint i [[thread_position_in_grid]]) {
     const uint all = p.layers * p.dim;
-    if (i >= p.n * all) return;
+    if (i >= p.n * all) {
+        return;
+    }
     const uint t = i / all, l = (i % all) / p.dim, d = i % p.dim;
     out[(l * p.n + t) * p.dim + d] = (proj[i] + table[i] * p.table_scale) * 0.70710678f;
 }
@@ -447,35 +465,39 @@ inline void q4_block_dequant(device const Q4Block* blk, thread float4 (&v)[8]) {
 // past the end are clamped (read, not written).
 constant uint kQ4Rows = 4;
 
-kernel void matmul_q4_0(device const uchar* w0 [[buffer(0)]],
-                        device const uchar* w1 [[buffer(1)]],
-                        device const uchar* w2 [[buffer(2)]],
-                        device const float* x [[buffer(3)]],
-                        device float* out0 [[buffer(4)]],
-                        device float* out1 [[buffer(5)]],
-                        device float* out2 [[buffer(6)]],
-                        constant GemvParams& p [[buffer(7)]],
-                        device const float* aux [[buffer(8)]],
-                        uint tg [[threadgroup_position_in_grid]],
-                        uint sg [[simdgroup_index_in_threadgroup]],
-                        uint lane [[thread_index_in_simdgroup]]) {
+kernel void matmul_q4_0(device const uchar* w0 [[buffer(0)]], device const uchar* w1 [[buffer(1)]],
+                        device const uchar* w2 [[buffer(2)]], device const float* x [[buffer(3)]],
+                        device float* out0 [[buffer(4)]], device float* out1 [[buffer(5)]],
+                        device float* out2 [[buffer(6)]], constant GemvParams& p [[buffer(7)]],
+                        device const float* aux [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const bool paired = p.paired != 0;
     constexpr uint R = kQ4Rows, RM = kQ4Rows / 2;
     const uint groups0 = paired ? (p.rows[0] + RM - 1) / RM : (p.rows[0] + R - 1) / R;
     const uint groups1 = paired ? 0 : (p.rows[1] + R - 1) / R, groups2 = paired ? 0 : (p.rows[2] + R - 1) / R;
     const uint item = tg * 2 + sg;
-    if (item >= (groups0 + groups1 + groups2) * p.n) return;
+    if (item >= (groups0 + groups1 + groups2) * p.n) {
+        return;
+    }
     uint group = item / p.n;
     const uint t = item % p.n;
     device const uchar* w;
     device float* out;
     uint rows;
     if (group < groups0) {
-        w = w0; out = out0; rows = p.rows[0];
+        w = w0;
+        out = out0;
+        rows = p.rows[0];
     } else if (group < groups0 + groups1) {
-        group -= groups0; w = w1; out = out1; rows = p.rows[1];
+        group -= groups0;
+        w = w1;
+        out = out1;
+        rows = p.rows[1];
     } else {
-        group -= groups0 + groups1; w = w2; out = out2; rows = p.rows[2];
+        group -= groups0 + groups1;
+        w = w2;
+        out = out2;
+        rows = p.rows[2];
     }
     const uint blocks = p.cols / 32;
     const ulong row_bytes = (ulong)blocks * 18;
@@ -490,7 +512,9 @@ kernel void matmul_q4_0(device const uchar* w0 [[buffer(0)]],
     device const float* yb = x + t * p.cols + ix * 32 + il;
 
     float sumf[R];
-    for (uint s = 0; s < R; ++s) sumf[s] = 0.0f;
+    for (uint s = 0; s < R; ++s) {
+        sumf[s] = 0.0f;
+    }
     for (uint ib = ix; ib < blocks; ib += 16) {
         float yl[16];
         float sumy = 0.0f;
@@ -517,15 +541,21 @@ kernel void matmul_q4_0(device const uchar* w0 [[buffer(0)]],
         yb += 32 * 16;
     }
     float total[R];
-    for (uint s = 0; s < R; ++s) total[s] = simd_sum(sumf[s]);
+    for (uint s = 0; s < R; ++s) {
+        total[s] = simd_sum(sumf[s]);
+    }
     if (lane == 0) {
         if (paired) {
             for (uint i = 0; i < RM; ++i) {
-                if (row0 + i < rows) out[t * rows + row0 + i] = epilogue(p.mode, total[2 * i + 1], total[2 * i]);
+                if (row0 + i < rows) {
+                    out[t * rows + row0 + i] = epilogue(p.mode, total[2 * i + 1], total[2 * i]);
+                }
             }
         } else {
             for (uint s = 0; s < R; ++s) {
-                if (row0 + s < rows) out[t * rows + row0 + s] = epilogue(p.mode, total[s], aux[t * rows + row0 + s]);
+                if (row0 + s < rows) {
+                    out[t * rows + row0 + s] = epilogue(p.mode, total[s], aux[t * rows + row0 + s]);
+                }
             }
         }
     }
@@ -574,7 +604,7 @@ inline void q5k_subblock(device const uchar* row, uint sub, thread float4 (&v)[8
     uint scale, min;
     q4k_scale_min(blk + 4, j, scale, min);
     const float ds = d * float(scale), dm = dmin * float(min);
-    device const uint* qh = (device const uint*)(blk + 16);                  // 176 k + 16: 4-byte aligned
+    device const uint* qh = (device const uint*)(blk + 16);  // 176 k + 16: 4-byte aligned
     device const uint* q = (device const uint*)(blk + 48 + (j / 2) * 32);
     const uint shift = (j % 2) * 4;
     for (uint k = 0; k < 8; ++k) {
@@ -589,14 +619,16 @@ inline void q6k_subblock(device const uchar* row, uint sub, thread float4 (&v)[8
     device const uchar* blk = row + (sub / 8) * 210;
     const uint j = sub % 8, half_ = j / 4, m = j % 4;
     const float d = float(*(device const half*)(blk + 208));
-    const float s0 = d * float(int(as_type<char>(blk[192 + 2 * j]))), s1 = d * float(int(as_type<char>(blk[192 + 2 * j + 1])));
+    const float s0 = d * float(int(as_type<char>(blk[192 + 2 * j]))),
+                s1 = d * float(int(as_type<char>(blk[192 + 2 * j + 1])));
     device const ushort* ql = (device const ushort*)(blk + half_ * 64 + (m % 2) * 32);  // 2-byte aligned
     device const ushort* qh = (device const ushort*)(blk + 128 + half_ * 32);
     const uint lshift = (m / 2) * 4, hshift = 2 * m;
     for (uint k = 0; k < 8; ++k) {
         const uint lo = uint(ql[2 * k]) | (uint(ql[2 * k + 1]) << 16);
         const uint hi = uint(qh[2 * k]) | (uint(qh[2 * k + 1]) << 16);
-        const uint4 q = (uint4(lo) >> (uint4(0, 8, 16, 24) + lshift) & 0xF) | ((uint4(hi) >> (uint4(0, 8, 16, 24) + hshift) & 3) << 4);
+        const uint4 q = (uint4(lo) >> (uint4(0, 8, 16, 24) + lshift) & 0xF) |
+                        ((uint4(hi) >> (uint4(0, 8, 16, 24) + hshift) & 3) << 4);
         v[k] = (float4(q) - 32.0f) * (k < 4 ? s0 : s1);
     }
 }
@@ -623,8 +655,8 @@ inline void q5_0_subblock(device const uchar* row, uint sub, thread float4 (&v)[
     for (uint k = 0; k < 4; ++k) {
         const uint w = uint(u[3 + 2 * k]) | (uint(u[4 + 2 * k]) << 16);  // nibble bytes 4k .. 4k+3
         const uint4 lo = uint4(w) >> uint4(0, 8, 16, 24) & 0xF, hi = uint4(w) >> uint4(4, 12, 20, 28) & 0xF;
-        const uint4 blo = (uint4(qh) >> (uint4(0, 1, 2, 3) + 4 * k) & 1) << 4;        // bits 4k .. 4k+3
-        const uint4 bhi = (uint4(qh) >> (uint4(16, 17, 18, 19) + 4 * k) & 1) << 4;    // bits 16+4k ..
+        const uint4 blo = (uint4(qh) >> (uint4(0, 1, 2, 3) + 4 * k) & 1) << 4;      // bits 4k .. 4k+3
+        const uint4 bhi = (uint4(qh) >> (uint4(16, 17, 18, 19) + 4 * k) & 1) << 4;  // bits 16+4k ..
         v[k] = (float4(lo | blo) - 16.0f) * d;
         v[4 + k] = (float4(hi | bhi) - 16.0f) * d;
     }
@@ -636,7 +668,7 @@ inline void q8_0_subblock(device const uchar* row, uint sub, thread float4 (&v)[
     device const ushort* u = (device const ushort*)blk;
     const float d = float(as_type<half>(u[0]));
     for (uint k = 0; k < 8; ++k) {
-        const uint w = uint(u[1 + 2 * k]) | (uint(u[2 + 2 * k]) << 16);  // bytes 4k .. 4k+3
+        const uint w = uint(u[1 + 2 * k]) | (uint(u[2 + 2 * k]) << 16);               // bytes 4k .. 4k+3
         const int4 q = (int4(uint4(w) >> uint4(0, 8, 16, 24) & 0xFF) ^ 0x80) - 0x80;  // sign-extend
         v[k] = float4(q) * d;
     }
@@ -645,23 +677,41 @@ inline void q8_0_subblock(device const uchar* row, uint sub, thread float4 (&v)[
 // Row stride in bytes of a format with 32-value sub-blocks: 2 = Q4_K, 3 = Q6_K, 4 = Q4_1, 5 = Q5_0, 6 = Q8_0, 7 = Q5_K.
 inline ulong subblock_row_bytes(uint format, uint cols) {
     switch (format) {
-        case 2: return (ulong)(cols / 256) * 144;
-        case 3: return (ulong)(cols / 256) * 210;
-        case 7: return (ulong)(cols / 256) * 176;
-        case 4: return (ulong)(cols / 32) * 20;
-        case 5: return (ulong)(cols / 32) * 22;
-        default: return (ulong)(cols / 32) * 34;
+        case 2:
+            return (ulong)(cols / 256) * 144;
+        case 3:
+            return (ulong)(cols / 256) * 210;
+        case 7:
+            return (ulong)(cols / 256) * 176;
+        case 4:
+            return (ulong)(cols / 32) * 20;
+        case 5:
+            return (ulong)(cols / 32) * 22;
+        default:
+            return (ulong)(cols / 32) * 34;
     }
 }
 
 inline void subblock_dequant(uint format, device const uchar* row, uint sub, thread float4 (&v)[8]) {
     switch (format) {
-        case 2: q4k_subblock(row, sub, v); break;
-        case 3: q6k_subblock(row, sub, v); break;
-        case 7: q5k_subblock(row, sub, v); break;
-        case 4: q4_1_subblock(row, sub, v); break;
-        case 5: q5_0_subblock(row, sub, v); break;
-        default: q8_0_subblock(row, sub, v); break;
+        case 2:
+            q4k_subblock(row, sub, v);
+            break;
+        case 3:
+            q6k_subblock(row, sub, v);
+            break;
+        case 7:
+            q5k_subblock(row, sub, v);
+            break;
+        case 4:
+            q4_1_subblock(row, sub, v);
+            break;
+        case 5:
+            q5_0_subblock(row, sub, v);
+            break;
+        default:
+            q8_0_subblock(row, sub, v);
+            break;
     }
 }
 
@@ -676,20 +726,24 @@ inline void q4k_half16(device const uchar* row, uint sub, uint high, thread half
     const half dm = half(float(*(device const half*)(blk + 2)) * float(min));
     device const uint* q = (device const uint*)(blk + 16 + (j / 2) * 32) + high * 4;
     const uint shift = (j % 2) * 4;
-    for (uint k = 0; k < 4; ++k) v[k] = half4(uint4(q[k]) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * ds - dm;
+    for (uint k = 0; k < 4; ++k) {
+        v[k] = half4(uint4(q[k]) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * ds - dm;
+    }
 }
 
 inline void q6k_half16(device const uchar* row, uint sub, uint high, thread half4 (&v)[4]) {
     device const uchar* blk = row + (sub / 8) * 210;
     const uint j = sub % 8, half_ = j / 4, m = j % 4;
-    const half scale = half(float(*(device const half*)(blk + 208)) * float(int(as_type<char>(blk[192 + 2 * j + high]))));
+    const half scale =
+            half(float(*(device const half*)(blk + 208)) * float(int(as_type<char>(blk[192 + 2 * j + high]))));
     device const ushort* ql = (device const ushort*)(blk + half_ * 64 + (m % 2) * 32) + high * 8;
     device const ushort* qh = (device const ushort*)(blk + 128 + half_ * 32) + high * 8;
     const uint lshift = (m / 2) * 4, hshift = 2 * m;
     for (uint k = 0; k < 4; ++k) {
         const uint lo = uint(ql[2 * k]) | (uint(ql[2 * k + 1]) << 16);
         const uint hi = uint(qh[2 * k]) | (uint(qh[2 * k + 1]) << 16);
-        const uint4 q = (uint4(lo) >> (uint4(0, 8, 16, 24) + lshift) & 0xF) | ((uint4(hi) >> (uint4(0, 8, 16, 24) + hshift) & 3) << 4);
+        const uint4 q = (uint4(lo) >> (uint4(0, 8, 16, 24) + lshift) & 0xF) |
+                        ((uint4(hi) >> (uint4(0, 8, 16, 24) + hshift) & 3) << 4);
         v[k] = (half4(q) - 32.0h) * scale;
     }
 }
@@ -699,35 +753,41 @@ inline void q41_half16(device const uchar* row, uint sub, uint high, thread half
     const half d = *(device const half*)blk, m = *(device const half*)(blk + 2);
     device const uint* q = (device const uint*)(blk + 4);
     const uint shift = high * 4;
-    for (uint k = 0; k < 4; ++k) v[k] = half4(uint4(q[k]) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * d + m;
+    for (uint k = 0; k < 4; ++k) {
+        v[k] = half4(uint4(q[k]) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * d + m;
+    }
 }
 
 inline void subblock_half16(uint format, device const uchar* row, uint sub, uint high, thread half4 (&v)[4]) {
-    if (format == 2) q4k_half16(row, sub, high, v);
-    else if (format == 3) q6k_half16(row, sub, high, v);
-    else if (format == 4) q41_half16(row, sub, high, v);
-    else {  // Q5_0 and Q8_0: through the float sub-block (the tile is not their hot path)
+    if (format == 2) {
+        q4k_half16(row, sub, high, v);
+    } else if (format == 3) {
+        q6k_half16(row, sub, high, v);
+    } else if (format == 4) {
+        q41_half16(row, sub, high, v);
+    } else {  // Q5_0 and Q8_0: through the float sub-block (the tile is not their hot path)
         float4 full[8];
         subblock_dequant(format, row, sub, full);
-        for (uint k = 0; k < 4; ++k) v[k] = half4(full[high * 4 + k]);
+        for (uint k = 0; k < 4; ++k) {
+            v[k] = half4(full[high * 4 + k]);
+        }
     }
 }
 
 // Embedding rows of a K-quant table: one thread per (token, sub-block of 32).
 constant uint kEmbedFormat [[function_constant(3)]];  // 2 = Q4_K, 3 = Q6_K, 4 = Q4_1, 5 = Q5_0, 6 = Q8_0
 
-kernel void embed_k(device const uchar* table [[buffer(0)]],
-                    device const int* tokens [[buffer(1)]],
-                    device float* out [[buffer(2)]],
-                    constant uint& dim [[buffer(3)]],
-                    constant float& scale [[buffer(4)]],
-                    uint2 gid [[thread_position_in_grid]]) {
+kernel void embed_k(device const uchar* table [[buffer(0)]], device const int* tokens [[buffer(1)]],
+                    device float* out [[buffer(2)]], constant uint& dim [[buffer(3)]],
+                    constant float& scale [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
     const uint sub = gid.x, t = gid.y;
     device const uchar* row = table + (ulong)tokens[t] * subblock_row_bytes(kEmbedFormat, dim);
     float4 v[8];
     subblock_dequant(kEmbedFormat, row, sub, v);
     device float4* o = (device float4*)(out + t * dim + sub * 32);
-    for (uint k = 0; k < 8; ++k) o[k] = v[k] * scale;
+    for (uint k = 0; k < 8; ++k) {
+        o[k] = v[k] * scale;
+    }
 }
 
 // Gemv for K-quant matrices, each matrix's format given at run time (so a
@@ -736,34 +796,41 @@ kernel void embed_k(device const uchar* table [[buffer(0)]],
 // simdgroups per threadgroup over consecutive row pairs, the lanes taking
 // 32-value sub-blocks in turn.
 
-kernel void matmul_k(device const uchar* w0 [[buffer(0)]],
-                     device const uchar* w1 [[buffer(1)]],
-                     device const uchar* w2 [[buffer(2)]],
-                     device const float* x [[buffer(3)]],
-                     device float* out0 [[buffer(4)]],
-                     device float* out1 [[buffer(5)]],
-                     device float* out2 [[buffer(6)]],
-                     constant GemvParams& p [[buffer(7)]],
-                     device const float* aux [[buffer(8)]],
-                     uint tg [[threadgroup_position_in_grid]],
-                     uint sg [[simdgroup_index_in_threadgroup]],
-                     uint lane [[thread_index_in_simdgroup]]) {
+kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w1 [[buffer(1)]],
+                     device const uchar* w2 [[buffer(2)]], device const float* x [[buffer(3)]],
+                     device float* out0 [[buffer(4)]], device float* out1 [[buffer(5)]],
+                     device float* out2 [[buffer(6)]], constant GemvParams& p [[buffer(7)]],
+                     device const float* aux [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const bool paired = p.paired != 0;
     const uint pairs0 = paired ? p.rows[0] : (p.rows[0] + 1) / 2;
     const uint pairs1 = paired ? 0 : (p.rows[1] + 1) / 2, pairs2 = paired ? 0 : (p.rows[2] + 1) / 2;
     const uint item = tg * 4 + sg;
-    if (item >= (pairs0 + pairs1 + pairs2) * p.n) return;
+    if (item >= (pairs0 + pairs1 + pairs2) * p.n) {
+        return;
+    }
     uint pair = item / p.n;
     const uint t = item % p.n;
     device const uchar* w;
     device float* out;
     uint rows, format;
     if (pair < pairs0) {
-        w = w0; out = out0; rows = p.rows[0]; format = p.formats[0];
+        w = w0;
+        out = out0;
+        rows = p.rows[0];
+        format = p.formats[0];
     } else if (pair < pairs0 + pairs1) {
-        pair -= pairs0; w = w1; out = out1; rows = p.rows[1]; format = p.formats[1];
+        pair -= pairs0;
+        w = w1;
+        out = out1;
+        rows = p.rows[1];
+        format = p.formats[1];
     } else {
-        pair -= pairs0 + pairs1; w = w2; out = out2; rows = p.rows[2]; format = p.formats[2];
+        pair -= pairs0 + pairs1;
+        w = w2;
+        out = out2;
+        rows = p.rows[2];
+        format = p.formats[2];
     }
     const ulong row_bytes = subblock_row_bytes(format, p.cols);
     const uint row0 = paired ? pair : pair * 2;
@@ -825,9 +892,13 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]],
                                      (lo[2] + lo[3] * (1.0f / 256.0f)) * float(sc8[1]) * (1.0f / 16.0f) +
                                      (hi[0] + hi[1] * (1.0f / 256.0f)) * float(sc8[4]) +
                                      (hi[2] + hi[3] * (1.0f / 256.0f)) * float(sc8[5]) * (1.0f / 16.0f)) -
-                                dmin * (sumy[0] * float(sc8[2]) + sumy[1] * float(sc8[3]) + sumy[2] * float(sc8[6]) + sumy[3] * float(sc8[7]));
-                if (r == 0) acc0 += v;
-                else acc1 += v;
+                                dmin * (sumy[0] * float(sc8[2]) + sumy[1] * float(sc8[3]) + sumy[2] * float(sc8[6]) +
+                                        sumy[3] * float(sc8[7]));
+                if (r == 0) {
+                    acc0 += v;
+                } else {
+                    acc1 += v;
+                }
             }
         }
     }
@@ -851,7 +922,9 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]],
             out[t * rows + row0] = epilogue(p.mode, acc1, acc0);
         } else {
             out[t * rows + row0] = epilogue(p.mode, acc0, aux[t * rows + row0]);
-            if (two) out[t * rows + row0 + 1] = epilogue(p.mode, acc1, aux[t * rows + row0 + 1]);
+            if (two) {
+                out[t * rows + row0 + 1] = epilogue(p.mode, acc1, aux[t * rows + row0 + 1]);
+            }
         }
     }
 }
@@ -867,9 +940,7 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]],
 // in {0, 1, 2}; `bytes` is the word spread over the components (word >> 0,
 // 8, 16, 24). The -1 offset is applied by the caller as a subtraction of the
 // activations' sum: sum((q - 1) x) = sum(q x) - sum(x).
-inline float4 tq2_codes(uint4 bytes, uint l) {
-    return float4(extract_bits(bytes, 2 * l, 2));
-}
+inline float4 tq2_codes(uint4 bytes, uint l) { return float4(extract_bits(bytes, 2 * l, 2)); }
 
 // Gemv for TQ2_0 matrices, structured after llama.cpp's kernel_mul_mv_tq2_0:
 // four row streams per simdgroup (rows r .. r + 3 of one matrix, or rows r,
@@ -887,36 +958,40 @@ constant uint kTernaryRows = 8;  // row streams per simdgroup (the host dispatch
 constant uint kTernaryVariant [[function_constant(1)]];
 constant bool kTernaryHasVariant = is_function_constant_defined(kTernaryVariant);
 
-kernel void matmul_tq2_0(device const uchar* w0 [[buffer(0)]],
-                         device const uchar* w1 [[buffer(1)]],
-                         device const uchar* w2 [[buffer(2)]],
-                         device const float* x [[buffer(3)]],
-                         device float* out0 [[buffer(4)]],
-                         device float* out1 [[buffer(5)]],
-                         device float* out2 [[buffer(6)]],
-                         constant GemvParams& p [[buffer(7)]],
-                         device const float* aux [[buffer(8)]],
-                         uint tg [[threadgroup_position_in_grid]],
-                         uint sg [[simdgroup_index_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]]) {
+kernel void matmul_tq2_0(device const uchar* w0 [[buffer(0)]], device const uchar* w1 [[buffer(1)]],
+                         device const uchar* w2 [[buffer(2)]], device const float* x [[buffer(3)]],
+                         device float* out0 [[buffer(4)]], device float* out1 [[buffer(5)]],
+                         device float* out2 [[buffer(6)]], constant GemvParams& p [[buffer(7)]],
+                         device const float* aux [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const bool paired = p.paired != 0;
-    constexpr uint R = kTernaryRows;           // row streams per simdgroup
-    constexpr uint RM = kTernaryRows / 2;      // rows per matrix when paired
+    constexpr uint R = kTernaryRows;       // row streams per simdgroup
+    constexpr uint RM = kTernaryRows / 2;  // rows per matrix when paired
     const uint groups0 = paired ? (p.rows[0] + RM - 1) / RM : (p.rows[0] + R - 1) / R;
     const uint groups1 = paired ? 0 : (p.rows[1] + R - 1) / R, groups2 = paired ? 0 : (p.rows[2] + R - 1) / R;
     const uint item = tg * 2 + sg;
-    if (item >= (groups0 + groups1 + groups2) * p.n) return;
+    if (item >= (groups0 + groups1 + groups2) * p.n) {
+        return;
+    }
     uint group = item / p.n;
     const uint t = item % p.n;
     device const uchar* w;
     device float* out;
     uint rows;
     if (group < groups0) {
-        w = w0; out = out0; rows = p.rows[0];
+        w = w0;
+        out = out0;
+        rows = p.rows[0];
     } else if (group < groups0 + groups1) {
-        group -= groups0; w = w1; out = out1; rows = p.rows[1];
+        group -= groups0;
+        w = w1;
+        out = out1;
+        rows = p.rows[1];
     } else {
-        group -= groups0 + groups1; w = w2; out = out2; rows = p.rows[2];
+        group -= groups0 + groups1;
+        w = w2;
+        out = out2;
+        rows = p.rows[2];
     }
     const uint blocks = p.cols / 256;
     const ulong row_bytes = (ulong)blocks * 66;
@@ -931,7 +1006,9 @@ kernel void matmul_tq2_0(device const uchar* w0 [[buffer(0)]],
     device const float4* yb4 = (device const float4*)(x + t * p.cols + 4 * htg + blk * 256);
 
     float sumf[R];
-    for (uint s = 0; s < R; ++s) sumf[s] = 0.0f;
+    for (uint s = 0; s < R; ++s) {
+        sumf[s] = 0.0f;
+    }
     for (uint ib = blk; ib < blocks; ib += 4) {
         for (uint h = 0; h < 2; ++h) {
             // y_l holds the activations of the lane's 4 bytes at bit pair l; the
@@ -965,15 +1042,21 @@ kernel void matmul_tq2_0(device const uchar* w0 [[buffer(0)]],
         yb4 += 256;  // 4 blocks on
     }
     float total[R];
-    for (uint s = 0; s < R; ++s) total[s] = simd_sum(sumf[s]);
+    for (uint s = 0; s < R; ++s) {
+        total[s] = simd_sum(sumf[s]);
+    }
     if (lane == 0) {
         if (paired) {
             for (uint i = 0; i < RM; ++i) {
-                if (row0 + i < rows) out[t * rows + row0 + i] = epilogue(p.mode, total[2 * i + 1], total[2 * i]);
+                if (row0 + i < rows) {
+                    out[t * rows + row0 + i] = epilogue(p.mode, total[2 * i + 1], total[2 * i]);
+                }
             }
         } else {
             for (uint s = 0; s < R; ++s) {
-                if (row0 + s < rows) out[t * rows + row0 + s] = epilogue(p.mode, total[s], aux[t * rows + row0 + s]);
+                if (row0 + s < rows) {
+                    out[t * rows + row0 + s] = epilogue(p.mode, total[s], aux[t * rows + row0 + s]);
+                }
             }
         }
     }
@@ -991,18 +1074,15 @@ kernel void matmul_tq2_0(device const uchar* w0 [[buffer(0)]],
 // The tile's weight format: 0 = Q4_0, 1 = TQ2_0, 2 = Q4_K, 3 = Q6_K, 4 = Q4_1, 5 = Q5_0, 6 = Q8_0 (a function constant, so each is its own pipeline).
 constant uint kTileFormat [[function_constant(0)]];
 
-kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]],
-                           device const half* x [[buffer(1)]],
-                           device float* out [[buffer(2)]],
-                           constant MatmulParams& p [[buffer(3)]],
-                           device const float* aux [[buffer(4)]],
-                           device half* out_half [[buffer(5)]],
-                           uint2 tg [[threadgroup_position_in_grid]],
-                           uint tid [[thread_index_in_threadgroup]],
+kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const half* x [[buffer(1)]],
+                           device float* out [[buffer(2)]], constant MatmulParams& p [[buffer(3)]],
+                           device const float* aux [[buffer(4)]], device half* out_half [[buffer(5)]],
+                           uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half4 shared4[2 * 64 * 32 / 4];  // declared as half4 for the alignment of the vector stores
-    threadgroup half* sa = (threadgroup half*)shared4;  // weights: block (kb, rb) at 64 * (kb * 8 + rb), [k % 8][row % 8]
-    threadgroup half* sb = sa + 64 * 32;                // activations: block (tb, kb) at 64 * (tb * 4 + kb), [t % 8][k % 8]
+    threadgroup half* sa =
+            (threadgroup half*)shared4;   // weights: block (kb, rb) at 64 * (kb * 8 + rb), [k % 8][row % 8]
+    threadgroup half* sb = sa + 64 * 32;  // activations: block (tb, kb) at 64 * (tb * 4 + kb), [t % 8][k % 8]
     const uint row0 = tg.x * 64, t0 = tg.y * 64;
     const uint blocks = p.cols / 32;  // steps of 32 columns
     const bool ternary = kTileFormat == 1;
@@ -1010,7 +1090,9 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]],
 
     simdgroup_float8x8 acc[4][4];  // [token block][row block]
     for (uint i = 0; i < 4; ++i) {
-        for (uint j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+        for (uint j = 0; j < 4; ++j) {
+            acc[i][j] = simdgroup_float8x8(0.0f);
+        }
     }
 
     const uint st = (sg / 2) * 32, sr = (sg % 2) * 32;  // this simdgroup's quarter of the tile
@@ -1020,8 +1102,9 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]],
     const uint r = tid / 2, high = tid % 2;
     const uint t = tid % 64, k0 = (tid / 64) * 16;
     const bool valid = t0 + t < p.n;
-    const ulong row_bytes = kTileFormat == 0 ? (ulong)blocks * 18
-                            : kTileFormat == 1 ? (ulong)(p.cols / 256) * 66 : subblock_row_bytes(kTileFormat, p.cols);
+    const ulong row_bytes = kTileFormat == 0   ? (ulong)blocks * 18
+                            : kTileFormat == 1 ? (ulong)(p.cols / 256) * 66
+                                               : subblock_row_bytes(kTileFormat, p.cols);
     device const uchar* wrow = w + (ulong)(row0 + r) * row_bytes;
     device const half4* xsrc = (device const half4*)(x + (t0 + (valid ? t : 0)) * p.cols + k0);
     threadgroup half* wdst = sa + 64 * ((high * 2) * 8 + r / 8) + r % 8;  // k = high * 16, then + 8 per block
@@ -1045,18 +1128,24 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]],
             tl = (c0 % 128) / 32;
             wd = *(device const half*)(blk + 64);
             device const ushort* u = (device const ushort*)(blk + j + 16 * high);
-            for (uint i = 0; i < 8; ++i) wq[i] = u[i];
+            for (uint i = 0; i < 8; ++i) {
+                wq[i] = u[i];
+            }
         } else {
             device const Q4Block* blk = (device const Q4Block*)(wrow + b * 18);
             wd = blk->d;
-            for (uint i = 0; i < 8; ++i) wq[i] = blk->qs[i];
+            for (uint i = 0; i < 8; ++i) {
+                wq[i] = blk->qs[i];
+            }
         }
-        for (uint k = 0; k < 4; ++k) xv[k] = valid ? xsrc[b * 8 + k] : half4(0.0h);
+        for (uint k = 0; k < 4; ++k) {
+            xv[k] = valid ? xsrc[b * 8 + k] : half4(0.0h);
+        }
     };
     auto store = [&]() {
         for (uint k = 0; k < 4; ++k) {
             const uint wv = uint(wq[2 * k]) | (uint(wq[2 * k + 1]) << 16);
-            const half4 v = kquant ? kv[k]
+            const half4 v = kquant    ? kv[k]
                             : ternary ? (half4(extract_bits(uint4(wv) >> uint4(0, 8, 16, 24), 2 * tl, 2)) - 1.0h) * wd
                                       : (half4(uint4(wv) >> (uint4(0, 8, 16, 24) + shift) & 0xF) - 8.0h) * wd;
             // Elements 4k .. 4k+3 of this half: k index 4k + j; block 4k/8, row within block 4k%8 + j.
@@ -1076,14 +1165,22 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]],
     for (uint b = 0; b < blocks; ++b) {
         store();
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (b + 1 < blocks) load(b + 1);
+        if (b + 1 < blocks) {
+            load(b + 1);
+        }
 
         for (uint kb = 0; kb < 4; ++kb) {
             simdgroup_half8x8 ma[4], mb[4];
-            for (uint i = 0; i < 4; ++i) simdgroup_load(ma[i], sa + 64 * (kb * 8 + sr / 8 + i), 8);
-            for (uint j = 0; j < 4; ++j) simdgroup_load(mb[j], sb + 64 * ((st / 8 + j) * 4 + kb), 8);
+            for (uint i = 0; i < 4; ++i) {
+                simdgroup_load(ma[i], sa + 64 * (kb * 8 + sr / 8 + i), 8);
+            }
             for (uint j = 0; j < 4; ++j) {
-                for (uint i = 0; i < 4; ++i) simdgroup_multiply_accumulate(acc[j][i], mb[j], ma[i], acc[j][i]);
+                simdgroup_load(mb[j], sb + 64 * ((st / 8 + j) * 4 + kb), 8);
+            }
+            for (uint j = 0; j < 4; ++j) {
+                for (uint i = 0; i < 4; ++i) {
+                    simdgroup_multiply_accumulate(acc[j][i], mb[j], ma[i], acc[j][i]);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1095,7 +1192,9 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]],
     for (uint pass = 0; pass < 2; ++pass) {
         if (sg / 2 == pass) {
             for (uint j = 0; j < 4; ++j) {
-                for (uint i = 0; i < 4; ++i) simdgroup_store(acc[j][i], tile + (8 * j) * 64 + sr + 8 * i, 64);
+                for (uint i = 0; i < 4; ++i) {
+                    simdgroup_store(acc[j][i], tile + (8 * j) * 64 + sr + 8 * i, 64);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1105,7 +1204,9 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]],
                 const ulong o = (ulong)(t0 + tt) * p.rows + row0 + rr;
                 const float v = epilogue(p.mode, tile[(i / 64) * 64 + rr], p.mode == kStore ? 0.0f : aux[o]);
                 out[o] = v;
-                if (p.write_half) out_half[o] = half(v);
+                if (p.write_half) {
+                    out_half[o] = half(v);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1117,54 +1218,58 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]],
 // One simdgroup per (token, head). Heads 0 .. head_count-1 are query heads
 // (normalised and rotated in place); the rest are key heads (normalised,
 // rotated and written to the cache, with the matching value row copied).
-kernel void qk_norm_rope(device float* q [[buffer(0)]],
-                         device float* k_stage [[buffer(1)]],
-                         device const float* v_stage [[buffer(2)]],
-                         device const float* q_norm [[buffer(3)]],
-                         device const float* k_norm [[buffer(4)]],
-                         device half* k_cache [[buffer(5)]],
-                         device half* v_cache [[buffer(6)]],
-                         constant RopeParams& p [[buffer(7)]],
-                         device const float* q_bias [[buffer(8)]],
-                         device const float* k_bias [[buffer(9)]],
-                         device const float* v_bias [[buffer(10)]],
-                         device const float* factors [[buffer(11)]],
-                         device float* v_stage_out [[buffer(12)]],
-                         uint tg [[threadgroup_position_in_grid]],
-                         uint sg [[simdgroup_index_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]]) {
+kernel void qk_norm_rope(device float* q [[buffer(0)]], device float* k_stage [[buffer(1)]],
+                         device const float* v_stage [[buffer(2)]], device const float* q_norm [[buffer(3)]],
+                         device const float* k_norm [[buffer(4)]], device half* k_cache [[buffer(5)]],
+                         device half* v_cache [[buffer(6)]], constant RopeParams& p [[buffer(7)]],
+                         device const float* q_bias [[buffer(8)]], device const float* k_bias [[buffer(9)]],
+                         device const float* v_bias [[buffer(10)]], device const float* factors [[buffer(11)]],
+                         device float* v_stage_out [[buffer(12)]], uint tg [[threadgroup_position_in_grid]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint item = tg * 4 + sg;
     const uint heads = p.head_count + (p.has_kv ? p.kv_head_count : 0);
-    if (item >= p.n * heads) return;
+    if (item >= p.n * heads) {
+        return;
+    }
     const uint t = item / heads, h = item % heads;
     const bool is_query = h < p.head_count;
     const uint kv = h - p.head_count;
     const uint position = p.position0 + t;
-    device float* vec = is_query ? q + (t * p.head_count + h) * p.head_dim
-                                 : k_stage + (t * p.kv_head_count + kv) * p.head_dim;
+    device float* vec =
+            is_query ? q + (t * p.head_count + h) * p.head_dim : k_stage + (t * p.kv_head_count + kv) * p.head_dim;
     device const float* norm = is_query ? q_norm : k_norm;
 
     if (p.has_bias) {
         device const float* bias = is_query ? q_bias + h * p.head_dim : k_bias + kv * p.head_dim;
-        for (uint i = lane; i < p.head_dim; i += 32) vec[i] += bias[i];
+        for (uint i = lane; i < p.head_dim; i += 32) {
+            vec[i] += bias[i];
+        }
         if (!is_query) {  // the value head's bias, added in place before the cache copy below
             device float* vs = v_stage_out + (t * p.kv_head_count + kv) * p.head_dim;
-            for (uint i = lane; i < p.head_dim; i += 32) vs[i] += v_bias[kv * p.head_dim + i];
+            for (uint i = lane; i < p.head_dim; i += 32) {
+                vs[i] += v_bias[kv * p.head_dim + i];
+            }
         }
     }
     if (p.has_qk_norm) {
         float sum = 0.0f;
-        for (uint i = lane; i < p.head_dim; i += 32) sum += vec[i] * vec[i];
+        for (uint i = lane; i < p.head_dim; i += 32) {
+            sum += vec[i] * vec[i];
+        }
         sum = simd_sum(sum);
         const float scale = rsqrt(sum / float(p.head_dim) + p.eps);
-        for (uint i = lane; i < p.head_dim; i += 32) vec[i] = vec[i] * scale * norm[i];
+        for (uint i = lane; i < p.head_dim; i += 32) {
+            vec[i] = vec[i] * scale * norm[i];
+        }
     }
     // Only the first rope_dim dimensions rotate (all of them unless the model
     // rotates part of the head, as Phi does); the rotated values take attn_factor.
     const uint half_dim = p.rope_dim / 2;
     for (uint i = lane; i < half_dim; i += 32) {
         float theta = float(position) * p.rope_scale * pow(p.rope_base, -2.0f * float(i) / float(p.rope_dim));
-        if (p.has_factors) theta /= factors[i];
+        if (p.has_factors) {
+            theta /= factors[i];
+        }
         const float c = cos(theta) * p.attn_factor, s = sin(theta) * p.attn_factor;
         const uint a = p.neox ? i : 2 * i, b = p.neox ? i + half_dim : 2 * i + 1;
         const float x0 = vec[a], x1 = vec[b];
@@ -1178,7 +1283,9 @@ kernel void qk_norm_rope(device float* q [[buffer(0)]],
         float vscale = 1.0f;
         if (p.value_norm) {
             float sum = 0.0f;
-            for (uint i = lane; i < p.head_dim; i += 32) sum += vs[i] * vs[i];
+            for (uint i = lane; i < p.head_dim; i += 32) {
+                sum += vs[i] * vs[i];
+            }
             sum = simd_sum(sum);
             vscale = rsqrt(sum / float(p.head_dim) + p.eps);
         }
@@ -1203,16 +1310,11 @@ kernel void qk_norm_rope(device float* q [[buffer(0)]],
 constant uint kAttnDim [[function_constant(5)]];
 constant uint kMaxQueries = kAttnDim == 512 ? 8 : 16;
 
-kernel void attention(device const float* q [[buffer(0)]],
-                      device const half* k_cache [[buffer(1)]],
-                      device const half* v_cache [[buffer(2)]],
-                      device float* out [[buffer(3)]],
-                      device float* scores [[buffer(4)]],
-                      constant AttentionParams& p [[buffer(5)]],
-                      device half* out_half [[buffer(6)]],
-                      uint tg [[threadgroup_position_in_grid]],
-                      uint tid [[thread_index_in_threadgroup]],
-                      uint lane [[thread_index_in_simdgroup]],
+kernel void attention(device const float* q [[buffer(0)]], device const half* k_cache [[buffer(1)]],
+                      device const half* v_cache [[buffer(2)]], device float* out [[buffer(3)]],
+                      device float* scores [[buffer(4)]], constant AttentionParams& p [[buffer(5)]],
+                      device half* out_half [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half qs[16 * 256];  // kMaxQueries rows of kAttnDim, in half for the matrix unit
     threadgroup float inv_sum[16];
@@ -1268,7 +1370,9 @@ kernel void attention(device const float* q [[buffer(0)]],
             }
         }
         simdgroup_store(acc0, sc + pos, row_stride);
-        if (kMaxQueries == 16) simdgroup_store(acc1, sc + 8 * row_stride + pos, row_stride);
+        if (kMaxQueries == 16) {
+            simdgroup_store(acc1, sc + 8 * row_stride + pos, row_stride);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1284,7 +1388,9 @@ kernel void attention(device const float* q [[buffer(0)]],
         device half* rowh = sch + qi * row_stride;
         float m = -INFINITY;
         for (uint pos = pos0 + lane; pos < visible; pos += 32) {
-            if (pos >= start) m = max(m, row[pos]);
+            if (pos >= start) {
+                m = max(m, row[pos]);
+            }
         }
         m = simd_max(m) * p.scale;  // the row's maximum in scaled units (-inf when it sees nothing here)
         float sum = 0.0f;
@@ -1311,23 +1417,33 @@ kernel void attention(device const float* q [[buffer(0)]],
         const uint d0 = dbase + sg * 32;
         simdgroup_float8x8 acc[2][4];
         for (uint i = 0; i < 2; ++i) {
-            for (uint j = 0; j < 4; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+            for (uint j = 0; j < 4; ++j) {
+                acc[i][j] = simdgroup_float8x8(0.0f);
+            }
         }
         if (d0 < p.head_dim) {
             for (uint pos = pos0; pos < visible_last; pos += 8) {
                 simdgroup_half8x8 pb[2], vb[4];
                 simdgroup_load(pb[0], sch + pos, row_stride);
-                if (kMaxQueries == 16) simdgroup_load(pb[1], sch + 8 * row_stride + pos, row_stride);
-                for (uint j = 0; j < 4; ++j) simdgroup_load(vb[j], values + pos * p.head_dim + d0 + j * 8, p.head_dim);
+                if (kMaxQueries == 16) {
+                    simdgroup_load(pb[1], sch + 8 * row_stride + pos, row_stride);
+                }
+                for (uint j = 0; j < 4; ++j) {
+                    simdgroup_load(vb[j], values + pos * p.head_dim + d0 + j * 8, p.head_dim);
+                }
                 for (uint i = 0; i < (kMaxQueries == 16 ? 2u : 1u); ++i) {
-                    for (uint j = 0; j < 4; ++j) simdgroup_multiply_accumulate(acc[i][j], pb[i], vb[j], acc[i][j]);
+                    for (uint j = 0; j < 4; ++j) {
+                        simdgroup_multiply_accumulate(acc[i][j], pb[i], vb[j], acc[i][j]);
+                    }
                 }
             }
         }
         // Stage [query][dim slice] and write the queries that exist, normalised.
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = 0; i < 2; ++i) {
-            for (uint j = 0; j < 4; ++j) simdgroup_store(acc[i][j], stage + (8 * i) * 128 + (sg * 32) + j * 8, 128);
+            for (uint j = 0; j < 4; ++j) {
+                simdgroup_store(acc[i][j], stage + (8 * i) * 128 + (sg * 32) + j * 8, 128);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint dims = min(128u, p.head_dim - dbase);
@@ -1351,7 +1467,9 @@ kernel void attention(device const float* q [[buffer(0)]],
             const uint t = t0 + qi / group, h = head0 + qi % group;
             const float v = stage[qi * 128 + d - dbase] * inv_sum[qi];
             out[(t * p.head_count + h) * p.head_dim + d] = v;
-            if (p.write_half) out_half[(t * p.head_count + h) * p.head_dim + d] = half(v);
+            if (p.write_half) {
+                out_half[(t * p.head_count + h) * p.head_dim + d] = half(v);
+            }
         }
     }
 }
@@ -1367,14 +1485,10 @@ constant uint kSmallChunk = 128;  // positions per split (the host dispatches ce
 constant uint kD4 = kAttnDim / 128;  // float4s per lane
 constant uint kMaxGroup = 8 / kD4;   // query heads per threadgroup: 8, 4 or 2
 
-kernel void attention_small(device const float* q [[buffer(0)]],
-                            device const half* k_cache [[buffer(1)]],
-                            device const half* v_cache [[buffer(2)]],
-                            device float* partial [[buffer(3)]],
-                            constant AttentionParams& p [[buffer(4)]],
-                            uint tg [[threadgroup_position_in_grid]],
-                            uint tid [[thread_index_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]],
+kernel void attention_small(device const float* q [[buffer(0)]], device const half* k_cache [[buffer(1)]],
+                            device const half* v_cache [[buffer(2)]], device float* partial [[buffer(3)]],
+                            constant AttentionParams& p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sc[8 * kSmallChunk];
     // Per-simdgroup value sums: slot g * kD4 + j holds query g's float4 j of each lane (16 KB either way).
@@ -1402,21 +1516,28 @@ kernel void attention_small(device const float* q [[buffer(0)]],
     float4 qv[8];  // slot g * kD4 + j
     for (uint g = 0; g < kMaxGroup; ++g) {
         for (uint j = 0; j < kD4; ++j) {
-            qv[g * kD4 + j] = (g < group && has_dim)
-                                  ? *(device const float4*)(q + (t * p.head_count + head0 + g) * p.head_dim + d4 + 128 * j)
-                                  : float4(0.0f);
+            qv[g * kD4 + j] =
+                    (g < group && has_dim)
+                            ? *(device const float4*)(q + (t * p.head_count + head0 + g) * p.head_dim + d4 + 128 * j)
+                            : float4(0.0f);
         }
     }
 
     // Scores: this simdgroup's positions are first + sg, + 4, + 8, ...
     for (uint pos = first + sg; pos < end; pos += 4) {
         float4 k[4];
-        for (uint j = 0; j < kD4; ++j) k[j] = has_dim ? float4(*(device const half4*)(keys + pos * p.head_dim + d4 + 128 * j)) : float4(0.0f);
+        for (uint j = 0; j < kD4; ++j) {
+            k[j] = has_dim ? float4(*(device const half4*)(keys + pos * p.head_dim + d4 + 128 * j)) : float4(0.0f);
+        }
         for (uint g = 0; g < group; ++g) {
             float dotp = 0.0f;
-            for (uint j = 0; j < kD4; ++j) dotp += dot(qv[g * kD4 + j], k[j]);
+            for (uint j = 0; j < kD4; ++j) {
+                dotp += dot(qv[g * kD4 + j], k[j]);
+            }
             const float s = simd_sum(dotp) * p.scale;
-            if (lane == 0) sc[g * kSmallChunk + pos - pos0] = s;
+            if (lane == 0) {
+                sc[g * kSmallChunk + pos - pos0] = s;
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1425,7 +1546,9 @@ kernel void attention_small(device const float* q [[buffer(0)]],
     const uint lo = first < end ? first - pos0 : 0, count = first < end ? end - pos0 : 0;
     for (uint g = sg; g < group; g += 4) {
         float m = -INFINITY;
-        for (uint i = lo + lane; i < count; i += 32) m = max(m, sc[g * kSmallChunk + i]);
+        for (uint i = lo + lane; i < count; i += 32) {
+            m = max(m, sc[g * kSmallChunk + i]);
+        }
         m = simd_max(m);
         float sum = 0.0f;
         for (uint i = lo + lane; i < count; i += 32) {
@@ -1443,21 +1566,31 @@ kernel void attention_small(device const float* q [[buffer(0)]],
 
     // Weighted values over the same positions, then the 4 simdgroups' sums are added.
     float4 acc[8];  // slot g * kD4 + j
-    for (uint i = 0; i < 8; ++i) acc[i] = float4(0.0f);
+    for (uint i = 0; i < 8; ++i) {
+        acc[i] = float4(0.0f);
+    }
     for (uint pos = first + sg; pos < end; pos += 4) {
         float4 v[4];
-        for (uint j = 0; j < kD4; ++j) v[j] = has_dim ? float4(*(device const half4*)(values + pos * p.head_dim + d4 + 128 * j)) : float4(0.0f);
+        for (uint j = 0; j < kD4; ++j) {
+            v[j] = has_dim ? float4(*(device const half4*)(values + pos * p.head_dim + d4 + 128 * j)) : float4(0.0f);
+        }
         for (uint g = 0; g < group; ++g) {
             const float w = sc[g * kSmallChunk + pos - pos0];
-            for (uint j = 0; j < kD4; ++j) acc[g * kD4 + j] += w * v[j];
+            for (uint j = 0; j < kD4; ++j) {
+                acc[g * kD4 + j] += w * v[j];
+            }
         }
     }
     for (uint g = 0; g < group; ++g) {
-        for (uint j = 0; j < kD4; ++j) part[sg][g * kD4 + j][lane] = acc[g * kD4 + j];
+        for (uint j = 0; j < kD4; ++j) {
+            part[sg][g * kD4 + j][lane] = acc[g * kD4 + j];
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint g = sg; g < group; g += 4) {
-        if (!has_dim) break;
+        if (!has_dim) {
+            break;
+        }
         const ulong slot = ((ulong)t * p.head_count + head0 + g) * p.splits + split;
         device float* o = partial + slot * (p.head_dim + 2);
         for (uint j = 0; j < kD4; ++j) {
@@ -1473,31 +1606,38 @@ kernel void attention_small(device const float* q [[buffer(0)]],
 }
 
 // Merges the splits' partial softmax sums: one simdgroup per (token, head).
-kernel void attention_combine(device const float* partial [[buffer(0)]],
-                              device float* out [[buffer(1)]],
-                              constant AttentionParams& p [[buffer(2)]],
-                              device half* out_half [[buffer(3)]],
-                              uint tg [[threadgroup_position_in_grid]],
-                              uint sg [[simdgroup_index_in_threadgroup]],
+kernel void attention_combine(device const float* partial [[buffer(0)]], device float* out [[buffer(1)]],
+                              constant AttentionParams& p [[buffer(2)]], device half* out_half [[buffer(3)]],
+                              uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]]) {
     const uint item = tg * 4 + sg;  // token * head_count + head
-    if (item >= p.n * p.head_count) return;
+    if (item >= p.n * p.head_count) {
+        return;
+    }
     device const float* parts = partial + (ulong)item * p.splits * (p.head_dim + 2);
     float m = -INFINITY;
-    for (uint s = 0; s < p.splits; ++s) m = max(m, parts[s * (p.head_dim + 2) + p.head_dim]);
+    for (uint s = 0; s < p.splits; ++s) {
+        m = max(m, parts[s * (p.head_dim + 2) + p.head_dim]);
+    }
     float denom = 0.0f;
     for (uint s = 0; s < p.splits; ++s) {
         const float ms = parts[s * (p.head_dim + 2) + p.head_dim];
-        if (ms > -INFINITY) denom += parts[s * (p.head_dim + 2) + p.head_dim + 1] * exp(ms - m);
+        if (ms > -INFINITY) {
+            denom += parts[s * (p.head_dim + 2) + p.head_dim + 1] * exp(ms - m);
+        }
     }
     for (uint d = lane; d < p.head_dim; d += 32) {
         float acc = 0.0f;
         for (uint s = 0; s < p.splits; ++s) {
             const float ms = parts[s * (p.head_dim + 2) + p.head_dim];
-            if (ms > -INFINITY) acc += parts[s * (p.head_dim + 2) + d] * exp(ms - m);
+            if (ms > -INFINITY) {
+                acc += parts[s * (p.head_dim + 2) + d] * exp(ms - m);
+            }
         }
         const float v = acc / denom;
         out[(ulong)item * p.head_dim + d] = v;
-        if (p.write_half) out_half[(ulong)item * p.head_dim + d] = half(v);
+        if (p.write_half) {
+            out_half[(ulong)item * p.head_dim + d] = half(v);
+        }
     }
 }

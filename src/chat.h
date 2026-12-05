@@ -24,7 +24,7 @@ struct ChatMessage {
     std::string content;
     std::vector<ToolCall> tool_calls;  // assistant only
     std::string tool_call_id;          // tool only: which call this answers
-    std::string reasoning;             // assistant only: reasoning_content sent back (Gemma 4 renders it after the last user turn)
+    std::string reasoning;  // assistant only: reasoning_content sent back (Gemma 4 renders it after the last user turn)
 };
 
 // Gemma 4's tool-call argument syntax ({key:<|"|>text<|"|>,n:3}) as JSON text, or
@@ -39,9 +39,10 @@ enum class ChatFormat { ChatML, Qwen3, Llama3, Gemma3, Gemma4, Mistral, DeepSeek
 ChatFormat chat_format_of(const GgufFile& file);
 
 struct ChatOptions {
-    bool think = true;           // Qwen3: leave the reasoning block to the model (false: an empty one is prefilled)
-    bool think_requested = false;  // Gemma 4: thinking is off in its template unless asked for (<|think|> in the system turn)
-    bool generation_prompt = true;  // end with the assistant's turn header
+    bool think = true;  // Qwen3: leave the reasoning block to the model (false: an empty one is prefilled)
+    bool think_requested =
+            false;  // Gemma 4: thinking is off in its template unless asked for (<|think|> in the system turn)
+    bool generation_prompt = true;   // end with the assistant's turn header
     std::vector<std::string> tools;  // tool definitions as JSON text (OpenAI's {"type": "function", "function": ...})
     std::string default_system;      // ChatML: the system prompt the template supplies when the conversation has none
     bool empty_thought = false;      // Gemma 4 12B: the template prefills an empty thought block (thinking off)

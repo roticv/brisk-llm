@@ -34,7 +34,9 @@ std::vector<Token> ModelDrafter::draft(std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) {
         const Token next = argmax(logits);
         guesses.push_back(next);
-        if (i + 1 < count) logits = session_.eval(next);
+        if (i + 1 < count) {
+            logits = session_.eval(next);
+        }
     }
     session_.rollback(base);  // the guesses are not part of the sequence until accepted
     return guesses;
@@ -67,7 +69,10 @@ std::vector<Token> LookupDrafter::draft(std::size_t count) {
 // ---- Speculator -------------------------------------------------------------
 
 Speculator::Speculator(Engine& target, Drafter& drafter, Token carry, std::size_t draft_tokens)
-    : target_(target), drafter_(drafter), carry_(carry), draft_tokens_(std::min(draft_tokens, Session::kMaxScoredTokens - 1)) {}
+    : target_(target),
+      drafter_(drafter),
+      carry_(carry),
+      draft_tokens_(std::min(draft_tokens, Session::kMaxScoredTokens - 1)) {}
 
 std::vector<Token> Speculator::step() {
     if (backoff_ > 0) {

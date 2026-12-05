@@ -21,13 +21,18 @@ namespace {
 // around the thread count and for many consecutive runs.
 void test_each_task_runs_once(std::size_t threads) {
     brisk::ThreadPool pool(threads);
-    for (std::size_t tasks : {std::size_t{1}, std::size_t{2}, threads, threads + 1, std::size_t{37}, std::size_t{1000}}) {
+    for (std::size_t tasks :
+         {std::size_t{1}, std::size_t{2}, threads, threads + 1, std::size_t{37}, std::size_t{1000}}) {
         std::vector<std::atomic<int>> hits(tasks);
-        for (auto& h : hits) h.store(0);
+        for (auto& h : hits) {
+            h.store(0);
+        }
         for (int round = 0; round < 200; ++round) {
             pool.run(tasks, [&](std::size_t i) { hits[i].fetch_add(1, std::memory_order_relaxed); });
         }
-        for (std::size_t i = 0; i < tasks; ++i) CHECK(hits[i].load() == 200);
+        for (std::size_t i = 0; i < tasks; ++i) {
+            CHECK(hits[i].load() == 200);
+        }
     }
 }
 
@@ -42,7 +47,9 @@ void test_rapid_runs_keep_functions_and_counts_together(std::size_t threads) {
     for (int round = 0; round < 3000; ++round) {
         const std::size_t tasks = static_cast<std::size_t>(1 + (round * 7) % 23);
         const long weight = round + 1;
-        pool.run(tasks, [&, weight](std::size_t i) { sum.fetch_add(weight * static_cast<long>(i + 1), std::memory_order_relaxed); });
+        pool.run(tasks, [&, weight](std::size_t i) {
+            sum.fetch_add(weight * static_cast<long>(i + 1), std::memory_order_relaxed);
+        });
         expected += weight * static_cast<long>(tasks * (tasks + 1) / 2);
     }
     CHECK(sum.load() == expected);

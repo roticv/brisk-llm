@@ -13,11 +13,15 @@ Token Sampler::sample(std::span<const float> logits) {
     }
 
     candidates_.resize(logits.size());
-    for (std::size_t i = 0; i < logits.size(); ++i) candidates_[i] = {static_cast<Token>(i), logits[i]};
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+        candidates_[i] = {static_cast<Token>(i), logits[i]};
+    }
 
     const auto more_likely = [](const Candidate& a, const Candidate& b) { return a.value > b.value; };
     std::size_t keep = candidates_.size();
-    if (config_.top_k > 0 && config_.top_k < keep) keep = config_.top_k;
+    if (config_.top_k > 0 && config_.top_k < keep) {
+        keep = config_.top_k;
+    }
     std::partial_sort(candidates_.begin(), candidates_.begin() + static_cast<std::ptrdiff_t>(keep), candidates_.end(),
                       more_likely);
     candidates_.resize(keep);
@@ -35,13 +39,17 @@ Token Sampler::sample(std::span<const float> logits) {
     std::size_t count = 0;
     while (count < candidates_.size()) {
         kept += candidates_[count++].value;
-        if (kept >= static_cast<double>(config_.top_p) * total) break;
+        if (kept >= static_cast<double>(config_.top_p) * total) {
+            break;
+        }
     }
 
     double target = std::uniform_real_distribution<double>(0.0, kept)(rng_);
     for (std::size_t i = 0; i < count; ++i) {
         target -= candidates_[i].value;
-        if (target < 0.0) return candidates_[i].id;
+        if (target < 0.0) {
+            return candidates_[i].id;
+        }
     }
     return candidates_[count - 1].id;
 }

@@ -13,7 +13,23 @@ constexpr std::size_t kBlockSize = 32;  // weights per block for Q4_0 and Q8_0
 
 // Storage formats of weight matrices that the engine can multiply by.
 // Q4_0x4 is Q4_0 repacked at load time (see BlockQ4_0x4); it never appears in files.
-enum class WeightFormat { F32, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, Q4_0x4, Q5_0x4, TQ2_0, TQ2_0x4, TQ2_0x16, Q4_Kx4, Q6_Kx4 };
+enum class WeightFormat {
+    F32,
+    Q4_0,
+    Q4_1,
+    Q5_0,
+    Q8_0,
+    Q4_K,
+    Q5_K,
+    Q6_K,
+    Q4_0x4,
+    Q5_0x4,
+    TQ2_0,
+    TQ2_0x4,
+    TQ2_0x16,
+    Q4_Kx4,
+    Q6_Kx4
+};
 
 // Weights per block and bytes per block of a quantised format.
 std::size_t block_elements(WeightFormat format);
@@ -44,8 +60,6 @@ static_assert(sizeof(BlockQ4_0x4) == 72);
 // Repacks `rows` (a multiple of 4) rows of `blocks` Q4_0 blocks each.
 void repack_q4_0x4(const BlockQ4_0* in, std::size_t rows, std::size_t blocks, BlockQ4_0x4* out);
 void dequantize_q4_0x4_row(const BlockQ4_0x4* group, std::size_t row_in_group, float* out, std::size_t count);
-
-
 
 // 32 values as signed 8-bit with a shared half-precision scale: value = q * d.
 // Activations are quantised to this format before the integer dot products.
@@ -154,7 +168,8 @@ struct BlockTQ2_0x16 {
 static_assert(sizeof(BlockTQ2_0x16) == 1056);
 
 void repack_tq2_0x16(const BlockTQ2_0* in, std::size_t rows, std::size_t blocks, BlockTQ2_0x16* out);
-void repack_tq2_0x16_scalar(const BlockTQ2_0* in, std::size_t rows, std::size_t blocks, BlockTQ2_0x16* out);  // the reference
+void repack_tq2_0x16_scalar(const BlockTQ2_0* in, std::size_t rows, std::size_t blocks,
+                            BlockTQ2_0x16* out);  // the reference
 void dequantize_tq2_0x16_row(const BlockTQ2_0x16* group, std::size_t row_in_group, float* out, std::size_t count);
 
 void dequantize_tq2_0x4_row(const BlockTQ2_0x4* group, std::size_t row_in_group, float* out, std::size_t count);
@@ -224,9 +239,10 @@ void dequantize_tq2_0(const BlockTQ2_0* blocks, float* out, std::size_t count);
 template <typename Block>
 constexpr std::size_t block_elements_of() {
     return std::is_same_v<Block, BlockQ4_0> || std::is_same_v<Block, BlockQ4_1> || std::is_same_v<Block, BlockQ5_0> ||
-                   std::is_same_v<Block, BlockQ8_0> || std::is_same_v<Block, BlockQ4_0x4> || std::is_same_v<Block, BlockQ5_0x4>
-               ? kBlockSize
-               : kSuperBlockSize;  // Q4_K, Q6_K, TQ2_0 and the grouped K-quant layouts
+                           std::is_same_v<Block, BlockQ8_0> || std::is_same_v<Block, BlockQ4_0x4> ||
+                           std::is_same_v<Block, BlockQ5_0x4>
+                   ? kBlockSize
+                   : kSuperBlockSize;  // Q4_K, Q6_K, TQ2_0 and the grouped K-quant layouts
 }
 
 // Decodes the 256 6-bit values of a Q6_K block, offset removed, in weight order.

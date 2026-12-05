@@ -15,39 +15,57 @@ namespace {
 
 std::string_view trim(std::string_view s) {
     const auto is_space = [](char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; };
-    while (!s.empty() && is_space(s.front())) s.remove_prefix(1);
-    while (!s.empty() && is_space(s.back())) s.remove_suffix(1);
+    while (!s.empty() && is_space(s.front())) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && is_space(s.back())) {
+        s.remove_suffix(1);
+    }
     return s;
 }
 
 // Qwen's content with a reasoning block removed: the templates keep only the
 // text after </think> of earlier assistant turns.
 std::string_view strip_newlines(std::string_view s, bool front = true, bool back = true) {
-    while (front && !s.empty() && s.front() == '\n') s.remove_prefix(1);
-    while (back && !s.empty() && s.back() == '\n') s.remove_suffix(1);
+    while (front && !s.empty() && s.front() == '\n') {
+        s.remove_prefix(1);
+    }
+    while (back && !s.empty() && s.back() == '\n') {
+        s.remove_suffix(1);
+    }
     return s;
 }
 
 std::string_view after_think(std::string_view content) {
     const std::size_t end = content.rfind("</think>");
-    if (end == std::string_view::npos) return content;
+    if (end == std::string_view::npos) {
+        return content;
+    }
     return strip_newlines(content.substr(end + 8), true, false);
 }
 
 // The reasoning of an earlier Qwen3 answer: its reasoning_content, or the text
 // of its <think> block (the template's split on </think>, then on <think>).
 std::string qwen3_reasoning(const ChatMessage& m) {
-    if (!m.reasoning.empty()) return m.reasoning;
+    if (!m.reasoning.empty()) {
+        return m.reasoning;
+    }
     const std::size_t end = m.content.rfind("</think>");
-    if (end == std::string_view::npos) return "";
+    if (end == std::string_view::npos) {
+        return "";
+    }
     std::string_view r = strip_newlines(std::string_view(m.content).substr(0, end), false, true);
     const std::size_t open = r.rfind("<think>");
-    if (open != std::string_view::npos) r = strip_newlines(r.substr(open + 7), true, false);
+    if (open != std::string_view::npos) {
+        r = strip_newlines(r.substr(open + 7), true, false);
+    }
     return std::string(r);
 }
 
 void check_role(const ChatMessage& m, bool tools = false) {
-    if (m.role == "tool" && tools) return;
+    if (m.role == "tool" && tools) {
+        return;
+    }
     if (m.role != "system" && m.role != "user" && m.role != "assistant") {
         throw std::runtime_error("chat: unknown role '" + m.role + "'");
     }
@@ -93,7 +111,9 @@ void python_json(const ojson& j, int indent, int level, std::string& out) {
 
 std::string python_json(const std::string& text, int indent = 0) {
     const ojson j = ojson::parse(text, nullptr, false);
-    if (j.is_discarded()) return text;  // not JSON: as given
+    if (j.is_discarded()) {
+        return text;  // not JSON: as given
+    }
     std::string out;
     python_json(j, indent, 0, out);
     return out;
@@ -127,9 +147,12 @@ std::string render_chatml(const std::vector<ChatMessage>& messages, const ChatOp
         }
         out += "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
                "You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
-        for (const std::string& t : o.tools) out += "\n" + python_json(t);
+        for (const std::string& t : o.tools) {
+            out += "\n" + python_json(t);
+        }
         out += "\n</tools>\n\nFor each function call, return a json object with function name and arguments within "
-               "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+               "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": "
+               "<args-json-object>}\n"
                "</tool_call><|im_end|>\n";
     } else if (!o.default_system.empty() && (messages.empty() || messages[0].role != "system")) {
         out += "<|im_start|>system\n" + o.default_system + "<|im_end|>\n";
@@ -149,9 +172,13 @@ std::string render_chatml(const std::vector<ChatMessage>& messages, const ChatOp
         check_role(m, true);
         if (m.role == "tool") {
             // Consecutive results share one user turn.
-            if (i == first || messages[i - 1].role != "tool") out += "<|im_start|>user";
+            if (i == first || messages[i - 1].role != "tool") {
+                out += "<|im_start|>user";
+            }
             out += "\n<tool_response>\n" + m.content + "\n</tool_response>";
-            if (i + 1 == messages.size() || messages[i + 1].role != "tool") out += "<|im_end|>\n";
+            if (i + 1 == messages.size() || messages[i + 1].role != "tool") {
+                out += "<|im_end|>\n";
+            }
             continue;
         }
         out += "<|im_start|>" + m.role + "\n";
@@ -165,14 +192,18 @@ std::string render_chatml(const std::vector<ChatMessage>& messages, const ChatOp
         }
         out += content;
         for (std::size_t c = 0; c < m.tool_calls.size(); ++c) {
-            if (c > 0 || !content.empty()) out += "\n";
+            if (c > 0 || !content.empty()) {
+                out += "\n";
+            }
             out += "<tool_call>\n" + qwen_tool_call(m.tool_calls[c]) + "\n</tool_call>";
         }
         out += "<|im_end|>\n";
     }
     if (o.generation_prompt) {
         out += "<|im_start|>assistant\n";
-        if (qwen3 && !o.think) out += "<think>\n\n</think>\n\n";
+        if (qwen3 && !o.think) {
+            out += "<think>\n\n</think>\n\n";
+        }
     }
     return out;
 }
@@ -182,7 +213,9 @@ std::string render_llama3(const std::vector<ChatMessage>& messages, const ChatOp
     // The system header is always there, with the template's dates; the tools go in
     // the first user message (the template's tools_in_user_message default).
     std::string out = "<|start_header_id|>system<|end_header_id|>\n\n";
-    if (!o.tools.empty()) out += "Environment: ipython\n";
+    if (!o.tools.empty()) {
+        out += "Environment: ipython\n";
+    }
     out += "Cutting Knowledge Date: December 2023\nToday Date: " + today() + "\n\n";
     std::size_t first = 0;
     if (!messages.empty() && messages[0].role == "system") {
@@ -191,11 +224,17 @@ std::string render_llama3(const std::vector<ChatMessage>& messages, const ChatOp
     }
     out += "<|eot_id|>";
     if (!o.tools.empty()) {
-        if (first >= messages.size()) throw std::runtime_error("chat: Llama 3 puts the tools in the first user message, and there is none");
+        if (first >= messages.size()) {
+            throw std::runtime_error("chat: Llama 3 puts the tools in the first user message, and there is none");
+        }
         out += "<|start_header_id|>user<|end_header_id|>\n\n"
-               "Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\n"
-               "Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n";
-        for (const std::string& t : o.tools) out += python_json(t, 4) + "\n\n";
+               "Given the following functions, please respond with a JSON for a function call with its proper "
+               "arguments that best answers the given prompt.\n\n"
+               "Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its "
+               "value}.Do not use variables.\n\n";
+        for (const std::string& t : o.tools) {
+            out += python_json(t, 4) + "\n\n";
+        }
         out += std::string(trim(messages[first].content)) + "<|eot_id|>";
         ++first;
     }
@@ -203,9 +242,11 @@ std::string render_llama3(const std::vector<ChatMessage>& messages, const ChatOp
         const ChatMessage& m = messages[i];
         check_role(m, true);
         if (!m.tool_calls.empty()) {
-            if (m.tool_calls.size() != 1) throw std::runtime_error("chat: Llama 3 makes one tool call at a time");
-            out += "<|start_header_id|>assistant<|end_header_id|>\n\n{\"name\": \"" + m.tool_calls[0].name + "\", \"parameters\": " +
-                   python_json(m.tool_calls[0].arguments) + "}<|eot_id|>";
+            if (m.tool_calls.size() != 1) {
+                throw std::runtime_error("chat: Llama 3 makes one tool call at a time");
+            }
+            out += "<|start_header_id|>assistant<|end_header_id|>\n\n{\"name\": \"" + m.tool_calls[0].name +
+                   "\", \"parameters\": " + python_json(m.tool_calls[0].arguments) + "}<|eot_id|>";
             continue;
         }
         if (m.role == "tool") {
@@ -215,7 +256,9 @@ std::string render_llama3(const std::vector<ChatMessage>& messages, const ChatOp
         }
         out += "<|start_header_id|>" + m.role + "<|end_header_id|>\n\n" + std::string(trim(m.content)) + "<|eot_id|>";
     }
-    if (o.generation_prompt) out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+    if (o.generation_prompt) {
+        out += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+    }
     return out;
 }
 
@@ -227,7 +270,9 @@ std::string render_gemma3(const std::vector<ChatMessage>& messages, const ChatOp
         const ChatMessage& m = messages[i];
         check_role(m);
         if (m.role == "system") {
-            if (i != 0) throw std::runtime_error("chat: Gemma 3 takes a system message only first");
+            if (i != 0) {
+                throw std::runtime_error("chat: Gemma 3 takes a system message only first");
+            }
             pending_system = std::string(trim(m.content));
             continue;
         }
@@ -239,7 +284,9 @@ std::string render_gemma3(const std::vector<ChatMessage>& messages, const ChatOp
         }
         out += std::string(trim(m.content)) + "<end_of_turn>\n";
     }
-    if (o.generation_prompt) out += "<start_of_turn>model\n";
+    if (o.generation_prompt) {
+        out += "<start_of_turn>model\n";
+    }
     return out;
 }
 
@@ -247,7 +294,8 @@ std::string render_gemma3(const std::vector<ChatMessage>& messages, const ChatOp
 // its own turn. (No thinking: the template's enable_thinking is off by default.)
 // Gemma 4's value syntax (the template's format_argument): JSON with keys in
 // sorted order, strings between <|"|> marks, and object keys bare unless escaped.
-void gemma4_value(const nlohmann::json& v, bool escape_keys, std::string& out) {  // nlohmann::json keeps keys sorted, as dictsort does
+void gemma4_value(const nlohmann::json& v, bool escape_keys,
+                  std::string& out) {  // nlohmann::json keeps keys sorted, as dictsort does
     if (v.is_null()) {
         out += "null";
     } else if (v.is_string()) {
@@ -268,7 +316,9 @@ void gemma4_value(const nlohmann::json& v, bool escape_keys, std::string& out) {
     } else if (v.is_array()) {
         out += "[";
         for (std::size_t i = 0; i < v.size(); ++i) {
-            if (i) out += ",";
+            if (i) {
+                out += ",";
+            }
             gemma4_value(v[i], escape_keys, out);
         }
         out += "]";
@@ -278,7 +328,9 @@ void gemma4_value(const nlohmann::json& v, bool escape_keys, std::string& out) {
 }
 
 std::string upper(std::string s) {
-    for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    for (char& c : s) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
     return s;
 }
 
@@ -289,7 +341,9 @@ std::string gemma4_type(const nlohmann::json& schema) {
 void gemma4_required(const nlohmann::json& list, std::string& out) {
     out += "required:[";
     for (std::size_t i = 0; i < list.size(); ++i) {
-        if (i) out += ",";
+        if (i) {
+            out += ",";
+        }
         out += "<|\"|>" + (list[i].is_string() ? list[i].get<std::string>() : list[i].dump()) + "<|\"|>";
     }
     out += "]";
@@ -300,20 +354,27 @@ void gemma4_parameters(const nlohmann::json& properties, bool filter_keys, std::
     static const char* const kStandard[] = {"description", "type", "properties", "required", "nullable"};
     bool first = true;
     for (const auto& [key, value] : properties.items()) {
-        if (filter_keys && std::find(std::begin(kStandard), std::end(kStandard), key) != std::end(kStandard)) continue;
+        if (filter_keys && std::find(std::begin(kStandard), std::end(kStandard), key) != std::end(kStandard)) {
+            continue;
+        }
         out += first ? "" : ",";
         first = false;
         out += key + ":{";
         bool comma = false;
         auto part = [&] {
-            if (comma) out += ",";
+            if (comma) {
+                out += ",";
+            }
             comma = true;
         };
         const std::string type = value.is_object() ? gemma4_type(value) : "";
         if (value.is_object() && value.contains("description") && !value["description"].is_null() &&
             !(value["description"].is_string() && value["description"].get<std::string>().empty())) {
             part();
-            out += "description:<|\"|>" + (value["description"].is_string() ? value["description"].get<std::string>() : value["description"].dump()) + "<|\"|>";
+            out += "description:<|\"|>" +
+                   (value["description"].is_string() ? value["description"].get<std::string>()
+                                                     : value["description"].dump()) +
+                   "<|\"|>";
         }
         if (type == "STRING") {
             if (value.contains("enum") && value["enum"].is_array() && !value["enum"].empty()) {
@@ -327,12 +388,16 @@ void gemma4_parameters(const nlohmann::json& properties, bool filter_keys, std::
                 out += "items:{";
                 bool item_first = true;
                 for (const auto& [ik, iv] : value["items"].items()) {
-                    if (iv.is_null()) continue;
+                    if (iv.is_null()) {
+                        continue;
+                    }
                     out += item_first ? "" : ",";
                     item_first = false;
                     if (ik == "properties") {
                         out += "properties:{";
-                        if (iv.is_object()) gemma4_parameters(iv, false, out);
+                        if (iv.is_object()) {
+                            gemma4_parameters(iv, false, out);
+                        }
                         out += "}";
                     } else if (ik == "required") {
                         gemma4_required(iv, out);
@@ -342,7 +407,9 @@ void gemma4_parameters(const nlohmann::json& properties, bool filter_keys, std::
                             gemma4_value(nlohmann::json(upper(iv.get<std::string>())), true, out);
                         } else {
                             nlohmann::json ups = nlohmann::json::array();
-                            for (const auto& t : iv) ups.push_back(t.is_string() ? nlohmann::json(upper(t.get<std::string>())) : t);
+                            for (const auto& t : iv) {
+                                ups.push_back(t.is_string() ? nlohmann::json(upper(t.get<std::string>())) : t);
+                            }
                             gemma4_value(ups, true, out);
                         }
                     } else {
@@ -353,7 +420,8 @@ void gemma4_parameters(const nlohmann::json& properties, bool filter_keys, std::
                 out += "}";
             }
         }
-        if (value.is_object() && value.contains("nullable") && value["nullable"].is_boolean() && value["nullable"].get<bool>()) {
+        if (value.is_object() && value.contains("nullable") && value["nullable"].is_boolean() &&
+            value["nullable"].get<bool>()) {
             part();
             out += "nullable:true";
         }
@@ -383,7 +451,8 @@ void gemma4_parameters(const nlohmann::json& properties, bool filter_keys, std::
 std::string gemma4_declaration(const std::string& tool_json) {
     const nlohmann::json tool = nlohmann::json::parse(tool_json);  // sorted keys, as the template's dictsort
     const nlohmann::json& f = tool.contains("function") ? tool["function"] : tool;
-    std::string out = "declaration:" + f.value("name", "") + "{description:<|\"|>" + f.value("description", "") + "<|\"|>";
+    std::string out =
+            "declaration:" + f.value("name", "") + "{description:<|\"|>" + f.value("description", "") + "<|\"|>";
     if (f.contains("parameters") && f["parameters"].is_object() && !f["parameters"].empty()) {
         const nlohmann::json& params = f["parameters"];
         out += ",parameters:{";
@@ -396,7 +465,9 @@ std::string gemma4_declaration(const std::string& tool_json) {
             gemma4_required(params["required"], out);
             out += ",";
         }
-        if (!gemma4_type(params).empty()) out += "type:<|\"|>" + gemma4_type(params) + "<|\"|>}";
+        if (!gemma4_type(params).empty()) {
+            out += "type:<|\"|>" + gemma4_type(params) + "<|\"|>}";
+        }
     }
     if (f.contains("response") && f["response"].is_object()) {
         const nlohmann::json& r = f["response"];
@@ -404,7 +475,9 @@ std::string gemma4_declaration(const std::string& tool_json) {
         if (r.contains("description") && r["description"].is_string() && !r["description"].get<std::string>().empty()) {
             out += "description:<|\"|>" + r["description"].get<std::string>() + "<|\"|>,";
         }
-        if (gemma4_type(r) == "OBJECT") out += "type:<|\"|>OBJECT<|\"|>}";
+        if (gemma4_type(r) == "OBJECT") {
+            out += "type:<|\"|>OBJECT<|\"|>}";
+        }
     }
     out += "}";
     return std::string(trim(out));
@@ -416,10 +489,13 @@ std::string gemma4_strip_thinking(std::string_view text) {
     std::size_t pos = 0;
     while (pos <= text.size()) {
         const std::size_t end = text.find("<channel|>", pos);
-        const std::string_view part = text.substr(pos, end == std::string_view::npos ? std::string_view::npos : end - pos);
+        const std::string_view part =
+                text.substr(pos, end == std::string_view::npos ? std::string_view::npos : end - pos);
         const std::size_t open = part.find("<|channel>");
         out += std::string(open == std::string_view::npos ? part : part.substr(0, open));
-        if (end == std::string_view::npos) break;
+        if (end == std::string_view::npos) {
+            break;
+        }
         pos = end + 10;
     }
     return std::string(trim(out));
@@ -444,8 +520,12 @@ std::string render_gemma4(const std::vector<ChatMessage>& messages, const ChatOp
             out += std::string(trim(messages[0].content));
             first = 1;
         }
-        for (const std::string& t : o.tools) out += "<|tool>" + gemma4_declaration(t) + "<tool|>";
-        if (!o.tools.empty()) prev_type = "tool";
+        for (const std::string& t : o.tools) {
+            out += "<|tool>" + gemma4_declaration(t) + "<tool|>";
+        }
+        if (!o.tools.empty()) {
+            prev_type = "tool";
+        }
         out += "<turn|>\n";
     }
     std::size_t last_user = 0;
@@ -460,12 +540,20 @@ std::string render_gemma4(const std::vector<ChatMessage>& messages, const ChatOp
     for (std::size_t i = first; i < messages.size(); ++i) {
         const ChatMessage& m = messages[i];
         check_role(m, true);
-        if (m.role == "tool") continue;  // rendered with the call it answers
-        if (m.role == "system") throw std::runtime_error("chat: Gemma 4 takes a system message only first");
+        if (m.role == "tool") {
+            continue;  // rendered with the call it answers
+        }
+        if (m.role == "system") {
+            throw std::runtime_error("chat: Gemma 4 takes a system message only first");
+        }
         prev_type.clear();
         const std::string role = m.role == "assistant" ? "model" : m.role;
-        if (!(role == "model" && prev_role == "assistant")) out += "<|turn>" + role + "\n";
-        if (!m.reasoning.empty() && any_user && i > last_user) out += "<|channel>thought\n" + m.reasoning + "\n<channel|>";
+        if (!(role == "model" && prev_role == "assistant")) {
+            out += "<|turn>" + role + "\n";
+        }
+        if (!m.reasoning.empty() && any_user && i > last_user) {
+            out += "<|channel>thought\n" + m.reasoning + "\n<channel|>";
+        }
         for (const ToolCall& c : m.tool_calls) {
             out += "<|tool_call>call:" + c.name + "{";
             const nlohmann::json args = nlohmann::json::parse(c.arguments, nullptr, false);
@@ -488,9 +576,12 @@ std::string render_gemma4(const std::vector<ChatMessage>& messages, const ChatOp
             for (std::size_t k = i + 1; k < messages.size() && messages[k].role == "tool"; ++k) {
                 std::string name = "unknown";
                 for (const ToolCall& c : m.tool_calls) {
-                    if (!c.id.empty() && c.id == messages[k].tool_call_id) name = c.name;
+                    if (!c.id.empty() && c.id == messages[k].tool_call_id) {
+                        name = c.name;
+                    }
                 }
-                out += "<|tool_response>response:" + name + "{value:<|\"|>" + messages[k].content + "<|\"|>}<tool_response|>";
+                out += "<|tool_response>response:" + name + "{value:<|\"|>" + messages[k].content +
+                       "<|\"|>}<tool_response|>";
                 responded = true;
                 prev_type = "tool_response";
             }
@@ -517,7 +608,9 @@ std::string render_gemma4(const std::vector<ChatMessage>& messages, const ChatOp
         if (prev_type != "tool_response" && prev_type != "tool_call") {
             out += "<|turn>model\n";
             // The 12B template prefills an empty thought block when thinking is off (the E2B/E4B ones do not).
-            if (o.empty_thought && !think) out += "<|channel>thought\n<channel|>";
+            if (o.empty_thought && !think) {
+                out += "<|channel>thought\n<channel|>";
+            }
         } else if (prev_type == "tool_response" && think) {
             out += "<|channel>thought\n";
         }
@@ -535,19 +628,27 @@ std::string render_qwen35(const std::vector<ChatMessage>& messages, const ChatOp
     std::size_t first = 0;
     if (!o.tools.empty()) {
         out += "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
-        for (const std::string& t : o.tools) out += "\n" + python_json(t);
+        for (const std::string& t : o.tools) {
+            out += "\n" + python_json(t);
+        }
         out += "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
                "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
-               "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+               "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple "
+               "lines\n"
                "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
-               "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+               "- Function calls MUST follow the specified format: an inner <function=...></function> block must be "
+               "nested within <tool_call></tool_call> XML tags\n"
                "- Required parameters MUST be specified\n"
-               "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
-               "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+               "- You may provide optional reasoning for your function call in natural language BEFORE the function "
+               "call, but NOT after\n"
+               "- If there is no function call available, answer the question like normal with your current knowledge "
+               "and do not tell the user about function calls\n"
                "</IMPORTANT>";
         if (!messages.empty() && messages[0].role == "system") {
             const std::string_view content = trim(messages[0].content);
-            if (!content.empty()) out += "\n\n" + std::string(content);
+            if (!content.empty()) {
+                out += "\n\n" + std::string(content);
+            }
             first = 1;
         }
         out += "<|im_end|>\n";
@@ -567,7 +668,9 @@ std::string render_qwen35(const std::vector<ChatMessage>& messages, const ChatOp
         const ChatMessage& m = messages[i];
         check_role(m, true);
         std::string content(trim(m.content));
-        if (m.role == "system") throw std::runtime_error("chat: Qwen3.5 takes a system message only first");
+        if (m.role == "system") {
+            throw std::runtime_error("chat: Qwen3.5 takes a system message only first");
+        }
         if (m.role == "user") {
             out += "<|im_start|>user\n" + content + "<|im_end|>\n";
         } else if (m.role == "assistant") {
@@ -577,26 +680,36 @@ std::string render_qwen35(const std::vector<ChatMessage>& messages, const ChatOp
                 if (end != std::string::npos) {
                     std::string_view r = strip_newlines(std::string_view(content).substr(0, end), false, true);
                     const std::size_t open = r.rfind("<think>");
-                    if (open != std::string_view::npos) r = strip_newlines(r.substr(open + 7), true, false);
+                    if (open != std::string_view::npos) {
+                        r = strip_newlines(r.substr(open + 7), true, false);
+                    }
                     reasoning = std::string(r);
                     content = std::string(strip_newlines(std::string_view(content).substr(end + 8), true, false));
                 }
             }
             reasoning = std::string(trim(reasoning));
             out += "<|im_start|>assistant\n";
-            if (i > last_query) out += "<think>\n" + reasoning + "\n</think>\n\n";
+            if (i > last_query) {
+                out += "<think>\n" + reasoning + "\n</think>\n\n";
+            }
             out += content;
             for (std::size_t c = 0; c < m.tool_calls.size(); ++c) {
                 const ToolCall& call = m.tool_calls[c];
-                out += (c == 0 ? (content.empty() ? "" : "\n\n") : "\n") + std::string("<tool_call>\n<function=") + call.name + ">\n";
+                out += (c == 0 ? (content.empty() ? "" : "\n\n") : "\n") + std::string("<tool_call>\n<function=") +
+                       call.name + ">\n";
                 const ojson args = ojson::parse(call.arguments, nullptr, false);
                 if (args.is_object()) {
                     for (const auto& [key, value] : args.items()) {
                         out += "<parameter=" + key + ">\n";
-                        if (value.is_string()) out += value.get<std::string>();
-                        else if (value.is_object() || value.is_array()) out += python_json(value.dump());
-                        else if (value.is_boolean()) out += value.get<bool>() ? "True" : "False";
-                        else out += value.dump();
+                        if (value.is_string()) {
+                            out += value.get<std::string>();
+                        } else if (value.is_object() || value.is_array()) {
+                            out += python_json(value.dump());
+                        } else if (value.is_boolean()) {
+                            out += value.get<bool>() ? "True" : "False";
+                        } else {
+                            out += value.dump();
+                        }
                         out += "\n</parameter>\n";
                     }
                 }
@@ -604,9 +717,13 @@ std::string render_qwen35(const std::vector<ChatMessage>& messages, const ChatOp
             }
             out += "<|im_end|>\n";
         } else {  // tool: consecutive results share one user turn
-            if (i == first || messages[i - 1].role != "tool") out += "<|im_start|>user";
+            if (i == first || messages[i - 1].role != "tool") {
+                out += "<|im_start|>user";
+            }
             out += "\n<tool_response>\n" + content + "\n</tool_response>";
-            if (i + 1 == messages.size() || messages[i + 1].role != "tool") out += "<|im_end|>\n";
+            if (i + 1 == messages.size() || messages[i + 1].role != "tool") {
+                out += "<|im_end|>\n";
+            }
         }
     }
     if (o.generation_prompt) {
@@ -630,30 +747,54 @@ std::string render_smollm3(const std::vector<ChatMessage>& messages, const ChatO
     bool override_system = false;
     if (!messages.empty() && messages[0].role == "system") {
         const std::string& sys = messages[0].content;
-        if (sys.find("/no_think") != std::string::npos) think = false;
-        else if (sys.find("/think") != std::string::npos) think = true;
+        if (sys.find("/no_think") != std::string::npos) {
+            think = false;
+        } else if (sys.find("/think") != std::string::npos) {
+            think = true;
+        }
         custom = sys;
         for (const char* tag : {"/no_think", "/think"}) {
-            for (std::size_t at = custom.find(tag); at != std::string::npos; at = custom.find(tag)) custom.erase(at, std::strlen(tag));
+            for (std::size_t at = custom.find(tag); at != std::string::npos; at = custom.find(tag)) {
+                custom.erase(at, std::strlen(tag));
+            }
         }
-        while (!custom.empty() && std::isspace(static_cast<unsigned char>(custom.back()))) custom.pop_back();
+        while (!custom.empty() && std::isspace(static_cast<unsigned char>(custom.back()))) {
+            custom.pop_back();
+        }
         override_system = sys.find("/system_override") != std::string::npos;
         first = 1;
     }
     if (override_system) {
-        for (std::size_t at = custom.find("/system_override"); at != std::string::npos; at = custom.find("/system_override")) custom.erase(at, 16);
-        while (!custom.empty() && std::isspace(static_cast<unsigned char>(custom.back()))) custom.pop_back();
+        for (std::size_t at = custom.find("/system_override"); at != std::string::npos;
+             at = custom.find("/system_override")) {
+            custom.erase(at, 16);
+        }
+        while (!custom.empty() && std::isspace(static_cast<unsigned char>(custom.back()))) {
+            custom.pop_back();
+        }
         out += custom + "<|im_end|>\n";
     } else {
         const std::time_t now = std::time(nullptr);
         char date[40];
         std::strftime(date, sizeof date, "%d %B %Y", std::localtime(&now));
-        out += "## Metadata\n\nKnowledge Cutoff Date: June 2025\nToday Date: " + std::string(date) + "\nReasoning Mode: " +
-               (think ? "/think" : "/no_think") + "\n\n## Custom Instructions\n\n";
+        out += "## Metadata\n\nKnowledge Cutoff Date: June 2025\nToday Date: " + std::string(date) +
+               "\nReasoning Mode: " + (think ? "/think" : "/no_think") + "\n\n## Custom Instructions\n\n";
         if (!custom.empty()) {
             out += custom + "\n\n";
         } else if (think) {
-            out += "You are a helpful AI assistant named SmolLM, trained by Hugging Face. Your role as an assistant involves thoroughly exploring questions through a systematic thinking process before providing the final precise and accurate solutions. This requires engaging in a comprehensive cycle of analysis, summarizing, exploration, reassessment, reflection, backtracking, and iteration to develop well-considered thinking process. Please structure your response into two main sections: Thought and Solution using the specified format: <think> Thought section </think> Solution section. In the Thought section, detail your reasoning process in steps. Each step should include detailed considerations such as analysing questions, summarizing relevant findings, brainstorming new ideas, verifying the accuracy of the current steps, refining any errors, and revisiting previous steps. In the Solution section, based on various attempts, explorations, and reflections from the Thought section, systematically present the final solution that you deem correct. The Solution section should be logical, accurate, and concise and detail necessary steps needed to reach the conclusion.\n\n";
+            out += "You are a helpful AI assistant named SmolLM, trained by Hugging Face. Your role as an assistant "
+                   "involves thoroughly exploring questions through a systematic thinking process before providing the "
+                   "final precise and accurate solutions. This requires engaging in a comprehensive cycle of analysis, "
+                   "summarizing, exploration, reassessment, reflection, backtracking, and iteration to develop "
+                   "well-considered thinking process. Please structure your response into two main sections: Thought "
+                   "and Solution using the specified format: <think> Thought section </think> Solution section. In the "
+                   "Thought section, detail your reasoning process in steps. Each step should include detailed "
+                   "considerations such as analysing questions, summarizing relevant findings, brainstorming new "
+                   "ideas, verifying the accuracy of the current steps, refining any errors, and revisiting previous "
+                   "steps. In the Solution section, based on various attempts, explorations, and reflections from the "
+                   "Thought section, systematically present the final solution that you deem correct. The Solution "
+                   "section should be logical, accurate, and concise and detail necessary steps needed to reach the "
+                   "conclusion.\n\n";
         } else {
             out += "You are a helpful AI assistant named SmolLM, trained by Hugging Face.\n\n";
         }
@@ -661,7 +802,9 @@ std::string render_smollm3(const std::vector<ChatMessage>& messages, const ChatO
     for (std::size_t i = first; i < messages.size(); ++i) {
         const ChatMessage& m = messages[i];
         check_role(m, true);
-        if (m.role == "system") throw std::runtime_error("chat: SmolLM3 takes a system message only first");
+        if (m.role == "system") {
+            throw std::runtime_error("chat: SmolLM3 takes a system message only first");
+        }
         if (m.role == "assistant") {
             out += "<|im_start|>assistant\n" + std::string(think ? "" : "<think>\n\n</think>\n") +
                    std::string(strip_newlines(m.content, true, false)) + "<|im_end|>\n";
@@ -669,7 +812,9 @@ std::string render_smollm3(const std::vector<ChatMessage>& messages, const ChatO
             out += "<|im_start|>user\n" + m.content + "<|im_end|>\n";
         }
     }
-    if (o.generation_prompt) out += std::string("<|im_start|>assistant\n") + (think ? "" : "<think>\n\n</think>\n");
+    if (o.generation_prompt) {
+        out += std::string("<|im_start|>assistant\n") + (think ? "" : "<think>\n\n</think>\n");
+    }
     return out;
 }
 
@@ -682,7 +827,9 @@ std::string render_bitnet(const std::vector<ChatMessage>& messages, const ChatOp
         role[0] = static_cast<char>(role[0] - 'a' + 'A');
         out += role + ": " + std::string(trim(m.content)) + "<|eot_id|>";
     }
-    if (o.generation_prompt) out += "Assistant: ";
+    if (o.generation_prompt) {
+        out += "Assistant: ";
+    }
     return out;
 }
 
@@ -695,7 +842,9 @@ std::string render_mistral(const std::vector<ChatMessage>& messages, const ChatO
         const ChatMessage& m = messages[i];
         check_role(m);
         if (m.role == "system") {
-            if (i != 0) throw std::runtime_error("chat: Mistral takes a system message only first");
+            if (i != 0) {
+                throw std::runtime_error("chat: Mistral takes a system message only first");
+            }
             pending_system = m.content;
             continue;
         }
@@ -721,7 +870,9 @@ std::string render_deepseek(const std::vector<ChatMessage>& messages, const Chat
         const ChatMessage& m = messages[i];
         check_role(m);
         if (m.role == "system") {
-            if (i != 0) throw std::runtime_error("chat: DeepSeek takes a system message only first");
+            if (i != 0) {
+                throw std::runtime_error("chat: DeepSeek takes a system message only first");
+            }
             out += m.content;
         } else if (m.role == "user") {
             out += "<｜User｜>" + m.content + "<｜Assistant｜>";
@@ -740,7 +891,9 @@ std::string render_phi(const std::vector<ChatMessage>& messages, const ChatOptio
         check_role(m);
         out += "<|" + m.role + "|>" + m.content + "<|end|>";
     }
-    if (o.generation_prompt) out += "<|assistant|>";
+    if (o.generation_prompt) {
+        out += "<|assistant|>";
+    }
     return out;
 }
 
@@ -754,7 +907,9 @@ std::string render_phi(const std::vector<ChatMessage>& messages, const ChatOptio
 // tool_call_id is not reproduced: results are rendered in the order sent.)
 std::string render_qwen4(const std::vector<ChatMessage>& messages, const ChatOptions& o) {
     std::string effort = o.reasoning_effort;
-    if (effort.empty()) effort = o.think ? "high" : "off";
+    if (effort.empty()) {
+        effort = o.think ? "high" : "off";
+    }
     if (effort != "xhigh" && effort != "high" && effort != "low" && effort != "off") {
         throw std::runtime_error("chat: Qwen4 takes reasoning effort xhigh, high, low or off, not '" + effort + "'");
     }
@@ -762,15 +917,19 @@ std::string render_qwen4(const std::vector<ChatMessage>& messages, const ChatOpt
     if (!o.tools.empty()) {
         out += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
                "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
-        for (const std::string& t : o.tools) out += python_json(t) + "\n";
+        for (const std::string& t : o.tools) {
+            out += python_json(t) + "\n";
+        }
         out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
-               "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+               "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</"
+               "parameter>\n</function>\n</tool_call>";
     }
     out += "<|im_end|>\n";
     for (const ChatMessage& m : messages) {
         check_role(m, true);
         if (m.role == "system" || m.role == "developer" || m.role == "user") {
-            out += "<|im_start|>" + std::string(m.role == "developer" ? "system" : m.role) + "\n" + m.content + "<|im_end|>\n";
+            out += "<|im_start|>" + std::string(m.role == "developer" ? "system" : m.role) + "\n" + m.content +
+                   "<|im_end|>\n";
         } else if (m.role == "assistant") {
             const std::string reasoning(trim(m.reasoning));
             out += "<|im_start|>assistant\n<think>";
@@ -789,7 +948,8 @@ std::string render_qwen4(const std::vector<ChatMessage>& messages, const ChatOpt
                         out += value.is_string() ? value.get<std::string>() : python_json(value.dump());
                         out += "\n</parameter>\n";
                     }
-                } else if (!args.is_null() && !(args.is_string() && trim(args.get<std::string>()).empty()) && !trim(call.arguments).empty()) {
+                } else if (!args.is_null() && !(args.is_string() && trim(args.get<std::string>()).empty()) &&
+                           !trim(call.arguments).empty()) {
                     throw std::runtime_error("chat: Qwen4 tool call arguments must be a JSON object");
                 }
                 out += "</function>\n</tool_call>";
@@ -801,7 +961,9 @@ std::string render_qwen4(const std::vector<ChatMessage>& messages, const ChatOpt
     }
     if (o.generation_prompt) {
         out += "<|im_start|>assistant\n<think>";
-        if (effort == "off") out += "</think>";
+        if (effort == "off") {
+            out += "</think>";
+        }
     }
     return out;
 }
@@ -811,30 +973,61 @@ std::string render_qwen4(const std::vector<ChatMessage>& messages, const ChatOpt
 ChatFormat chat_format_of(const GgufFile& file) {
     const std::string_view tmpl = file.get<std::string_view>("tokenizer.chat_template").value_or("");
     if (tmpl.find("<|im_start|>") != std::string_view::npos) {
-        if (tmpl.find("Reasoning Mode:") != std::string_view::npos) return ChatFormat::SmolLM3;
-        if (tmpl.find("Reasoning effort is set to") != std::string_view::npos) return ChatFormat::Qwen4;
-        if (tmpl.find("<function=") != std::string_view::npos) return ChatFormat::Qwen35;
+        if (tmpl.find("Reasoning Mode:") != std::string_view::npos) {
+            return ChatFormat::SmolLM3;
+        }
+        if (tmpl.find("Reasoning effort is set to") != std::string_view::npos) {
+            return ChatFormat::Qwen4;
+        }
+        if (tmpl.find("<function=") != std::string_view::npos) {
+            return ChatFormat::Qwen35;
+        }
         return tmpl.find("<think>") != std::string_view::npos ? ChatFormat::Qwen3 : ChatFormat::ChatML;
     }
-    if (tmpl.find("<|start_header_id|>") != std::string_view::npos) return ChatFormat::Llama3;
-    if (tmpl.find("<start_of_turn>") != std::string_view::npos) return ChatFormat::Gemma3;
-    if (tmpl.find("<|turn>") != std::string_view::npos) return ChatFormat::Gemma4;
-    if (tmpl.find("[INST]") != std::string_view::npos) return ChatFormat::Mistral;
-    if (tmpl.find("<|assistant|>") != std::string_view::npos && tmpl.find("<|end|>") != std::string_view::npos) return ChatFormat::Phi;
-    if (tmpl.find("<｜User｜>") != std::string_view::npos) return ChatFormat::DeepSeek;
-    if (tmpl.find("capitalize") != std::string_view::npos) return ChatFormat::BitNet;
+    if (tmpl.find("<|start_header_id|>") != std::string_view::npos) {
+        return ChatFormat::Llama3;
+    }
+    if (tmpl.find("<start_of_turn>") != std::string_view::npos) {
+        return ChatFormat::Gemma3;
+    }
+    if (tmpl.find("<|turn>") != std::string_view::npos) {
+        return ChatFormat::Gemma4;
+    }
+    if (tmpl.find("[INST]") != std::string_view::npos) {
+        return ChatFormat::Mistral;
+    }
+    if (tmpl.find("<|assistant|>") != std::string_view::npos && tmpl.find("<|end|>") != std::string_view::npos) {
+        return ChatFormat::Phi;
+    }
+    if (tmpl.find("<｜User｜>") != std::string_view::npos) {
+        return ChatFormat::DeepSeek;
+    }
+    if (tmpl.find("capitalize") != std::string_view::npos) {
+        return ChatFormat::BitNet;
+    }
     switch (architecture_of(file)) {  // no template, or an unknown one: the family's usual format
-        case Architecture::Qwen3: return ChatFormat::Qwen3;
-        case Architecture::Qwen2: return ChatFormat::ChatML;
-        case Architecture::Llama: return ChatFormat::Llama3;
-        case Architecture::Gemma3: return ChatFormat::Gemma3;
-        case Architecture::Gemma4: return ChatFormat::Gemma4;
-        case Architecture::BitNet: return ChatFormat::BitNet;
-        case Architecture::Phi3: return ChatFormat::Phi;
-        case Architecture::LFM2: return ChatFormat::ChatML;
-        case Architecture::SmolLM3: return ChatFormat::SmolLM3;
-        case Architecture::Qwen35: return ChatFormat::Qwen35;
-        case Architecture::Qwen4: return ChatFormat::Qwen4;
+        case Architecture::Qwen3:
+            return ChatFormat::Qwen3;
+        case Architecture::Qwen2:
+            return ChatFormat::ChatML;
+        case Architecture::Llama:
+            return ChatFormat::Llama3;
+        case Architecture::Gemma3:
+            return ChatFormat::Gemma3;
+        case Architecture::Gemma4:
+            return ChatFormat::Gemma4;
+        case Architecture::BitNet:
+            return ChatFormat::BitNet;
+        case Architecture::Phi3:
+            return ChatFormat::Phi;
+        case Architecture::LFM2:
+            return ChatFormat::ChatML;
+        case Architecture::SmolLM3:
+            return ChatFormat::SmolLM3;
+        case Architecture::Qwen35:
+            return ChatFormat::Qwen35;
+        case Architecture::Qwen4:
+            return ChatFormat::Qwen4;
     }
     throw std::runtime_error("chat: no template for this file");
 }
@@ -844,18 +1037,21 @@ std::string default_system_of(const GgufFile& file) {
     // The literal the template emits when messages[0] is not a system message:
     // '<|im_start|>system\n<prompt><|im_end|>' inside quotes, without a '+' (a content expression).
     // The newline is either literal (SmolLM2) or the escape \n (Qwen2.5).
-    for (std::string_view open : {std::string_view("<|im_start|>system\n"), std::string_view("<|im_start|>system\\n")}) {
-      for (std::size_t at = tmpl.find(open); at != std::string_view::npos; at = tmpl.find(open, at + 1)) {
-        const std::size_t start = at + open.size();
-        const std::size_t close = tmpl.find("<|im_end|>", start);
-        if (close == std::string_view::npos) break;
-        const std::string_view body = tmpl.substr(start, close - start);
-        if (body.empty() || body.find('\'') != std::string_view::npos || body.find('"') != std::string_view::npos ||
-            body.find('{') != std::string_view::npos) {
-            continue;
+    for (std::string_view open :
+         {std::string_view("<|im_start|>system\n"), std::string_view("<|im_start|>system\\n")}) {
+        for (std::size_t at = tmpl.find(open); at != std::string_view::npos; at = tmpl.find(open, at + 1)) {
+            const std::size_t start = at + open.size();
+            const std::size_t close = tmpl.find("<|im_end|>", start);
+            if (close == std::string_view::npos) {
+                break;
+            }
+            const std::string_view body = tmpl.substr(start, close - start);
+            if (body.empty() || body.find('\'') != std::string_view::npos || body.find('"') != std::string_view::npos ||
+                body.find('{') != std::string_view::npos) {
+                continue;
+            }
+            return std::string(body);
         }
-        return std::string(body);
-      }
     }
     return "";
 }
@@ -868,13 +1064,16 @@ bool chat_template_has_tools(const GgufFile& file) {
 
 std::string render_chat(const GgufFile& file, const std::vector<ChatMessage>& messages, ChatOptions options) {
     const ChatFormat format = chat_format_of(file);
-    if (format == ChatFormat::ChatML) options.default_system = default_system_of(file);
+    if (format == ChatFormat::ChatML) {
+        options.default_system = default_system_of(file);
+    }
     if (format == ChatFormat::Gemma4) {
         const std::string_view tmpl = file.get<std::string_view>("tokenizer.chat_template").value_or("");
         options.empty_thought = tmpl.find("'<|channel>thought\\n<channel|>'") != std::string_view::npos;
     }
     if (!options.tools.empty() && !chat_template_has_tools(file)) {
-        throw std::runtime_error("chat: this model's template has no tool format (Qwen, Llama 3.x and Gemma 4 files take tools)");
+        throw std::runtime_error(
+                "chat: this model's template has no tool format (Qwen, Llama 3.x and Gemma 4 files take tools)");
     }
     return render_chat(format, messages, options);
 }
@@ -888,11 +1087,15 @@ struct Gemma4Parser {
     bool ok = true;
 
     void skip() {
-        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) {
+            ++pos;
+        }
     }
     bool take(std::string_view lit) {
         skip();
-        if (s.substr(pos, lit.size()) != lit) return false;
+        if (s.substr(pos, lit.size()) != lit) {
+            return false;
+        }
         pos += lit.size();
         return true;
     }
@@ -900,55 +1103,88 @@ struct Gemma4Parser {
         skip();
         if (take("<|\"|>")) {
             const std::size_t end = s.find("<|\"|>", pos);
-            if (end == std::string_view::npos) return fail();
+            if (end == std::string_view::npos) {
+                return fail();
+            }
             const std::string text(s.substr(pos, end - pos));
             pos = end + 5;
             return text;
         }
-        if (take("null")) return nullptr;
-        if (take("true")) return true;
-        if (take("false")) return false;
+        if (take("null")) {
+            return nullptr;
+        }
+        if (take("true")) {
+            return true;
+        }
+        if (take("false")) {
+            return false;
+        }
         if (take("{")) {
             ojson obj = ojson::object();
-            if (take("}")) return obj;
+            if (take("}")) {
+                return obj;
+            }
             do {
                 skip();
                 std::size_t start = pos;
                 if (take("<|\"|>")) {  // an escaped key
                     const std::size_t end = s.find("<|\"|>", pos);
-                    if (end == std::string_view::npos) return fail();
+                    if (end == std::string_view::npos) {
+                        return fail();
+                    }
                     start = pos;
                     pos = end;
                     const std::string key(s.substr(start, end - start));
                     pos = end + 5;
-                    if (!take(":")) return fail();
+                    if (!take(":")) {
+                        return fail();
+                    }
                     obj[key] = value();
                 } else {
-                    while (pos < s.size() && s[pos] != ':' && s[pos] != '}' && s[pos] != ',') ++pos;
+                    while (pos < s.size() && s[pos] != ':' && s[pos] != '}' && s[pos] != ',') {
+                        ++pos;
+                    }
                     const std::string key(trim(s.substr(start, pos - start)));
-                    if (key.empty() || !take(":")) return fail();
+                    if (key.empty() || !take(":")) {
+                        return fail();
+                    }
                     obj[key] = value();
                 }
-                if (!ok) return obj;
+                if (!ok) {
+                    return obj;
+                }
             } while (take(","));
-            if (!take("}")) return fail();
+            if (!take("}")) {
+                return fail();
+            }
             return obj;
         }
         if (take("[")) {
             ojson arr = ojson::array();
-            if (take("]")) return arr;
+            if (take("]")) {
+                return arr;
+            }
             do {
                 arr.push_back(value());
-                if (!ok) return arr;
+                if (!ok) {
+                    return arr;
+                }
             } while (take(","));
-            if (!take("]")) return fail();
+            if (!take("]")) {
+                return fail();
+            }
             return arr;
         }
         // a number
         const std::size_t start = pos;
-        while (pos < s.size() && (std::isalnum(static_cast<unsigned char>(s[pos])) || s[pos] == '-' || s[pos] == '+' || s[pos] == '.')) ++pos;
+        while (pos < s.size() &&
+               (std::isalnum(static_cast<unsigned char>(s[pos])) || s[pos] == '-' || s[pos] == '+' || s[pos] == '.')) {
+            ++pos;
+        }
         const ojson n = ojson::parse(s.substr(start, pos - start), nullptr, false);
-        if (n.is_discarded() || !n.is_number()) return fail();
+        if (n.is_discarded() || !n.is_number()) {
+            return fail();
+        }
         return n;
     }
     ojson fail() {
@@ -963,18 +1199,21 @@ std::string gemma4_arguments_to_json(std::string_view text) {
     Gemma4Parser p{text};
     const ojson v = p.value();
     p.skip();
-    if (!p.ok || !v.is_object() || p.pos != text.size()) return "";
+    if (!p.ok || !v.is_object() || p.pos != text.size()) {
+        return "";
+    }
     return v.dump();
 }
 
 bool chat_format_has_tools(ChatFormat format) {
-    return format == ChatFormat::ChatML || format == ChatFormat::Qwen3 || format == ChatFormat::Llama3 || format == ChatFormat::Gemma4 ||
-           format == ChatFormat::Qwen35 || format == ChatFormat::Qwen4;
+    return format == ChatFormat::ChatML || format == ChatFormat::Qwen3 || format == ChatFormat::Llama3 ||
+           format == ChatFormat::Gemma4 || format == ChatFormat::Qwen35 || format == ChatFormat::Qwen4;
 }
 
 std::string render_chat(ChatFormat format, const std::vector<ChatMessage>& messages, const ChatOptions& options) {
     if (!options.tools.empty() && !chat_format_has_tools(format)) {
-        throw std::runtime_error("chat: tools are not supported for this model's template (Qwen and Llama 3 files take them)");
+        throw std::runtime_error(
+                "chat: tools are not supported for this model's template (Qwen and Llama 3 files take them)");
     }
     for (const ChatMessage& m : messages) {
         if ((m.role == "tool" || !m.tool_calls.empty()) && !chat_format_has_tools(format)) {
@@ -982,18 +1221,30 @@ std::string render_chat(ChatFormat format, const std::vector<ChatMessage>& messa
         }
     }
     switch (format) {
-        case ChatFormat::Qwen3: return render_chatml(messages, options, true);
-        case ChatFormat::ChatML: return render_chatml(messages, options, false);
-        case ChatFormat::Llama3: return render_llama3(messages, options);
-        case ChatFormat::Gemma3: return render_gemma3(messages, options);
-        case ChatFormat::Gemma4: return render_gemma4(messages, options);
-        case ChatFormat::Mistral: return render_mistral(messages, options);
-        case ChatFormat::DeepSeek: return render_deepseek(messages, options);
-        case ChatFormat::Phi: return render_phi(messages, options);
-        case ChatFormat::BitNet: return render_bitnet(messages, options);
-        case ChatFormat::SmolLM3: return render_smollm3(messages, options);
-        case ChatFormat::Qwen35: return render_qwen35(messages, options);
-        case ChatFormat::Qwen4: return render_qwen4(messages, options);
+        case ChatFormat::Qwen3:
+            return render_chatml(messages, options, true);
+        case ChatFormat::ChatML:
+            return render_chatml(messages, options, false);
+        case ChatFormat::Llama3:
+            return render_llama3(messages, options);
+        case ChatFormat::Gemma3:
+            return render_gemma3(messages, options);
+        case ChatFormat::Gemma4:
+            return render_gemma4(messages, options);
+        case ChatFormat::Mistral:
+            return render_mistral(messages, options);
+        case ChatFormat::DeepSeek:
+            return render_deepseek(messages, options);
+        case ChatFormat::Phi:
+            return render_phi(messages, options);
+        case ChatFormat::BitNet:
+            return render_bitnet(messages, options);
+        case ChatFormat::SmolLM3:
+            return render_smollm3(messages, options);
+        case ChatFormat::Qwen35:
+            return render_qwen35(messages, options);
+        case ChatFormat::Qwen4:
+            return render_qwen4(messages, options);
     }
     throw std::runtime_error("chat: unknown format");
 }

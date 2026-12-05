@@ -62,7 +62,9 @@ double seconds_since(std::chrono::steady_clock::time_point start) {
 std::string basename_of(const std::string& path) {
     const std::size_t slash = path.find_last_of('/');
     std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
-    if (name.size() > 5 && name.compare(name.size() - 5, 5, ".gguf") == 0) name.resize(name.size() - 5);
+    if (name.size() > 5 && name.compare(name.size() - 5, 5, ".gguf") == 0) {
+        name.resize(name.size() - 5);
+    }
     return name;
 }
 
@@ -76,99 +78,131 @@ std::size_t complete_utf8_prefix(const std::string& s) {
         --i;
         ++back;
     }
-    if (i == 0) return s.size();  // only continuation bytes: nothing sensible to hold
+    if (i == 0) {
+        return s.size();  // only continuation bytes: nothing sensible to hold
+    }
     const unsigned char lead = static_cast<unsigned char>(s[i - 1]);
     std::size_t need = 0;
-    if ((lead & 0x80) == 0) need = 1;
-    else if ((lead & 0xE0) == 0xC0) need = 2;
-    else if ((lead & 0xF0) == 0xE0) need = 3;
-    else if ((lead & 0xF8) == 0xF0) need = 4;
-    else return s.size();  // invalid lead byte: emit as is
+    if ((lead & 0x80) == 0) {
+        need = 1;
+    } else if ((lead & 0xE0) == 0xC0) {
+        need = 2;
+    } else if ((lead & 0xF0) == 0xE0) {
+        need = 3;
+    } else if ((lead & 0xF8) == 0xF0) {
+        need = 4;
+    } else {
+        return s.size();  // invalid lead byte: emit as is
+    }
     const std::size_t have = 1 + back;
     return have >= need ? s.size() : i - 1;  // hold the incomplete sequence back
 }
 
 // What a request asks for, after the OpenAI fields are read.
 std::string_view trim(std::string_view s) {
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) {
+        s.remove_suffix(1);
+    }
     return s;
 }
 
 }  // namespace
 
-std::string render_chat_request(const GgufFile& file, const json& body, std::vector<ChatMessage>& messages, ChatOptions& co) {
-    if (!body.contains("messages") || !body["messages"].is_array()) throw std::invalid_argument("'messages' must be an array");
-        for (const json& m : body["messages"]) {
-            ChatMessage msg;
-            msg.role = m.value("role", "");
-            msg.tool_call_id = m.value("tool_call_id", "");
-            if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) msg.reasoning = m["reasoning_content"];
-            if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
-                for (const json& c : m["tool_calls"]) {
-                    const json& f = c.contains("function") ? c["function"] : c;
-                    const json& args = f.contains("arguments") ? f["arguments"] : json::object();
-                    msg.tool_calls.push_back({f.value("name", ""), args.is_string() ? args.get<std::string>() : args.dump(), c.value("id", "")});
+std::string render_chat_request(const GgufFile& file, const json& body, std::vector<ChatMessage>& messages,
+                                ChatOptions& co) {
+    if (!body.contains("messages") || !body["messages"].is_array()) {
+        throw std::invalid_argument("'messages' must be an array");
+    }
+    for (const json& m : body["messages"]) {
+        ChatMessage msg;
+        msg.role = m.value("role", "");
+        msg.tool_call_id = m.value("tool_call_id", "");
+        if (m.contains("reasoning_content") && m["reasoning_content"].is_string()) {
+            msg.reasoning = m["reasoning_content"];
+        }
+        if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+            for (const json& c : m["tool_calls"]) {
+                const json& f = c.contains("function") ? c["function"] : c;
+                const json& args = f.contains("arguments") ? f["arguments"] : json::object();
+                msg.tool_calls.push_back({f.value("name", ""), args.is_string() ? args.get<std::string>() : args.dump(),
+                                          c.value("id", "")});
+            }
+        }
+        const json& content = m.contains("content") ? m["content"] : json();
+        if (content.is_string()) {
+            msg.content = content.get<std::string>();
+        } else if (content.is_array()) {  // content parts: the text ones are joined
+            for (const json& part : content) {
+                if (part.value("type", "") == "text") {
+                    msg.content += part.value("text", "");
                 }
             }
-            const json& content = m.contains("content") ? m["content"] : json();
-            if (content.is_string()) {
-                msg.content = content.get<std::string>();
-            } else if (content.is_array()) {  // content parts: the text ones are joined
-                for (const json& part : content) {
-                    if (part.value("type", "") == "text") msg.content += part.value("text", "");
-                }
-            } else if (!content.is_null()) {
-                throw std::invalid_argument("message content must be a string or an array of parts");
+        } else if (!content.is_null()) {
+            throw std::invalid_argument("message content must be a string or an array of parts");
+        }
+        messages.push_back(std::move(msg));
+    }
+    if (body.contains("tools") && body["tools"].is_array()) {
+        // Normalised as llama.cpp does before rendering: type, then name, description and
+        // parameters (an empty object when missing); other keys dropped.
+        for (const json& t : body["tools"]) {
+            const json& f = t.contains("function") ? t["function"] : t;
+            if (!f.is_object() || !f.contains("name")) {
+                throw std::invalid_argument("each tool needs a function name");
             }
-            messages.push_back(std::move(msg));
+            json tool = {{"type", "function"},
+                         {"function",
+                          {{"name", f["name"]},
+                           {"description", f.value("description", "")},
+                           {"parameters", f.contains("parameters") ? f["parameters"] : json::object()}}}};
+            co.tools.push_back(tool.dump());
         }
-        if (body.contains("tools") && body["tools"].is_array()) {
-            // Normalised as llama.cpp does before rendering: type, then name, description and
-            // parameters (an empty object when missing); other keys dropped.
-            for (const json& t : body["tools"]) {
-                const json& f = t.contains("function") ? t["function"] : t;
-                if (!f.is_object() || !f.contains("name")) throw std::invalid_argument("each tool needs a function name");
-                json tool = {{"type", "function"},
-                             {"function", {{"name", f["name"]},
-                                           {"description", f.value("description", "")},
-                                           {"parameters", f.contains("parameters") ? f["parameters"] : json::object()}}}};
-                co.tools.push_back(tool.dump());
-            }
+    }
+    // Qwen3's reasoning: enable_thinking at the top level or in chat_template_kwargs (both are in use).
+    if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
+        co.think = body["chat_template_kwargs"].value("enable_thinking", true);
+    }
+    co.think = body.value("enable_thinking", co.think);
+    if (body.contains("reasoning") && body["reasoning"].is_object()) {
+        co.think = body["reasoning"].value("effort", "medium") != "none";
+    }
+    // Qwen4's reasoning effort: reasoning_effort at the top level or in chat_template_kwargs, or reasoning.effort.
+    auto qwen4_effort = [](std::string effort) {
+        if (effort == "none") {
+            return std::string("off");
         }
-        // Qwen3's reasoning: enable_thinking at the top level or in chat_template_kwargs (both are in use).
-        if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
-            co.think = body["chat_template_kwargs"].value("enable_thinking", true);
+        if (effort == "minimal") {
+            return std::string("low");
         }
-        co.think = body.value("enable_thinking", co.think);
-        if (body.contains("reasoning") && body["reasoning"].is_object()) {
-            co.think = body["reasoning"].value("effort", "medium") != "none";
+        if (effort == "medium") {
+            return std::string("high");
         }
-        // Qwen4's reasoning effort: reasoning_effort at the top level or in chat_template_kwargs, or reasoning.effort.
-        auto qwen4_effort = [](std::string effort) {
-            if (effort == "none") return std::string("off");
-            if (effort == "minimal") return std::string("low");
-            if (effort == "medium") return std::string("high");
-            return effort;
-        };
-        if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object() &&
-            body["chat_template_kwargs"].contains("reasoning_effort") && body["chat_template_kwargs"]["reasoning_effort"].is_string()) {
-            co.reasoning_effort = qwen4_effort(body["chat_template_kwargs"]["reasoning_effort"]);
-        }
-        if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) co.reasoning_effort = qwen4_effort(body["reasoning_effort"]);
-        if (body.contains("reasoning") && body["reasoning"].is_object() && body["reasoning"].contains("effort")) {
-            co.reasoning_effort = qwen4_effort(body["reasoning"].value("effort", "high"));
-        }
-        if (!co.think && !co.reasoning_effort.empty() && co.reasoning_effort != "off") {
-            throw std::invalid_argument("thinking is disabled but a reasoning effort is set");
-        }
-        // Gemma 4 thinks only when asked (its template's default), by any of the three forms.
-        co.think_requested = body.value("enable_thinking", false) ||
-                             (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object() &&
-                              body["chat_template_kwargs"].value("enable_thinking", false)) ||
-                             (body.contains("reasoning") && body["reasoning"].is_object() &&
-                              body["reasoning"].value("effort", "none") != "none");
-        return render_chat(file, messages, co);
+        return effort;
+    };
+    if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object() &&
+        body["chat_template_kwargs"].contains("reasoning_effort") &&
+        body["chat_template_kwargs"]["reasoning_effort"].is_string()) {
+        co.reasoning_effort = qwen4_effort(body["chat_template_kwargs"]["reasoning_effort"]);
+    }
+    if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
+        co.reasoning_effort = qwen4_effort(body["reasoning_effort"]);
+    }
+    if (body.contains("reasoning") && body["reasoning"].is_object() && body["reasoning"].contains("effort")) {
+        co.reasoning_effort = qwen4_effort(body["reasoning"].value("effort", "high"));
+    }
+    if (!co.think && !co.reasoning_effort.empty() && co.reasoning_effort != "off") {
+        throw std::invalid_argument("thinking is disabled but a reasoning effort is set");
+    }
+    // Gemma 4 thinks only when asked (its template's default), by any of the three forms.
+    co.think_requested = body.value("enable_thinking", false) ||
+                         (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object() &&
+                          body["chat_template_kwargs"].value("enable_thinking", false)) ||
+                         (body.contains("reasoning") && body["reasoning"].is_object() &&
+                          body["reasoning"].value("effort", "none") != "none");
+    return render_chat(file, messages, co);
 }
 
 namespace {
@@ -183,14 +217,18 @@ public:
     // A ticket, or nullopt when the queue is full.
     std::optional<std::uint64_t> enter() {
         std::lock_guard<std::mutex> lock(m_);
-        if (next_ - serving_ > limit_) return std::nullopt;  // one running plus `limit_` waiting
+        if (next_ - serving_ > limit_) {
+            return std::nullopt;  // one running plus `limit_` waiting
+        }
         return next_++;
     }
     // Waits for the ticket's turn; false when the server is stopping first.
     bool wait(std::uint64_t ticket) {
         std::unique_lock<std::mutex> lock(m_);
         while (serving_ != ticket) {
-            if (g_stopping.load()) return false;
+            if (g_stopping.load()) {
+                return false;
+            }
             cv_.wait_for(lock, std::chrono::milliseconds(200));
         }
         return true;
@@ -234,7 +272,7 @@ struct Request {
     bool thinking_open = false;      // the prompt ends inside a <think> block the model continues (Qwen3.5)
     bool tools = false;              // the request offered tools: <tool_call> blocks (Qwen) are parsed into tool_calls
     std::vector<std::string> tool_names;  // a call is only a call when it names one of these
-    bool hold_content = false;       // Llama 3 with tools: the whole answer may be a call, so content waits for the end
+    bool hold_content = false;  // Llama 3 with tools: the whole answer may be a call, so content waits for the end
 };
 
 class Server {
@@ -248,13 +286,19 @@ public:
     static const GgufFile& checked(const GgufFile& file, const ServeOptions& options) {
         const ModelConfig c = Model::parse_config(file);
         const std::size_t context = context_for(options, c);
-        if (options.gpu && c.architecture == Architecture::Qwen4) throw std::runtime_error("Qwen4 runs on the CPU only so far (no --gpu)");
+        if (options.gpu && c.architecture == Architecture::Qwen4) {
+            throw std::runtime_error("Qwen4 runs on the CPU only so far (no --gpu)");
+        }
         check_memory(estimate_memory(file, c, /*repack=*/!options.gpu, context), context, "serve");
         return file;
     }
 
     explicit Server(const ServeOptions& options)
-        : options_(options), queue_(options.max_queue), files_(options.model_path), file_(files_.gguf()), tokenizer_(file_),
+        : options_(options),
+          queue_(options.max_queue),
+          files_(options.model_path),
+          file_(files_.gguf()),
+          tokenizer_(file_),
           model_(checked(file_, options), /*repack=*/!options.gpu) {
         const ModelConfig& c = model_.config();
         context_ = context_for(options, c);
@@ -290,7 +334,10 @@ public:
         httplib::Server http;
         http.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
             const std::size_t held = queue_.held();
-            const json body = {{"status", "ok"}, {"busy", held > 0}, {"queued", held > 0 ? held - 1 : 0}, {"queue_limit", options_.max_queue}};
+            const json body = {{"status", "ok"},
+                               {"busy", held > 0},
+                               {"queued", held > 0 ? held - 1 : 0},
+                               {"queue_limit", options_.max_queue}};
             res.set_content(body.dump(), "application/json");
         });
         http.Get("/v1/models", [this](const httplib::Request&, httplib::Response& res) {
@@ -298,16 +345,16 @@ public:
                                {"data", {{{"id", name_}, {"object", "model"}, {"owned_by", "brisk"}}}}};
             res.set_content(body.dump(), "application/json");
         });
-        http.Post("/v1/chat/completions", [this](const httplib::Request& req, httplib::Response& res) {
-            handle(req, res, /*chat=*/true);
-        });
-        http.Post("/v1/completions", [this](const httplib::Request& req, httplib::Response& res) {
-            handle(req, res, /*chat=*/false);
-        });
+        http.Post("/v1/chat/completions",
+                  [this](const httplib::Request& req, httplib::Response& res) { handle(req, res, /*chat=*/true); });
+        http.Post("/v1/completions",
+                  [this](const httplib::Request& req, httplib::Response& res) { handle(req, res, /*chat=*/false); });
         http.set_exception_handler([](const httplib::Request&, httplib::Response& res, std::exception_ptr ep) {
             std::string what = "unknown error";
             try {
-                if (ep) std::rethrow_exception(ep);
+                if (ep) {
+                    std::rethrow_exception(ep);
+                }
             } catch (const std::exception& e) {
                 what = e.what();
             }
@@ -321,7 +368,9 @@ public:
         // then lets the request in flight finish (its generation stops at the next
         // token, see generate) and returns from listen.
         std::thread stopper([&http] {
-            while (!g_stopping.load()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            while (!g_stopping.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
             http.stop();
         });
         const bool ok = http.listen(options_.host, options_.port);
@@ -337,7 +386,12 @@ public:
 private:
     static void error(httplib::Response& res, int status, const std::string& message, const char* type = nullptr) {
         res.status = status;
-        res.set_content(json{{"error", {{"message", message}, {"type", type != nullptr ? type : status == 400 ? "invalid_request_error" : "server_error"}}}}.dump(),
+        res.set_content(json{{"error",
+                              {{"message", message},
+                               {"type", type != nullptr ? type
+                                        : status == 400 ? "invalid_request_error"
+                                                        : "server_error"}}}}
+                                .dump(),
                         "application/json");
     }
 
@@ -353,20 +407,28 @@ private:
             for (const std::string& t : co.tools) {
                 const json tj = json::parse(t);
                 const json& f = tj.contains("function") ? tj["function"] : tj;
-                if (f.contains("name") && f["name"].is_string()) r.tool_names.push_back(f["name"].get<std::string>());
+                if (f.contains("name") && f["name"].is_string()) {
+                    r.tool_names.push_back(f["name"].get<std::string>());
+                }
             }
             r.hold_content = r.tools && chat_format_of(file_) == ChatFormat::Llama3;
         } else {
-            if (!body.contains("prompt") || !body["prompt"].is_string()) throw std::invalid_argument("'prompt' must be a string");
+            if (!body.contains("prompt") || !body["prompt"].is_string()) {
+                throw std::invalid_argument("'prompt' must be a string");
+            }
             text = body["prompt"].get<std::string>();
         }
         r.prompt = tokenizer_.encode(text);
-        if (tokenizer_.bos() >= 0) r.prompt.insert(r.prompt.begin(), tokenizer_.bos());
-        if (r.prompt.empty()) throw std::invalid_argument("the prompt is empty");
+        if (tokenizer_.bos() >= 0) {
+            r.prompt.insert(r.prompt.begin(), tokenizer_.bos());
+        }
+        if (r.prompt.empty()) {
+            throw std::invalid_argument("the prompt is empty");
+        }
 
         if (r.prompt.size() + 1 > context_) {
-            throw std::invalid_argument("the prompt has " + std::to_string(r.prompt.size()) + " tokens; the context holds " +
-                                        std::to_string(context_));
+            throw std::invalid_argument("the prompt has " + std::to_string(r.prompt.size()) +
+                                        " tokens; the context holds " + std::to_string(context_));
         }
         const std::size_t room = context_ - r.prompt.size();
         std::size_t max_tokens = room;
@@ -380,13 +442,19 @@ private:
         r.sampler.temperature = body.value("temperature", 0.7f);
         r.sampler.top_p = body.value("top_p", 0.95f);
         r.sampler.top_k = body.value("top_k", 20u);
-        if (body.contains("seed") && body["seed"].is_number()) r.sampler.seed = body["seed"].get<std::uint64_t>();
-        else r.sampler.seed = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        if (body.contains("seed") && body["seed"].is_number()) {
+            r.sampler.seed = body["seed"].get<std::uint64_t>();
+        } else {
+            r.sampler.seed = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        }
         if (body.contains("stop")) {
-            if (body["stop"].is_string()) r.stop.push_back(body["stop"].get<std::string>());
-            else if (body["stop"].is_array()) {
+            if (body["stop"].is_string()) {
+                r.stop.push_back(body["stop"].get<std::string>());
+            } else if (body["stop"].is_array()) {
                 for (const json& s : body["stop"]) {
-                    if (s.is_string()) r.stop.push_back(s.get<std::string>());
+                    if (s.is_string()) {
+                        r.stop.push_back(s.get<std::string>());
+                    }
                 }
             }
         }
@@ -401,10 +469,14 @@ private:
     // the logits for the next token.
     std::span<const float> prefill(const std::vector<Token>& prompt, std::size_t& reused) {
         std::size_t common = 0;
-        while (common < prompt.size() && common < cached_.size() && prompt[common] == cached_[common]) ++common;
+        while (common < prompt.size() && common < cached_.size() && prompt[common] == cached_[common]) {
+            ++common;
+        }
         // The logits after the last prompt token are needed, so at least that
         // token is evaluated again.
-        if (common == prompt.size()) --common;
+        if (common == prompt.size()) {
+            --common;
+        }
         engine_->rollback(common);
         common = engine_->position();  // a recurrent model may only be able to restart (Qwen3.5)
         cached_.assign(prompt.begin(), prompt.begin() + static_cast<std::ptrdiff_t>(common));
@@ -415,8 +487,8 @@ private:
     }
 
     struct Generated {
-        std::string text;       // the answer
-        std::string reasoning;  // the <think> block's text, when separated
+        std::string text;                // the answer
+        std::string reasoning;           // the <think> block's text, when separated
         std::vector<std::string> calls;  // the <tool_call> blocks' text (Qwen)
         std::size_t tokens = 0;
         std::string finish_reason = "stop";
@@ -429,51 +501,82 @@ private:
         json calls = json::array();
         auto add = [&](const std::string& text, const char* args_key) {
             json j = json::parse(text, nullptr, false);
-            if (!j.is_object() || !j.contains("name") || !j["name"].is_string()) return false;
-            if (std::find(r.tool_names.begin(), r.tool_names.end(), j["name"].get<std::string>()) == r.tool_names.end()) return false;
+            if (!j.is_object() || !j.contains("name") || !j["name"].is_string()) {
+                return false;
+            }
+            if (std::find(r.tool_names.begin(), r.tool_names.end(), j["name"].get<std::string>()) ==
+                r.tool_names.end()) {
+                return false;
+            }
             const json args = j.contains(args_key) ? j[args_key] : json::object();
-            if (!args.is_object() && !args.is_string()) return false;
-            calls.push_back({{"id", id + "-" + std::to_string(calls.size())},
-                             {"type", "function"},
-                             {"function", {{"name", j["name"]}, {"arguments", args.is_string() ? args.get<std::string>() : args.dump()}}}});
+            if (!args.is_object() && !args.is_string()) {
+                return false;
+            }
+            calls.push_back(
+                    {{"id", id + "-" + std::to_string(calls.size())},
+                     {"type", "function"},
+                     {"function",
+                      {{"name", j["name"]}, {"arguments", args.is_string() ? args.get<std::string>() : args.dump()}}}});
             return true;
         };
         for (const std::string& c : g.calls) {
-            if (c.starts_with("<function=")) {  // Qwen3.5: <function=name>\n<parameter=k>\nv\n</parameter>...</function>
+            if (c.starts_with(
+                        "<function=")) {  // Qwen3.5: <function=name>\n<parameter=k>\nv\n</parameter>...</function>
                 const std::size_t name_end = c.find('>');
                 json args = json::object();
                 std::size_t at = name_end == std::string::npos ? std::string::npos : name_end + 1;
                 while (at != std::string::npos) {
                     const std::size_t p = c.find("<parameter=", at);
-                    if (p == std::string::npos) break;
+                    if (p == std::string::npos) {
+                        break;
+                    }
                     const std::size_t key_end = c.find('>', p);
                     const std::size_t v_end = c.find("</parameter>", key_end);
-                    if (key_end == std::string::npos || v_end == std::string::npos) break;
+                    if (key_end == std::string::npos || v_end == std::string::npos) {
+                        break;
+                    }
                     const std::string key = c.substr(p + 11, key_end - p - 11);
                     std::string value = c.substr(key_end + 1, v_end - key_end - 1);
-                    if (value.starts_with("\n")) value.erase(0, 1);
-                    if (value.ends_with("\n")) value.pop_back();
-                    const json parsed = json::parse(value, nullptr, false);  // numbers, objects and arrays keep their type
+                    if (value.starts_with("\n")) {
+                        value.erase(0, 1);
+                    }
+                    if (value.ends_with("\n")) {
+                        value.pop_back();
+                    }
+                    const json parsed =
+                            json::parse(value, nullptr, false);  // numbers, objects and arrays keep their type
                     args[key] = parsed.is_discarded() || parsed.is_string() ? json(value) : parsed;
                     at = v_end + 12;
                 }
-                if (name_end != std::string::npos &&
-                    add("{\"name\": " + json(c.substr(10, name_end - 10)).dump() + ", \"arguments\": " + args.dump() + "}", "arguments")) continue;
+                if (name_end != std::string::npos && add("{\"name\": " + json(c.substr(10, name_end - 10)).dump() +
+                                                                 ", \"arguments\": " + args.dump() + "}",
+                                                         "arguments")) {
+                    continue;
+                }
                 g.text += std::string(g.text.empty() ? "" : "\n") + "<tool_call>\n" + c + "\n</tool_call>";
                 continue;
             }
             if (c.starts_with("call:")) {  // Gemma 4: call:name{key:<|"|>value<|"|>,...}
                 const std::size_t brace = c.find('{');
-                const std::string args = brace == std::string::npos ? "" : gemma4_arguments_to_json(std::string_view(c).substr(brace));
-                if (!args.empty() && add("{\"name\": " + json(c.substr(5, brace - 5)).dump() + ", \"arguments\": " + args + "}", "arguments")) continue;
+                const std::string args =
+                        brace == std::string::npos ? "" : gemma4_arguments_to_json(std::string_view(c).substr(brace));
+                if (!args.empty() &&
+                    add("{\"name\": " + json(c.substr(5, brace - 5)).dump() + ", \"arguments\": " + args + "}",
+                        "arguments")) {
+                    continue;
+                }
                 g.text += std::string(g.text.empty() ? "" : "\n") + "<|tool_call>" + c + "<tool_call|>";
                 continue;
             }
-            if (!add(c, "arguments")) g.text += std::string(g.text.empty() ? "" : "\n") + "<tool_call>\n" + c + "\n</tool_call>";
+            if (!add(c, "arguments")) {
+                g.text += std::string(g.text.empty() ? "" : "\n") + "<tool_call>\n" + c + "\n</tool_call>";
+            }
         }
         if (r.hold_content && calls.empty()) {
             const std::string_view t = trim(g.text);
-            if (t.starts_with("{") && add(std::string(t), "parameters")) g.text.clear();
+            if (t.starts_with("{") && add(std::string(t), "parameters")) {
+                g.text.clear();
+            }
         }
         return calls;
     }
@@ -492,12 +595,15 @@ private:
         Sampler sampler(r.sampler);
         std::string pending;  // decoded text not yet emitted (incomplete UTF-8, or a possible stop-string prefix)
         std::size_t longest_stop = 0;
-        for (const std::string& s : r.stop) longest_stop = std::max(longest_stop, s.size());
+        for (const std::string& s : r.stop) {
+            longest_stop = std::max(longest_stop, s.size());
+        }
         bool stopped_by_string = false;
-        bool reasoning = r.separate_reasoning && r.thinking_open;  // inside a <think> block (the tags are single tokens)
-        bool call = false;          // inside a <tool_call> block (Qwen: also single tokens)
-        bool skip_newlines = false; // the newlines the templates put after the tags are dropped
-        bool skip_channel_name = false;  // Gemma 4: "thought\n" after <|channel>
+        bool reasoning =
+                r.separate_reasoning && r.thinking_open;  // inside a <think> block (the tags are single tokens)
+        bool call = false;                                // inside a <tool_call> block (Qwen: also single tokens)
+        bool skip_newlines = false;                       // the newlines the templates put after the tags are dropped
+        bool skip_channel_name = false;                   // Gemma 4: "thought\n" after <|channel>
         auto flush = [&](const std::string& piece) {
             if (call) {
                 g.calls.back() += piece;
@@ -512,9 +618,13 @@ private:
                 break;
             }
             const Token next = sampler.sample(logits);
-            if (tokenizer_.is_end_of_generation(next)) break;
+            if (tokenizer_.is_end_of_generation(next)) {
+                break;
+            }
             // Gemma 4 asks for the result after a call: its turn is over.
-            if (!g.calls.empty() && !call && tokenizer_.piece(next) == "<|tool_response>") break;
+            if (!g.calls.empty() && !call && tokenizer_.piece(next) == "<|tool_response>") {
+                break;
+            }
             ++g.tokens;
             cached_.push_back(next);
             const std::string_view piece_text = tokenizer_.piece(next);
@@ -538,13 +648,18 @@ private:
                 }
                 if (call_tag) {
                     call = piece_text == "<tool_call>" || piece_text == "<|tool_call>";
-                    if (call) g.calls.emplace_back();
+                    if (call) {
+                        g.calls.emplace_back();
+                    }
                 }
                 skip_newlines = true;
-                if (g.tokens < r.max_tokens) logits = engine_->eval(next);
+                if (g.tokens < r.max_tokens) {
+                    logits = engine_->eval(next);
+                }
                 continue;
             }
-            if (!tokenizer_.is_control(next) || call) {  // a call keeps its control tokens (Gemma 4's <|"|> string marks)
+            if (!tokenizer_.is_control(next) ||
+                call) {  // a call keeps its control tokens (Gemma 4's <|"|> string marks)
                 std::string_view text = piece_text;
                 if (skip_channel_name) {
                     const std::size_t nl = text.find('\n');
@@ -556,7 +671,9 @@ private:
                     }
                 }
                 if (skip_newlines) {
-                    while (!text.empty() && text.front() == '\n') text.remove_prefix(1);
+                    while (!text.empty() && text.front() == '\n') {
+                        text.remove_prefix(1);
+                    }
                     skip_newlines = text.empty();
                 }
                 pending.append(text);
@@ -582,11 +699,19 @@ private:
                     break;
                 }
             }
-            if (stopped_by_string) break;
-            if (g.tokens < r.max_tokens) logits = engine_->eval(next);
+            if (stopped_by_string) {
+                break;
+            }
+            if (g.tokens < r.max_tokens) {
+                logits = engine_->eval(next);
+            }
         }
-        if (!pending.empty() && g.finish_reason != "abort") flush(pending);
-        for (std::string& c : g.calls) c = std::string(trim(c));
+        if (!pending.empty() && g.finish_reason != "abort") {
+            flush(pending);
+        }
+        for (std::string& c : g.calls) {
+            c = std::string(trim(c));
+        }
         if (g.finish_reason != "abort" && !g_stopping.load()) {
             g.finish_reason = stopped_by_string || g.tokens < r.max_tokens ? "stop" : "length";
         }
@@ -599,20 +724,29 @@ private:
                std::to_string(std::chrono::system_clock::now().time_since_epoch().count() % 1000000000);
     }
 
-    json chunk(const std::string& id, bool chat, const json& delta_or_text, const std::optional<std::string>& finish) const {
+    json chunk(const std::string& id, bool chat, const json& delta_or_text,
+               const std::optional<std::string>& finish) const {
         json choice = {{"index", 0}, {"finish_reason", finish ? json(*finish) : json()}};
-        if (chat) choice["delta"] = delta_or_text;
-        else choice["text"] = delta_or_text;
+        if (chat) {
+            choice["delta"] = delta_or_text;
+        } else {
+            choice["text"] = delta_or_text;
+        }
         return json{{"id", id},
                     {"object", chat ? "chat.completion.chunk" : "text_completion"},
-                    {"created", std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()},
+                    {"created", std::chrono::duration_cast<std::chrono::seconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count()},
                     {"model", name_},
                     {"choices", {choice}}};
     }
 
-    void log(const Request& r, const Generated& g, double prompt_seconds, double gen_seconds, std::size_t reused) const {
+    void log(const Request& r, const Generated& g, double prompt_seconds, double gen_seconds,
+             std::size_t reused) const {
         const std::size_t fresh = r.prompt.size() - reused;
-        std::fprintf(stderr, "request: prompt %zu tokens (%zu reused, %zu evaluated in %.2f s) | generated %zu tokens, %.1f tokens/s | %s\n",
+        std::fprintf(stderr,
+                     "request: prompt %zu tokens (%zu reused, %zu evaluated in %.2f s) | generated %zu tokens, %.1f "
+                     "tokens/s | %s\n",
                      r.prompt.size(), reused, fresh, prompt_seconds, g.tokens,
                      gen_seconds > 0 ? static_cast<double>(g.tokens) / gen_seconds : 0.0, g.finish_reason.c_str());
     }
@@ -634,33 +768,50 @@ private:
         const std::optional<std::uint64_t> ticket = queue_.enter();
         if (!ticket) {
             res.set_header("Retry-After", "2");
-            return error(res, 503, "the server is busy: " + std::to_string(options_.max_queue) + " requests are already waiting", "server_busy");
+            return error(res, 503,
+                         "the server is busy: " + std::to_string(options_.max_queue) + " requests are already waiting",
+                         "server_busy");
         }
 
         if (!r.stream) {
             const Turn turn(queue_, *ticket);
-            if (!turn.ok) return error(res, 503, "the server is shutting down", "server_stopping");
+            if (!turn.ok) {
+                return error(res, 503, "the server is shutting down", "server_stopping");
+            }
             double prompt_seconds = 0, gen_seconds = 0;
             std::size_t reused = 0;
-            Generated g = generate(r, [](const std::string&, bool) { return true; }, prompt_seconds, gen_seconds, reused);
-            if (options_.verbose) log(r, g, prompt_seconds, gen_seconds, reused);
+            Generated g =
+                    generate(r, [](const std::string&, bool) { return true; }, prompt_seconds, gen_seconds, reused);
+            if (options_.verbose) {
+                log(r, g, prompt_seconds, gen_seconds, reused);
+            }
             const json calls = chat ? tool_calls_of(g, r, id) : json::array();
-            if (!calls.empty() && g.finish_reason == "stop") g.finish_reason = "tool_calls";
+            if (!calls.empty() && g.finish_reason == "stop") {
+                g.finish_reason = "tool_calls";
+            }
             json choice = {{"index", 0}, {"finish_reason", g.finish_reason}};
             if (chat) {
                 choice["message"] = {{"role", "assistant"}, {"content", g.text}};
-                if (!g.reasoning.empty()) choice["message"]["reasoning_content"] = g.reasoning;
-                if (!calls.empty()) choice["message"]["tool_calls"] = calls;
+                if (!g.reasoning.empty()) {
+                    choice["message"]["reasoning_content"] = g.reasoning;
+                }
+                if (!calls.empty()) {
+                    choice["message"]["tool_calls"] = calls;
+                }
             } else {
                 choice["text"] = g.reasoning.empty() ? g.text : g.reasoning + g.text;
             }
             const json out = {{"id", id},
                               {"object", chat ? "chat.completion" : "text_completion"},
-                              {"created", std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()},
+                              {"created", std::chrono::duration_cast<std::chrono::seconds>(
+                                                  std::chrono::system_clock::now().time_since_epoch())
+                                                  .count()},
                               {"model", name_},
                               {"choices", {choice}},
-                              {"usage", {{"prompt_tokens", r.prompt.size()}, {"completion_tokens", g.tokens},
-                                         {"total_tokens", r.prompt.size() + g.tokens}}}};
+                              {"usage",
+                               {{"prompt_tokens", r.prompt.size()},
+                                {"completion_tokens", g.tokens},
+                                {"total_tokens", r.prompt.size() + g.tokens}}}};
             res.set_content(out.dump(), "application/json");
             return;
         }
@@ -668,7 +819,8 @@ private:
         // Streaming: the whole generation runs inside the content provider, one
         // SSE event per decoded piece, then the finish chunk and [DONE].
         res.set_header("Cache-Control", "no-cache");
-        res.set_chunked_content_provider("text/event-stream", [this, r, id, chat, ticket](std::size_t, httplib::DataSink& sink) {
+        res.set_chunked_content_provider("text/event-stream", [this, r, id, chat, ticket](std::size_t,
+                                                                                          httplib::DataSink& sink) {
             const Turn turn(queue_, *ticket);
             auto send = [&](const json& j) {
                 const std::string line = "data: " + j.dump() + "\n\n";
@@ -679,31 +831,43 @@ private:
                 sink.done();
                 return true;
             }
-            if (chat) send(chunk(id, chat, json{{"role", "assistant"}, {"content", ""}}, std::nullopt));
+            if (chat) {
+                send(chunk(id, chat, json{{"role", "assistant"}, {"content", ""}}, std::nullopt));
+            }
             double prompt_seconds = 0, gen_seconds = 0;
             std::size_t reused = 0;
             Generated g = generate(
-                r,
-                [&](const std::string& piece, bool reasoning) {
-                    const json delta = chat ? json{{reasoning ? "reasoning_content" : "content", piece}} : json(piece);
-                    return send(chunk(id, chat, delta, std::nullopt));
-                },
-                prompt_seconds, gen_seconds, reused);
-            if (options_.verbose) log(r, g, prompt_seconds, gen_seconds, reused);
+                    r,
+                    [&](const std::string& piece, bool reasoning) {
+                        const json delta =
+                                chat ? json{{reasoning ? "reasoning_content" : "content", piece}} : json(piece);
+                        return send(chunk(id, chat, delta, std::nullopt));
+                    },
+                    prompt_seconds, gen_seconds, reused);
+            if (options_.verbose) {
+                log(r, g, prompt_seconds, gen_seconds, reused);
+            }
             if (chat && g.finish_reason != "abort") {
                 // The calls (and, for Llama 3, the held-back content) go out once the answer is known.
                 const std::size_t streamed = r.hold_content ? 0 : g.text.size();
                 json calls = tool_calls_of(g, r, id);
-                if (g.text.size() > streamed) send(chunk(id, chat, json{{"content", g.text.substr(streamed)}}, std::nullopt));
+                if (g.text.size() > streamed) {
+                    send(chunk(id, chat, json{{"content", g.text.substr(streamed)}}, std::nullopt));
+                }
                 if (!calls.empty()) {
-                    for (std::size_t i = 0; i < calls.size(); ++i) calls[i]["index"] = i;
+                    for (std::size_t i = 0; i < calls.size(); ++i) {
+                        calls[i]["index"] = i;
+                    }
                     send(chunk(id, chat, json{{"tool_calls", calls}}, std::nullopt));
-                    if (g.finish_reason == "stop") g.finish_reason = "tool_calls";
+                    if (g.finish_reason == "stop") {
+                        g.finish_reason = "tool_calls";
+                    }
                 }
             }
             if (g.finish_reason != "abort") {
                 json last = chunk(id, chat, chat ? json::object() : json(""), g.finish_reason);
-                last["usage"] = {{"prompt_tokens", r.prompt.size()}, {"completion_tokens", g.tokens},
+                last["usage"] = {{"prompt_tokens", r.prompt.size()},
+                                 {"completion_tokens", g.tokens},
                                  {"total_tokens", r.prompt.size() + g.tokens}};
                 send(last);
                 const std::string done = "data: [DONE]\n\n";

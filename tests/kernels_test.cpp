@@ -27,7 +27,9 @@ void test_half_conversion_round_trips() {
     for (std::uint32_t h = 0; h < 0x10000; ++h) {
         const auto half = static_cast<std::uint16_t>(h);
         const float f = brisk::half_to_float(half);
-        if (std::isnan(f)) continue;
+        if (std::isnan(f)) {
+            continue;
+        }
         CHECK(brisk::float_to_half(f) == half);
     }
     // Rounding: 1 + 2^-11 lies exactly between two halves and rounds to the even one.
@@ -39,7 +41,9 @@ void test_half_conversion_round_trips() {
 
 void test_quantize_q8_0() {
     float x[32];
-    for (int i = 0; i < 32; ++i) x[i] = static_cast<float>(i - 16) * 0.5f;  // amax 8 at i = 0
+    for (int i = 0; i < 32; ++i) {
+        x[i] = static_cast<float>(i - 16) * 0.5f;  // amax 8 at i = 0
+    }
     BlockQ8_0 q;
     brisk::quantize_q8_0(x, &q, 32);
     CHECK(q.d == brisk::float_to_half(8.0f / 127));
@@ -54,39 +58,62 @@ void dequantize_row(brisk::WeightFormat format, const std::uint8_t* w, std::size
                     std::vector<float>& out) {
     const std::uint8_t* row = w + r * blocks * brisk::block_bytes(format);
     switch (format) {
-        case brisk::WeightFormat::Q4_0: brisk::dequantize_q4_0(reinterpret_cast<const BlockQ4_0*>(row), out.data(), kCols); break;
-        case brisk::WeightFormat::Q4_1: brisk::dequantize_q4_1(reinterpret_cast<const brisk::BlockQ4_1*>(row), out.data(), kCols); break;
-        case brisk::WeightFormat::Q5_0: brisk::dequantize_q5_0(reinterpret_cast<const brisk::BlockQ5_0*>(row), out.data(), kCols); break;
-        case brisk::WeightFormat::Q8_0: brisk::dequantize_q8_0(reinterpret_cast<const brisk::BlockQ8_0*>(row), out.data(), kCols); break;
-        case brisk::WeightFormat::Q4_K: brisk::dequantize_q4_k(reinterpret_cast<const brisk::BlockQ4_K*>(row), out.data(), kCols); break;
-        case brisk::WeightFormat::Q5_K: brisk::dequantize_q5_k(reinterpret_cast<const brisk::BlockQ5_K*>(row), out.data(), kCols); break;
-        case brisk::WeightFormat::Q6_K: brisk::dequantize_q6_k(reinterpret_cast<const brisk::BlockQ6_K*>(row), out.data(), kCols); break;
-        case brisk::WeightFormat::TQ2_0: brisk::dequantize_tq2_0(reinterpret_cast<const brisk::BlockTQ2_0*>(row), out.data(), kCols); break;
+        case brisk::WeightFormat::Q4_0:
+            brisk::dequantize_q4_0(reinterpret_cast<const BlockQ4_0*>(row), out.data(), kCols);
+            break;
+        case brisk::WeightFormat::Q4_1:
+            brisk::dequantize_q4_1(reinterpret_cast<const brisk::BlockQ4_1*>(row), out.data(), kCols);
+            break;
+        case brisk::WeightFormat::Q5_0:
+            brisk::dequantize_q5_0(reinterpret_cast<const brisk::BlockQ5_0*>(row), out.data(), kCols);
+            break;
+        case brisk::WeightFormat::Q8_0:
+            brisk::dequantize_q8_0(reinterpret_cast<const brisk::BlockQ8_0*>(row), out.data(), kCols);
+            break;
+        case brisk::WeightFormat::Q4_K:
+            brisk::dequantize_q4_k(reinterpret_cast<const brisk::BlockQ4_K*>(row), out.data(), kCols);
+            break;
+        case brisk::WeightFormat::Q5_K:
+            brisk::dequantize_q5_k(reinterpret_cast<const brisk::BlockQ5_K*>(row), out.data(), kCols);
+            break;
+        case brisk::WeightFormat::Q6_K:
+            brisk::dequantize_q6_k(reinterpret_cast<const brisk::BlockQ6_K*>(row), out.data(), kCols);
+            break;
+        case brisk::WeightFormat::TQ2_0:
+            brisk::dequantize_tq2_0(reinterpret_cast<const brisk::BlockTQ2_0*>(row), out.data(), kCols);
+            break;
         case brisk::WeightFormat::TQ2_0x16:
-            brisk::dequantize_tq2_0x16_row(reinterpret_cast<const brisk::BlockTQ2_0x16*>(w + (r / 16) * blocks * sizeof(brisk::BlockTQ2_0x16)),
-                                           r % 16, out.data(), kCols);
+            brisk::dequantize_tq2_0x16_row(
+                    reinterpret_cast<const brisk::BlockTQ2_0x16*>(w + (r / 16) * blocks * sizeof(brisk::BlockTQ2_0x16)),
+                    r % 16, out.data(), kCols);
             break;
         case brisk::WeightFormat::TQ2_0x4:
-            brisk::dequantize_tq2_0x4_row(reinterpret_cast<const brisk::BlockTQ2_0x4*>(w + (r / 4) * blocks * sizeof(brisk::BlockTQ2_0x4)),
-                                          r % 4, out.data(), kCols);
+            brisk::dequantize_tq2_0x4_row(
+                    reinterpret_cast<const brisk::BlockTQ2_0x4*>(w + (r / 4) * blocks * sizeof(brisk::BlockTQ2_0x4)),
+                    r % 4, out.data(), kCols);
             break;
         case brisk::WeightFormat::Q4_Kx4:
-            brisk::dequantize_q4_kx4_row(reinterpret_cast<const brisk::BlockQ4_Kx4*>(w + (r / 4) * blocks * sizeof(brisk::BlockQ4_Kx4)),
-                                         r % 4, out.data(), kCols);
+            brisk::dequantize_q4_kx4_row(
+                    reinterpret_cast<const brisk::BlockQ4_Kx4*>(w + (r / 4) * blocks * sizeof(brisk::BlockQ4_Kx4)),
+                    r % 4, out.data(), kCols);
             break;
         case brisk::WeightFormat::Q6_Kx4:
-            brisk::dequantize_q6_kx4_row(reinterpret_cast<const brisk::BlockQ6_Kx4*>(w + (r / 4) * blocks * sizeof(brisk::BlockQ6_Kx4)),
-                                         r % 4, out.data(), kCols);
+            brisk::dequantize_q6_kx4_row(
+                    reinterpret_cast<const brisk::BlockQ6_Kx4*>(w + (r / 4) * blocks * sizeof(brisk::BlockQ6_Kx4)),
+                    r % 4, out.data(), kCols);
             break;
         case brisk::WeightFormat::Q4_0x4:
-            brisk::dequantize_q4_0x4_row(reinterpret_cast<const brisk::BlockQ4_0x4*>(w + (r / 4) * blocks * sizeof(brisk::BlockQ4_0x4)),
-                                         r % 4, out.data(), kCols);
+            brisk::dequantize_q4_0x4_row(
+                    reinterpret_cast<const brisk::BlockQ4_0x4*>(w + (r / 4) * blocks * sizeof(brisk::BlockQ4_0x4)),
+                    r % 4, out.data(), kCols);
             break;
         case brisk::WeightFormat::Q5_0x4:
-            brisk::dequantize_q5_0x4_row(reinterpret_cast<const brisk::BlockQ5_0x4*>(w + (r / 4) * blocks * sizeof(brisk::BlockQ5_0x4)),
-                                         r % 4, out.data(), kCols);
+            brisk::dequantize_q5_0x4_row(
+                    reinterpret_cast<const brisk::BlockQ5_0x4*>(w + (r / 4) * blocks * sizeof(brisk::BlockQ5_0x4)),
+                    r % 4, out.data(), kCols);
             break;
-        case brisk::WeightFormat::F32: break;
+        case brisk::WeightFormat::F32:
+            break;
     }
 }
 
@@ -102,17 +129,23 @@ void check_format(brisk::WeightFormat format, std::size_t rows, const std::uint8
     for (std::size_t r = 0; r < rows; ++r) {
         dequantize_row(format, w, r, blocks, dequant);
         double norm2 = 0.0;
-        for (const float v : dequant) norm2 += static_cast<double>(v) * v;
+        for (const float v : dequant) {
+            norm2 += static_cast<double>(v) * v;
+        }
         row_norm[r] = static_cast<float>(std::sqrt(norm2));
         for (std::size_t t = 0; t < kTokens; ++t) {
             double sum = 0.0;
-            for (std::size_t i = 0; i < kCols; ++i) sum += static_cast<double>(dequant[i]) * x[t * kCols + i];
+            for (std::size_t i = 0; i < kCols; ++i) {
+                sum += static_cast<double>(dequant[i]) * x[t * kCols + i];
+            }
             reference[t * rows + r] = static_cast<float>(sum);
         }
     }
     std::vector<float> x_max(kTokens, 0.0f);
     for (std::size_t t = 0; t < kTokens; ++t) {
-        for (std::size_t i = 0; i < kCols; ++i) x_max[t] = std::max(x_max[t], std::fabs(x[t * kCols + i]));
+        for (std::size_t i = 0; i < kCols; ++i) {
+            x_max[t] = std::max(x_max[t], std::fabs(x[t * kCols + i]));
+        }
     }
 
     // Activations in the format the kernels take.
@@ -127,7 +160,9 @@ void check_format(brisk::WeightFormat format, std::size_t rows, const std::uint8
         activations = q8_k.data();
         activation_bytes = blocks * sizeof(brisk::BlockQ8_K);
     } else {
-        for (std::size_t t = 0; t < kTokens; ++t) brisk::quantize_q8_0(x.data() + t * kCols, q8_0.data() + t * blocks, kCols);
+        for (std::size_t t = 0; t < kTokens; ++t) {
+            brisk::quantize_q8_0(x.data() + t * kCols, q8_0.data() + t * blocks, kCols);
+        }
         activations = q8_0.data();
         activation_bytes = blocks * sizeof(BlockQ8_0);
     }
@@ -189,36 +224,58 @@ void test_kernels_match_dequantised_reference() {
     auto byte = [&] { return static_cast<std::uint8_t>(rng()); };
 
     std::vector<float> x(kTokens * kCols);
-    for (float& v : x) v = normal(rng);
+    for (float& v : x) {
+        v = normal(rng);
+    }
 
     const brisk::WeightFormat formats[] = {brisk::WeightFormat::Q4_0, brisk::WeightFormat::Q4_1,
                                            brisk::WeightFormat::Q5_0, brisk::WeightFormat::Q8_0,
-                                           brisk::WeightFormat::Q4_K, brisk::WeightFormat::Q5_K, brisk::WeightFormat::Q6_K,
-                                           brisk::WeightFormat::TQ2_0};
+                                           brisk::WeightFormat::Q4_K, brisk::WeightFormat::Q5_K,
+                                           brisk::WeightFormat::Q6_K, brisk::WeightFormat::TQ2_0};
     for (const brisk::WeightFormat format : formats) {
         constexpr std::size_t rows = 37;
         const std::size_t blocks = kCols / brisk::block_elements(format);
         std::vector<std::uint8_t> w(rows * blocks * brisk::block_bytes(format));
-        for (std::uint8_t& b : w) b = byte();
+        for (std::uint8_t& b : w) {
+            b = byte();
+        }
         // Keep the scales small and sane: overwrite each block's half-precision fields.
         for (std::size_t b = 0; b < rows * blocks; ++b) {
             std::uint8_t* block = w.data() + b * brisk::block_bytes(format);
             const std::uint16_t d = brisk::float_to_half(0.001f + 0.001f * std::fabs(normal(rng)));
             switch (format) {
-                case brisk::WeightFormat::Q4_0: std::memcpy(block, &d, 2); break;
-                case brisk::WeightFormat::Q4_1: std::memcpy(block, &d, 2); std::memcpy(block + 2, &d, 2); break;
-                case brisk::WeightFormat::Q5_0: std::memcpy(block, &d, 2); break;
-                case brisk::WeightFormat::Q8_0: std::memcpy(block, &d, 2); break;
+                case brisk::WeightFormat::Q4_0:
+                    std::memcpy(block, &d, 2);
+                    break;
+                case brisk::WeightFormat::Q4_1:
+                    std::memcpy(block, &d, 2);
+                    std::memcpy(block + 2, &d, 2);
+                    break;
+                case brisk::WeightFormat::Q5_0:
+                    std::memcpy(block, &d, 2);
+                    break;
+                case brisk::WeightFormat::Q8_0:
+                    std::memcpy(block, &d, 2);
+                    break;
                 case brisk::WeightFormat::Q4_K:
-                case brisk::WeightFormat::Q5_K: std::memcpy(block, &d, 2); std::memcpy(block + 2, &d, 2); break;
-                case brisk::WeightFormat::Q6_K: std::memcpy(block + 208, &d, 2); break;
-                case brisk::WeightFormat::TQ2_0: std::memcpy(block + 64, &d, 2); break;
+                case brisk::WeightFormat::Q5_K:
+                    std::memcpy(block, &d, 2);
+                    std::memcpy(block + 2, &d, 2);
+                    break;
+                case brisk::WeightFormat::Q6_K:
+                    std::memcpy(block + 208, &d, 2);
+                    break;
+                case brisk::WeightFormat::TQ2_0:
+                    std::memcpy(block + 64, &d, 2);
+                    break;
                 case brisk::WeightFormat::TQ2_0x4:
                 case brisk::WeightFormat::Q4_Kx4:
-                case brisk::WeightFormat::Q6_Kx4: break;
+                case brisk::WeightFormat::Q6_Kx4:
+                    break;
                 case brisk::WeightFormat::Q4_0x4:
                 case brisk::WeightFormat::Q5_0x4:
-                case brisk::WeightFormat::F32: break;
+                case brisk::WeightFormat::F32:
+                    break;
             }
         }
         check_format(format, rows, w.data(), x);
@@ -232,17 +289,27 @@ void test_kernels_match_dequantised_reference() {
         for (brisk::BlockQ4_K& b : q4) {
             b.d = brisk::float_to_half(0.001f + 0.001f * std::fabs(normal(rng)));
             b.dmin = b.d;
-            for (std::uint8_t& v : b.scales) v = byte();
-            for (std::uint8_t& v : b.qs) v = byte();
+            for (std::uint8_t& v : b.scales) {
+                v = byte();
+            }
+            for (std::uint8_t& v : b.qs) {
+                v = byte();
+            }
         }
         std::vector<brisk::BlockQ4_Kx4> packed4(rows_k / 4 * blocks_k);
         brisk::repack_q4_kx4(q4.data(), rows_k, blocks_k, packed4.data());
         std::vector<brisk::BlockQ6_K> q6(rows_k * blocks_k);
         for (brisk::BlockQ6_K& b : q6) {
             b.d = brisk::float_to_half(0.001f + 0.001f * std::fabs(normal(rng)));
-            for (std::int8_t& v : b.scales) v = static_cast<std::int8_t>(byte());
-            for (std::uint8_t& v : b.ql) v = byte();
-            for (std::uint8_t& v : b.qh) v = byte();
+            for (std::int8_t& v : b.scales) {
+                v = static_cast<std::int8_t>(byte());
+            }
+            for (std::uint8_t& v : b.ql) {
+                v = byte();
+            }
+            for (std::uint8_t& v : b.qh) {
+                v = byte();
+            }
         }
         std::vector<brisk::BlockQ6_Kx4> packed6(rows_k / 4 * blocks_k);
         brisk::repack_q6_kx4(q6.data(), rows_k, blocks_k, packed6.data());
@@ -268,7 +335,9 @@ void test_kernels_match_dequantised_reference() {
             b.d = brisk::float_to_half(0.001f + 0.001f * std::fabs(normal(rng)));
             for (std::uint8_t& q : b.qs) {
                 std::uint8_t v = 0;
-                for (int l = 0; l < 4; ++l) v = static_cast<std::uint8_t>(v | ((rng() % 3) << (2 * l)));
+                for (int l = 0; l < 4; ++l) {
+                    v = static_cast<std::uint8_t>(v | ((rng() % 3) << (2 * l)));
+                }
                 q = v;
             }
         }
@@ -284,10 +353,12 @@ void test_kernels_match_dequantised_reference() {
         // ... and the 16-row lookup layout (48 rows: three groups).
         constexpr std::size_t rows_l = 48;
         std::vector<brisk::BlockTQ2_0> plain16(rows_l * blocks_t);
-        for (std::size_t i = 0; i < plain16.size(); ++i) plain16[i] = plain[i % plain.size()];
+        for (std::size_t i = 0; i < plain16.size(); ++i) {
+            plain16[i] = plain[i % plain.size()];
+        }
         std::vector<brisk::BlockTQ2_0x16> packed16(rows_l / 16 * blocks_t);
         brisk::repack_tq2_0x16(plain16.data(), rows_l, blocks_t, packed16.data());
-        {   // the vector repack is byte-identical to the scalar one
+        {  // the vector repack is byte-identical to the scalar one
             std::vector<brisk::BlockTQ2_0x16> reference(packed16.size());
             brisk::repack_tq2_0x16_scalar(plain16.data(), rows_l, blocks_t, reference.data());
             if (std::memcmp(packed16.data(), reference.data(), packed16.size() * sizeof(brisk::BlockTQ2_0x16)) != 0) {
@@ -311,7 +382,9 @@ void test_kernels_match_dequantised_reference() {
     std::vector<BlockQ4_0> plain(rows_x4 * blocks);
     for (BlockQ4_0& b : plain) {
         b.d = brisk::float_to_half(0.001f + 0.001f * std::fabs(normal(rng)));
-        for (std::uint8_t& q : b.qs) q = byte();
+        for (std::uint8_t& q : b.qs) {
+            q = byte();
+        }
     }
     std::vector<brisk::BlockQ4_0x4> packed(rows_x4 / 4 * blocks);
     brisk::repack_q4_0x4(plain.data(), rows_x4, blocks, packed.data());
@@ -327,8 +400,12 @@ void test_kernels_match_dequantised_reference() {
     std::vector<brisk::BlockQ5_0> plain5(rows_x4 * blocks);
     for (brisk::BlockQ5_0& b : plain5) {
         b.d = brisk::float_to_half(0.001f + 0.001f * std::fabs(normal(rng)));
-        for (std::uint8_t& q : b.qh) q = byte();
-        for (std::uint8_t& q : b.qs) q = byte();
+        for (std::uint8_t& q : b.qh) {
+            q = byte();
+        }
+        for (std::uint8_t& q : b.qs) {
+            q = byte();
+        }
     }
     std::vector<brisk::BlockQ5_0x4> packed5(rows_x4 / 4 * blocks);
     brisk::repack_q5_0x4(plain5.data(), rows_x4, blocks, packed5.data());
@@ -347,7 +424,7 @@ void test_kernels_match_dequantised_reference() {
 // low nibbles are the first 16 weights, high nibbles the next 16.
 void test_dequantize_iq4_nl() {
     BlockQ4_0 block{};
-    block.d = 0x4000;  // 2.0 as a half
+    block.d = 0x4000;    // 2.0 as a half
     block.qs[0] = 0x0F;  // weight 0: index 15 (113), weight 16: index 0 (-127)
     block.qs[1] = 0x78;  // weight 1: index 8 (1), weight 17: index 7 (-10)
     std::vector<float> out(32);

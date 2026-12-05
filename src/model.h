@@ -20,18 +20,18 @@ namespace brisk {
 // The model families the engine can run. They share the Llama-style layer
 // structure and differ in a few extra norms and the feed-forward activation.
 enum class Architecture {
-    Qwen3,   // RMS norms on Q and K per head, SiLU-gated feed-forward
-    Qwen2,   // Qwen2/2.5 and the DeepSeek-R1 distils of them: Q/K/V biases, no Q/K norms
-    Llama,   // Llama 3.x, Mistral, SmolLM2 and other Llama-shaped models: adjacent-pair RoPE
-    Gemma3,  // Q/K norms, norms after attention and the feed-forward, GELU gating, sliding-window layers
-    Gemma4,  // Gemma 3 plus per-layer embeddings, K/V sharing, wider global heads, no attention scaling
-    BitNet,  // ternary weights, extra norms before the output projections, squared-ReLU feed-forward
-    Phi3,    // Phi-3/4-mini: fused QKV and gate/up tensors, partial rotary with LongRoPE factors
-    LFM2,    // Liquid LFM2: short-convolution layers (gated 3-tap causal conv) between attention layers
-    SmolLM3, // Llama-shaped, with every fourth layer attending without RoPE (NoPE)
-    Qwen35,  // Qwen3.5: Gated DeltaNet (linear attention) layers with every fourth layer gated full attention
-    Qwen4,   // Qwen4 MoE (qwen4exp): Qwen3.5's layers with mixture-of-experts feed-forwards, hyper-connections
-             // in place of the norms, sparse attention (QSA) and an n-gram hash embedding
+    Qwen3,    // RMS norms on Q and K per head, SiLU-gated feed-forward
+    Qwen2,    // Qwen2/2.5 and the DeepSeek-R1 distils of them: Q/K/V biases, no Q/K norms
+    Llama,    // Llama 3.x, Mistral, SmolLM2 and other Llama-shaped models: adjacent-pair RoPE
+    Gemma3,   // Q/K norms, norms after attention and the feed-forward, GELU gating, sliding-window layers
+    Gemma4,   // Gemma 3 plus per-layer embeddings, K/V sharing, wider global heads, no attention scaling
+    BitNet,   // ternary weights, extra norms before the output projections, squared-ReLU feed-forward
+    Phi3,     // Phi-3/4-mini: fused QKV and gate/up tensors, partial rotary with LongRoPE factors
+    LFM2,     // Liquid LFM2: short-convolution layers (gated 3-tap causal conv) between attention layers
+    SmolLM3,  // Llama-shaped, with every fourth layer attending without RoPE (NoPE)
+    Qwen35,   // Qwen3.5: Gated DeltaNet (linear attention) layers with every fourth layer gated full attention
+    Qwen4,    // Qwen4 MoE (qwen4exp): Qwen3.5's layers with mixture-of-experts feed-forwards, hyper-connections
+              // in place of the norms, sparse attention (QSA) and an n-gram hash embedding
 };
 
 // Query heads per key/value head, at most (the attention tiles size their query arrays by it).
@@ -70,9 +70,9 @@ struct ModelConfig {
     std::uint32_t sliding_window = 0;
     float rope_base_local = 10000.0f;
     float rope_scale = 1.0f;
-    float embedding_scale = 1.0f;     // Gemma: embeddings are multiplied by sqrt(embedding_dim)
-    float final_softcap = 0.0f;       // logits = c * tanh(logits / c) when non-zero
-    bool gelu = false;                // GELU (tanh approximation) gating instead of SiLU
+    float embedding_scale = 1.0f;  // Gemma: embeddings are multiplied by sqrt(embedding_dim)
+    float final_softcap = 0.0f;    // logits = c * tanh(logits / c) when non-zero
+    bool gelu = false;             // GELU (tanh approximation) gating instead of SiLU
 
     // Gemma 4: which layers slide comes from the file; the local layers' head
     // size may differ from the global ones' (head_dim); the last layers share
@@ -80,16 +80,19 @@ struct ModelConfig {
     // the feed-forward width varies per layer; per-layer embeddings of
     // ple_dim modulate the residual after each layer.
     std::vector<std::uint8_t> sliding_pattern;  // 1 = sliding, per layer (empty: every layer but each sixth)
-    std::vector<std::uint32_t> kv_head_counts;   // per-layer key/value heads (Gemma 4 12B); empty: kv_head_count everywhere
-    std::uint32_t head_dim_local = 0;           // 0: same as head_dim
-    std::uint32_t kv_from_start = 0;            // 0: every layer has its own K/V
-    std::vector<std::uint32_t> ff_dims;         // empty: feed_forward_dim for all
+    std::vector<std::uint32_t>
+            kv_head_counts;              // per-layer key/value heads (Gemma 4 12B); empty: kv_head_count everywhere
+    std::uint32_t head_dim_local = 0;    // 0: same as head_dim
+    std::uint32_t kv_from_start = 0;     // 0: every layer has its own K/V
+    std::vector<std::uint32_t> ff_dims;  // empty: feed_forward_dim for all
     std::uint32_t ple_dim = 0;
-    float attention_scale = 0.0f;               // 0: 1 / sqrt(head size)
-    bool value_norm = false;                    // Gemma 4: V is RMS-normalised (no weight) before the cache
+    float attention_scale = 0.0f;  // 0: 1 / sqrt(head size)
+    bool value_norm = false;       // Gemma 4: V is RMS-normalised (no weight) before the cache
 
     bool layer_slides(std::size_t layer) const {
-        if (!sliding_pattern.empty()) return sliding_pattern[layer] != 0;
+        if (!sliding_pattern.empty()) {
+            return sliding_pattern[layer] != 0;
+        }
         return sliding_window != 0 && layer % 6 != 5;
     }
     std::uint32_t kv_head_count_of(std::size_t layer) const {
@@ -146,7 +149,9 @@ struct ModelConfig {
         return head_dim_local != 0 && layer_slides(layer) ? head_dim_local : head_dim;
     }
     std::size_t kv_layer_of(std::size_t layer) const {
-        if (kv_from_start == 0 || layer < kv_from_start) return layer;
+        if (kv_from_start == 0 || layer < kv_from_start) {
+            return layer;
+        }
         return kv_from_start - (layer_slides(layer) ? 2 : 1);
     }
     std::uint32_t ff_dim_of(std::size_t layer) const { return ff_dims.empty() ? feed_forward_dim : ff_dims[layer]; }
@@ -186,9 +191,9 @@ public:
         Matrix query;
         Matrix key;
         Matrix value;
-        std::span<const float> query_norm;         // Qwen3: per-head norm of Q (empty otherwise)
-        std::span<const float> key_norm;           // Qwen3: per-head norm of K
-        std::span<const float> query_bias;         // Qwen2: biases added to the projections (empty otherwise)
+        std::span<const float> query_norm;  // Qwen3: per-head norm of Q (empty otherwise)
+        std::span<const float> key_norm;    // Qwen3: per-head norm of K
+        std::span<const float> query_bias;  // Qwen2: biases added to the projections (empty otherwise)
         std::span<const float> key_bias;
         std::span<const float> value_bias;
         std::span<const float> attention_sub_norm;  // BitNet: norm of the attention result before the output projection
@@ -210,15 +215,15 @@ public:
         // Qwen4 (see ModelConfig). The mixers before the token mixer and the MoE.
         struct HcMixer {
             std::span<const float> norm;  // per stream, hc_count x embedding_dim
-            Matrix down, inject, up;      // down: hc_rank x residual, inject: hc_count x residual, up: residual x hc_rank
+            Matrix down, inject, up;  // down: hc_rank x residual, inject: hc_count x residual, up: residual x hc_rank
         };
         HcMixer hc_attn, hc_ffn;
-        Matrix index_q, index_k;          // the QSA indexer's projections
+        Matrix index_q, index_k;  // the QSA indexer's projections
         std::span<const float> index_q_norm, index_k_norm;
-        Matrix router;                    // expert_count x embedding_dim
+        Matrix router;                                      // expert_count x embedding_dim
         std::vector<Matrix> gate_exps, up_exps, down_exps;  // per expert; `gate`, `up` and `down` are the shared expert
-        std::span<const float> shared_gate;  // the shared expert's gate vector (embedding_dim)
-        Matrix ngram_key, ngram_value;    // the n-gram embedding's projections (ngram layer only)
+        std::span<const float> shared_gate;                 // the shared expert's gate vector (embedding_dim)
+        Matrix ngram_key, ngram_value;                      // the n-gram embedding's projections (ngram layer only)
         std::span<const float> ngram_norm_key, ngram_norm_query, ngram_norm_conv, ngram_conv;
     };
 
@@ -261,7 +266,8 @@ private:
     void load_qwen4(const GgufFile& file);
     Layer::HcMixer load_mixer(const GgufFile& file, const std::string& prefix, bool inject);
     // Expert `count` slices of a [count][rows][cols] tensor, used in place.
-    std::vector<Matrix> load_experts(const GgufFile& file, std::string_view name, std::size_t count, std::size_t rows, std::size_t cols);
+    std::vector<Matrix> load_experts(const GgufFile& file, std::string_view name, std::size_t count, std::size_t rows,
+                                     std::size_t cols);
 
     ModelConfig config_;
     Layer::HcMixer output_hc_;
@@ -277,7 +283,7 @@ private:
     bool repack_ = true;
     std::deque<std::vector<float>> owned_;  // widened tensors; deque keeps them at stable addresses
     std::unordered_map<std::string, std::span<const float>> widened_;  // by tensor name
-    std::deque<std::vector<std::byte>> packed_;  // repacked quantised tensors
+    std::deque<std::vector<std::byte>> packed_;                        // repacked quantised tensors
 };
 
 // One sequence being generated on the CPU: the key/value cache plus scratch
@@ -318,11 +324,12 @@ private:
     // Qwen4: the whole forward pass, and its parts (model_qwen4.cpp).
     void init_qwen4();
     void eval_batch_qwen4(std::span<const Token> tokens, bool all_logits);
-    void hc_mix(const Model::Layer::HcMixer& mixer, std::size_t n);  // hidden_ -> normed_ (and hc_inject_ with an inject matrix)
-    void hc_combine(std::size_t n);                                   // hidden_ += 2 sigmoid(hc_inject_) projected_, per stream
-    void forward_moe(std::size_t layer, std::size_t n);               // normed_ -> projected_
-    void forward_ngram(std::size_t layer, std::size_t n);             // hidden_ += the n-gram embedding's contribution
-    void qsa_select(std::size_t layer, std::size_t n);                // fills qsa_keep_ for the batch, or leaves qsa_sparse_ false
+    void hc_mix(const Model::Layer::HcMixer& mixer,
+                std::size_t n);                            // hidden_ -> normed_ (and hc_inject_ with an inject matrix)
+    void hc_combine(std::size_t n);                        // hidden_ += 2 sigmoid(hc_inject_) projected_, per stream
+    void forward_moe(std::size_t layer, std::size_t n);    // normed_ -> projected_
+    void forward_ngram(std::size_t layer, std::size_t n);  // hidden_ += the n-gram embedding's contribution
+    void qsa_select(std::size_t layer, std::size_t n);     // fills qsa_keep_ for the batch, or leaves qsa_sparse_ false
     // Matrices each applied to their own activation rows, in one pool dispatch
     // (the experts). out has stride matrix->rows.
     struct GroupedTarget {
@@ -357,7 +364,7 @@ private:
     std::vector<std::vector<std::uint16_t>> key_cache_;
     std::vector<std::vector<std::uint16_t>> value_cache_;
     std::vector<std::vector<std::uint16_t>> conv_cache_;  // LFM2: per conv layer, b*x per position (the conv's state)
-    std::vector<float> conv_;                     // [token][3 * embd]: the in_proj output
+    std::vector<float> conv_;                             // [token][3 * embd]: the in_proj output
     // Qwen3.5 recurrent layers: per layer the delta-rule state (v heads x state x
     // state) and the conv's last ssm_conv - 1 inputs; a snapshot of both from just
     // before the last token of the latest batch, so one token can be stepped back.
@@ -371,18 +378,20 @@ private:
     std::vector<float> ssm_qkv_, ssm_z_, ssm_ab_, ssm_conv_out_, attention_gate_, query_gate_;
     void reset_recurrent();
     // Qwen4 scratch and state.
-    std::vector<float> hc_xn_, hc_low_, hc_gate_, hc_inject_;  // mixer: normalised streams, low-rank and inject rows, gates
+    std::vector<float> hc_xn_, hc_low_, hc_gate_,
+            hc_inject_;  // mixer: normalised streams, low-rank and inject rows, gates
     std::vector<float> router_, moe_x_, moe_gate_, moe_up_, moe_out_, shared_scale_;
     std::vector<std::uint32_t> moe_token_;  // the token of each (token, expert) assignment, grouped by expert
     std::vector<float> moe_weight_;
     std::vector<std::vector<std::byte>> grouped_activations_;  // per distinct input of multiply_grouped
-    std::vector<Token> history_;           // every token of the sequence (the n-gram window looks back)
+    std::vector<Token> history_;  // every token of the sequence (the n-gram window looks back)
     std::vector<float> ngram_emb_, ngram_key_, ngram_value_, ngram_gated_, ngram_ring_;  // ring: the conv's last inputs
-    std::vector<std::vector<float>> index_raw_, index_pooled_;  // per QSA layer: raw indexer keys per position, pooled keys per block
+    std::vector<std::vector<float>> index_raw_,
+            index_pooled_;  // per QSA layer: raw indexer keys per position, pooled keys per block
     std::vector<float> index_query_;
-    std::vector<std::uint8_t> qsa_keep_;   // [token][block]: 1 where the token attends to the block
-    bool qsa_sparse_ = false;              // some token of the batch attends sparsely
-    std::vector<float> kv_staging_;  // this batch's new keys or values, [token][kv_dim], before copying in
+    std::vector<std::uint8_t> qsa_keep_;  // [token][block]: 1 where the token attends to the block
+    bool qsa_sparse_ = false;             // some token of the batch attends sparsely
+    std::vector<float> kv_staging_;       // this batch's new keys or values, [token][kv_dim], before copying in
 
     // Scratch, with one row per token of the current batch.
     std::vector<float> hidden_;
@@ -394,13 +403,13 @@ private:
     std::vector<float> up_;
     std::vector<float> scores_;
     std::vector<float> rope_factors_;  // the RoPE angle divisors this session uses (see ModelConfig)
-    std::vector<float> rope_;        // cos, sin pairs per position in the batch
-    std::vector<float> rope_local_;  // the same with the sliding-window layers' base (Gemma)
-    std::vector<float> ple_;         // Gemma 4: per-layer embedding inputs, [token][layer][ple_dim]
-    std::vector<float> ple_gate_;    // and the gated values of one layer, [token][ple_dim]
+    std::vector<float> rope_;          // cos, sin pairs per position in the batch
+    std::vector<float> rope_local_;    // the same with the sliding-window layers' base (Gemma)
+    std::vector<float> ple_;           // Gemma 4: per-layer embedding inputs, [token][layer][ple_dim]
+    std::vector<float> ple_gate_;      // and the gated values of one layer, [token][ple_dim]
     std::vector<float> logits_;
-    std::vector<BlockQ8_0> q8_0_;  // activations quantised for the 32-block formats
-    std::vector<BlockQ8_K> q8_k_;  // and for the K-quants
+    std::vector<BlockQ8_0> q8_0_;         // activations quantised for the 32-block formats
+    std::vector<BlockQ8_K> q8_k_;         // and for the K-quants
     std::vector<std::byte> prepared_[2];  // activations rearranged for a batched kernel, per kernel set
 };
 

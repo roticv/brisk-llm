@@ -80,7 +80,8 @@ inline float dot_row_any(const Block* w, const BlockQ8_0* x, std::size_t blocks,
 
 template <typename DotBlock>
 inline float dot_row(const BlockQ4_0* w, const BlockQ8_0* x, std::size_t blocks, DotBlock dot_block) {
-    return dot_row_any(w, x, blocks, [](const BlockQ4_0& b, int8x16_t& l, int8x16_t& h) { unpack_q4_0(b, l, h); }, dot_block);
+    return dot_row_any(
+            w, x, blocks, [](const BlockQ4_0& b, int8x16_t& l, int8x16_t& h) { unpack_q4_0(b, l, h); }, dot_block);
 }
 
 // One weight row against four activation rows. The weights are unpacked once
@@ -116,7 +117,9 @@ inline void dot_row_x4_any(const Block* w, const BlockQ8_0* const x[4], std::siz
             acc[t] = vmlaq_f32(acc[t], vcvtq_f32_s32(sums), scales);
         }
     }
-    for (int t = 0; t < 4; ++t) out[t] = vaddvq_f32(acc[t]);
+    for (int t = 0; t < 4; ++t) {
+        out[t] = vaddvq_f32(acc[t]);
+    }
     for (; b < blocks; ++b) {
         int8x16_t l, h;
         unpack(w[b], l, h);
@@ -129,7 +132,8 @@ inline void dot_row_x4_any(const Block* w, const BlockQ8_0* const x[4], std::siz
 template <typename DotBlock>
 inline void dot_row_x4(const BlockQ4_0* w, const BlockQ8_0* const x[4], std::size_t blocks, float out[4],
                        DotBlock dot_block) {
-    dot_row_x4_any(w, x, blocks, out, [](const BlockQ4_0& b, int8x16_t& l, int8x16_t& h) { unpack_q4_0(b, l, h); }, dot_block);
+    dot_row_x4_any(
+            w, x, blocks, out, [](const BlockQ4_0& b, int8x16_t& l, int8x16_t& h) { unpack_q4_0(b, l, h); }, dot_block);
 }
 
 // Rows handled together per token tile in the batched kernels, so that the
@@ -137,8 +141,8 @@ inline void dot_row_x4(const BlockQ4_0* w, const BlockQ8_0* const x[4], std::siz
 constexpr std::size_t kRowBand = 8;
 
 template <typename Block, typename Unpack, typename DotBlock>
-inline void matmul_any(const Block* w, std::size_t rows, std::size_t cols, const BlockQ8_0* x, std::size_t n, float* out,
-                       std::size_t out_stride, Unpack unpack, DotBlock dot_block) {
+inline void matmul_any(const Block* w, std::size_t rows, std::size_t cols, const BlockQ8_0* x, std::size_t n,
+                       float* out, std::size_t out_stride, Unpack unpack, DotBlock dot_block) {
     const std::size_t blocks = cols / kBlockSize;
     for (std::size_t r0 = 0; r0 < rows; r0 += kRowBand) {
         const std::size_t r1 = std::min(rows, r0 + kRowBand);
@@ -149,7 +153,9 @@ inline void matmul_any(const Block* w, std::size_t rows, std::size_t cols, const
             for (std::size_t r = r0; r < r1; ++r) {
                 float result[4];
                 dot_row_x4_any(w + r * blocks, xs, blocks, result, unpack, dot_block);
-                for (int i = 0; i < 4; ++i) out[(t + static_cast<std::size_t>(i)) * out_stride + r] = result[i];
+                for (int i = 0; i < 4; ++i) {
+                    out[(t + static_cast<std::size_t>(i)) * out_stride + r] = result[i];
+                }
             }
         }
         for (; t < n; ++t) {
@@ -161,10 +167,11 @@ inline void matmul_any(const Block* w, std::size_t rows, std::size_t cols, const
 }
 
 template <typename DotBlock>
-inline void matmul(const BlockQ4_0* w, std::size_t rows, std::size_t cols, const BlockQ8_0* x, std::size_t n, float* out,
-                   std::size_t out_stride, DotBlock dot_block) {
-    matmul_any(w, rows, cols, x, n, out, out_stride,
-               [](const BlockQ4_0& b, int8x16_t& l, int8x16_t& h) { unpack_q4_0(b, l, h); }, dot_block);
+inline void matmul(const BlockQ4_0* w, std::size_t rows, std::size_t cols, const BlockQ8_0* x, std::size_t n,
+                   float* out, std::size_t out_stride, DotBlock dot_block) {
+    matmul_any(
+            w, rows, cols, x, n, out, out_stride,
+            [](const BlockQ4_0& b, int8x16_t& l, int8x16_t& h) { unpack_q4_0(b, l, h); }, dot_block);
 }
 
 // ---- K-quants -------------------------------------------------------------
@@ -175,9 +182,7 @@ inline void matmul(const BlockQ4_0* w, std::size_t rows, std::size_t cols, const
 // Four consecutive halves as floats.
 inline float32x4_t half4_to_float4(const std::uint16_t* h) { return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(h))); }
 
-inline float32x4_t half4_to_float(std::uint16_t h) {
-    return vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(h)));
-}
+inline float32x4_t half4_to_float(std::uint16_t h) { return vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(h))); }
 
 // ---- Q4_1 -----------------------------------------------------------------
 //
@@ -198,8 +203,9 @@ inline float dot_row_q4_1(const BlockQ4_1* w, const BlockQ8_0* x, std::size_t bl
         unpack_q4_1(w[b], l, h);
         const float dx = vgetq_lane_f32(half4_to_float(x[b].d), 0);
         const std::int32_t xsum = vaddlvq_s8(vld1q_s8(x[b].qs)) + vaddlvq_s8(vld1q_s8(x[b].qs + 16));
-        total += static_cast<float>(vaddvq_s32(dot_block(l, h, x[b]))) * vgetq_lane_f32(half4_to_float(w[b].d), 0) * dx +
-                 vgetq_lane_f32(half4_to_float(w[b].m), 0) * (dx * static_cast<float>(xsum));
+        total +=
+                static_cast<float>(vaddvq_s32(dot_block(l, h, x[b]))) * vgetq_lane_f32(half4_to_float(w[b].d), 0) * dx +
+                vgetq_lane_f32(half4_to_float(w[b].m), 0) * (dx * static_cast<float>(xsum));
     }
     return total;
 }
@@ -220,7 +226,8 @@ inline uint8x16_t q5_high_bits(const std::uint8_t* qh, int half) {
 inline void unpack_q5_0(const BlockQ5_0& block, int8x16_t& low, int8x16_t& high) {
     const uint8x16_t packed = vld1q_u8(block.qs);
     const uint8x16_t offset = vdupq_n_u8(16);
-    low = vreinterpretq_s8_u8(vsubq_u8(vorrq_u8(vandq_u8(packed, vdupq_n_u8(0x0F)), q5_high_bits(block.qh, 0)), offset));
+    low = vreinterpretq_s8_u8(
+            vsubq_u8(vorrq_u8(vandq_u8(packed, vdupq_n_u8(0x0F)), q5_high_bits(block.qh, 0)), offset));
     high = vreinterpretq_s8_u8(vsubq_u8(vorrq_u8(vshrq_n_u8(packed, 4), q5_high_bits(block.qh, 1)), offset));
 }
 
@@ -260,9 +267,22 @@ inline void unpack_q5_0x4_u8(const BlockQ5_0x4& block, uint8x16_t out[4][2]) {
     for (int k = 0; k < 4; ++k) {
         const uint8x16_t v = vld1q_u8(block.qs + 16 * k);
         const auto b = static_cast<std::uint8_t>(4 * k);
-        const uint8x16_t idx_low = {b, b, b, b, b, b, b, b, static_cast<std::uint8_t>(b + 1), static_cast<std::uint8_t>(b + 1),
-                                    static_cast<std::uint8_t>(b + 1), static_cast<std::uint8_t>(b + 1), static_cast<std::uint8_t>(b + 1),
-                                    static_cast<std::uint8_t>(b + 1), static_cast<std::uint8_t>(b + 1), static_cast<std::uint8_t>(b + 1)};
+        const uint8x16_t idx_low = {b,
+                                    b,
+                                    b,
+                                    b,
+                                    b,
+                                    b,
+                                    b,
+                                    b,
+                                    static_cast<std::uint8_t>(b + 1),
+                                    static_cast<std::uint8_t>(b + 1),
+                                    static_cast<std::uint8_t>(b + 1),
+                                    static_cast<std::uint8_t>(b + 1),
+                                    static_cast<std::uint8_t>(b + 1),
+                                    static_cast<std::uint8_t>(b + 1),
+                                    static_cast<std::uint8_t>(b + 1),
+                                    static_cast<std::uint8_t>(b + 1)};
         const uint8x16_t idx_high = vaddq_u8(idx_low, vdupq_n_u8(2));
         const uint8x16_t fifth_low = vandq_u8(vtstq_u8(vqtbl1q_u8(qh, idx_low), lane_bits), vdupq_n_u8(0x10));
         const uint8x16_t fifth_high = vandq_u8(vtstq_u8(vqtbl1q_u8(qh, idx_high), lane_bits), vdupq_n_u8(0x10));
@@ -285,7 +305,8 @@ inline void unpack_q6_k(const BlockQ6_K& block, int8x16_t q[16]) {
             const uint8x16_t l1 = vld1q_u8(ql + 32 + 16 * v);
             const uint8x16_t h = vld1q_u8(qh + 16 * v);
             const uint8x16_t q1 = vorrq_u8(vandq_u8(l0, low_mask), vshlq_n_u8(vandq_u8(h, vdupq_n_u8(3)), 4));
-            const uint8x16_t q2 = vorrq_u8(vandq_u8(l1, low_mask), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 2), vdupq_n_u8(3)), 4));
+            const uint8x16_t q2 =
+                    vorrq_u8(vandq_u8(l1, low_mask), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 2), vdupq_n_u8(3)), 4));
             const uint8x16_t q3 = vorrq_u8(vshrq_n_u8(l0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(h, 4), vdupq_n_u8(3)), 4));
             const uint8x16_t q4 = vorrq_u8(vshrq_n_u8(l1, 4), vshlq_n_u8(vshrq_n_u8(h, 6), 4));
             out[0 + v] = vsubq_s8(vreinterpretq_s8_u8(q1), offset);  // elements l
@@ -308,7 +329,9 @@ inline void unpack_q4_k(const BlockQ4_K& block, int8x16_t q[16], std::uint8_t sc
         q[chunk * 4 + 2] = vreinterpretq_s8_u8(vshrq_n_u8(c0, 4));
         q[chunk * 4 + 3] = vreinterpretq_s8_u8(vshrq_n_u8(c1, 4));
     }
-    for (int j = 0; j < 8; ++j) q4_k_scale_min(block.scales, j, scales[j], mins[j]);
+    for (int j = 0; j < 8; ++j) {
+        q4_k_scale_min(block.scales, j, scales[j], mins[j]);
+    }
 }
 
 // Decodes a Q5_K block like a Q4_K one, with the fifth bits from qh folded in.
@@ -331,7 +354,9 @@ inline void unpack_q5_k(const BlockQ5_K& block, int8x16_t q[16], std::uint8_t sc
         h0 = vshrq_n_u8(h0, 2);
         h1 = vshrq_n_u8(h1, 2);
     }
-    for (int j = 0; j < 8; ++j) q4_k_scale_min(block.scales, j, scales[j], mins[j]);
+    for (int j = 0; j < 8; ++j) {
+        q4_k_scale_min(block.scales, j, scales[j], mins[j]);
+    }
 }
 
 // Sum over one Q6_K block for one activation block, before the block scales.
@@ -364,8 +389,8 @@ inline float q4_k_block_value(const int8x16_t q[16], const std::uint8_t scales[8
 
 // Weight row against up to 4 activation rows; each block is unpacked once.
 template <typename Dot16>
-inline void dot_rows_q6_k(const BlockQ6_K* w, const BlockQ8_K* const* xs, std::size_t n, std::size_t blocks,
-                          float* out, Dot16 dot16) {
+inline void dot_rows_q6_k(const BlockQ6_K* w, const BlockQ8_K* const* xs, std::size_t n, std::size_t blocks, float* out,
+                          Dot16 dot16) {
     float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (std::size_t b = 0; b < blocks; ++b) {
         int8x16_t q[16];
@@ -375,7 +400,9 @@ inline void dot_rows_q6_k(const BlockQ6_K* w, const BlockQ8_K* const* xs, std::s
             sums[t] += xs[t][b].d * d * static_cast<float>(q6_k_block_sum(q, w[b].scales, xs[t][b], dot16));
         }
     }
-    for (std::size_t t = 0; t < n; ++t) out[t] = sums[t];
+    for (std::size_t t = 0; t < n; ++t) {
+        out[t] = sums[t];
+    }
 }
 
 // Without a dot instruction: a sub-block's 32 products summed in 16-bit lanes
@@ -383,8 +410,8 @@ inline void dot_rows_q6_k(const BlockQ6_K* w, const BlockQ8_K* const* xs, std::s
 // instead of per 16 values. Three instructions per 16 values instead of four.
 // `mins16` is the block's eight minimums widened to int16 (once per block); d
 // and dmin are its scales as floats, also hoisted out of the token loop.
-inline float q4_k_block_value_wide(const int8x16_t q[16], const std::uint8_t scales[8], int16x8_t mins16, float d, float dmin,
-                                   const BlockQ8_K& x) {
+inline float q4_k_block_value_wide(const int8x16_t q[16], const std::uint8_t scales[8], int16x8_t mins16, float d,
+                                   float dmin, const BlockQ8_K& x) {
     int32x4_t acc0 = vdupq_n_s32(0);
     int32x4_t acc1 = vdupq_n_s32(0);
     for (int j = 0; j < 8; j += 2) {
@@ -409,7 +436,8 @@ inline float q4_k_block_value_wide(const int8x16_t q[16], const std::uint8_t sca
     return x.d * (d * weighted - dmin * static_cast<float>(offsets));
 }
 
-constexpr std::size_t kWideTokens = 8;  // tokens per unpacked block in the wide kernels (the unpack and scale decode are the overhead)
+constexpr std::size_t kWideTokens =
+        8;  // tokens per unpacked block in the wide kernels (the unpack and scale decode are the overhead)
 
 template <typename Block, typename Unpack>
 inline void dot_rows_k4_wide(const Block* w, const BlockQ8_K* const* xs, std::size_t n, std::size_t blocks, float* out,
@@ -421,35 +449,47 @@ inline void dot_rows_k4_wide(const Block* w, const BlockQ8_K* const* xs, std::si
         unpack(w[b], q, scales, mins);
         const int16x8_t mins16 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(mins)));
         const float d = vgetq_lane_f32(half4_to_float(w[b].d), 0), dmin = vgetq_lane_f32(half4_to_float(w[b].dmin), 0);
-        for (std::size_t t = 0; t < n; ++t) sums[t] += q4_k_block_value_wide(q, scales, mins16, d, dmin, xs[t][b]);
+        for (std::size_t t = 0; t < n; ++t) {
+            sums[t] += q4_k_block_value_wide(q, scales, mins16, d, dmin, xs[t][b]);
+        }
     }
-    for (std::size_t t = 0; t < n; ++t) out[t] = sums[t];
+    for (std::size_t t = 0; t < n; ++t) {
+        out[t] = sums[t];
+    }
 }
 
 template <typename Dot16>
-inline void dot_rows_q4_k(const BlockQ4_K* w, const BlockQ8_K* const* xs, std::size_t n, std::size_t blocks,
-                          float* out, Dot16 dot16) {
+inline void dot_rows_q4_k(const BlockQ4_K* w, const BlockQ8_K* const* xs, std::size_t n, std::size_t blocks, float* out,
+                          Dot16 dot16) {
     float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (std::size_t b = 0; b < blocks; ++b) {
         int8x16_t q[16];
         std::uint8_t scales[8], mins[8];
         unpack_q4_k(w[b], q, scales, mins);
-        for (std::size_t t = 0; t < n; ++t) sums[t] += q4_k_block_value(q, scales, mins, w[b], xs[t][b], dot16);
+        for (std::size_t t = 0; t < n; ++t) {
+            sums[t] += q4_k_block_value(q, scales, mins, w[b], xs[t][b], dot16);
+        }
     }
-    for (std::size_t t = 0; t < n; ++t) out[t] = sums[t];
+    for (std::size_t t = 0; t < n; ++t) {
+        out[t] = sums[t];
+    }
 }
 
 template <typename Dot16>
-inline void dot_rows_q5_k(const BlockQ5_K* w, const BlockQ8_K* const* xs, std::size_t n, std::size_t blocks,
-                          float* out, Dot16 dot16) {
+inline void dot_rows_q5_k(const BlockQ5_K* w, const BlockQ8_K* const* xs, std::size_t n, std::size_t blocks, float* out,
+                          Dot16 dot16) {
     float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (std::size_t b = 0; b < blocks; ++b) {
         int8x16_t q[16];
         std::uint8_t scales[8], mins[8];
         unpack_q5_k(w[b], q, scales, mins);
-        for (std::size_t t = 0; t < n; ++t) sums[t] += q4_k_block_value(q, scales, mins, w[b], xs[t][b], dot16);
+        for (std::size_t t = 0; t < n; ++t) {
+            sums[t] += q4_k_block_value(q, scales, mins, w[b], xs[t][b], dot16);
+        }
     }
-    for (std::size_t t = 0; t < n; ++t) out[t] = sums[t];
+    for (std::size_t t = 0; t < n; ++t) {
+        out[t] = sums[t];
+    }
 }
 
 // Decodes a TQ2_0 block into 16 vectors of 16 values 0..2 in weight order.
@@ -516,7 +556,9 @@ inline void dot_rows_tq2_0(const BlockTQ2_0* w, const BlockQ8_K* const* xs, std:
             sums[t] += x.d * d * static_cast<float>(vaddvq_s32(acc) - xsum);
         }
     }
-    for (std::size_t t = 0; t < n; ++t) out[t] = sums[t];
+    for (std::size_t t = 0; t < n; ++t) {
+        out[t] = sums[t];
+    }
 }
 
 // The baseline NEON variant: 16-bit accumulation per quarter block (above).
@@ -540,7 +582,9 @@ inline void dot_rows_tq2_0_wide(const BlockTQ2_0* w, const BlockQ8_K* const* xs,
             sums[t] += x.d * d * static_cast<float>(vaddvq_s32(acc) - xsum);
         }
     }
-    for (std::size_t t = 0; t < n; ++t) out[t] = sums[t];
+    for (std::size_t t = 0; t < n; ++t) {
+        out[t] = sums[t];
+    }
 }
 
 // Generic driver for the K-quant kernels: `dot_rows(w_row, xs, n, blocks, out)`.
@@ -555,11 +599,15 @@ inline void matmul_k(const Block* w, std::size_t rows, std::size_t cols, const B
         for (std::size_t t = 0; t < n; t += Group) {
             const std::size_t count = std::min<std::size_t>(Group, n - t);
             const BlockQ8_K* xs[Group];
-            for (std::size_t i = 0; i < Group; ++i) xs[i] = x + (t + std::min(i, count - 1)) * blocks;  // clamped, unused past count
+            for (std::size_t i = 0; i < Group; ++i) {
+                xs[i] = x + (t + std::min(i, count - 1)) * blocks;  // clamped, unused past count
+            }
             for (std::size_t r = r0; r < r1; ++r) {
                 float result[Group];
                 dot_rows(w + r * blocks, xs, count, blocks, result);
-                for (std::size_t i = 0; i < count; ++i) out[(t + i) * out_stride + r] = result[i];
+                for (std::size_t i = 0; i < count; ++i) {
+                    out[(t + i) * out_stride + r] = result[i];
+                }
             }
         }
     }

@@ -38,9 +38,13 @@ inline void unpack_block(const BlockQ8_0& b, int8x16_t& low, int8x16_t& high) {
 }
 template <typename Block>
 inline float dot_row_any(const Block* w, const BlockQ8_0* x, std::size_t blocks) {
-    if constexpr (std::is_same_v<Block, BlockQ4_0>) return neon::dot_row(w, x, blocks, dot_block);
-    else if constexpr (std::is_same_v<Block, BlockQ5_0>) return neon::dot_row_q5_0(w, x, blocks, dot_block);
-    else return neon::dot_row_q8_0(w, x, blocks, dot_block);
+    if constexpr (std::is_same_v<Block, BlockQ4_0>) {
+        return neon::dot_row(w, x, blocks, dot_block);
+    } else if constexpr (std::is_same_v<Block, BlockQ5_0>) {
+        return neon::dot_row_q5_0(w, x, blocks, dot_block);
+    } else {
+        return neon::dot_row_q8_0(w, x, blocks, dot_block);
+    }
 }
 
 // Rows r and r+1 of a block as four vectors, one per 8-element chunk, each
@@ -58,7 +62,9 @@ inline void zip_rows(const Block& r0, const Block& r1, int8x16_t a[4]) {
 
 // Tokens t and t+1 of a block in the same chunked pair layout.
 inline void zip_tokens(const BlockQ8_0& t0, const BlockQ8_0& t1, int8x16_t b[4]) {
-    for (int k = 0; k < 4; ++k) b[k] = vcombine_s8(vld1_s8(t0.qs + 8 * k), vld1_s8(t1.qs + 8 * k));
+    for (int k = 0; k < 4; ++k) {
+        b[k] = vcombine_s8(vld1_s8(t0.qs + 8 * k), vld1_s8(t1.qs + 8 * k));
+    }
 }
 
 // [d0, d0, d1, d1] and [d0, d1, d0, d1]: the row and token scale patterns
@@ -92,7 +98,8 @@ void tile_4x4(const Block* w, std::size_t blocks, const BlockQ8_0* x, std::size_
         zip_rows(rows[2][blk], rows[3][blk], a[1]);
         zip_tokens(tokens[0][blk], tokens[1][blk], b[0]);
         zip_tokens(tokens[2][blk], tokens[3][blk], b[1]);
-        const float32x4_t rs[2] = {row_scales(rows[0][blk].d, rows[1][blk].d), row_scales(rows[2][blk].d, rows[3][blk].d)};
+        const float32x4_t rs[2] = {row_scales(rows[0][blk].d, rows[1][blk].d),
+                                   row_scales(rows[2][blk].d, rows[3][blk].d)};
         const float32x4_t ts[2] = {token_scales(tokens[0][blk].d, tokens[1][blk].d),
                                    token_scales(tokens[2][blk].d, tokens[3][blk].d)};
         for (int rp = 0; rp < 2; ++rp) {
@@ -129,11 +136,13 @@ void matmul_plain_i8mm(const void* w, std::size_t rows, std::size_t cols, const 
         for (; t + 4 <= n; t += 4) {
             std::size_t r = r0;
             for (; r + 4 <= r1; r += 4) {
-                tile_4x4(weights + r * blocks, blocks, activations + t * blocks, blocks, out + t * out_stride + r, out_stride);
+                tile_4x4(weights + r * blocks, blocks, activations + t * blocks, blocks, out + t * out_stride + r,
+                         out_stride);
             }
             for (; r < r1; ++r) {
                 for (std::size_t i = 0; i < 4; ++i) {
-                    out[(t + i) * out_stride + r] = dot_row_any(weights + r * blocks, activations + (t + i) * blocks, blocks);
+                    out[(t + i) * out_stride + r] =
+                            dot_row_any(weights + r * blocks, activations + (t + i) * blocks, blocks);
                 }
             }
         }
@@ -205,8 +214,10 @@ void prepare_q4_0x4_i8mm(const void* x_raw, std::size_t n, std::size_t blocks, v
             TokenPairBlock& out = prepared[p * blocks + blk];
             zip_tokens(ta[blk], tb[blk], out.b);
             out.scales = token_scales(ta[blk].d, tb[blk].d);
-            const float sum_a = static_cast<float>(vaddlvq_s8(vld1q_s8(ta[blk].qs)) + vaddlvq_s8(vld1q_s8(ta[blk].qs + 16)));
-            const float sum_b = static_cast<float>(vaddlvq_s8(vld1q_s8(tb[blk].qs)) + vaddlvq_s8(vld1q_s8(tb[blk].qs + 16)));
+            const float sum_a =
+                    static_cast<float>(vaddlvq_s8(vld1q_s8(ta[blk].qs)) + vaddlvq_s8(vld1q_s8(ta[blk].qs + 16)));
+            const float sum_b =
+                    static_cast<float>(vaddlvq_s8(vld1q_s8(tb[blk].qs)) + vaddlvq_s8(vld1q_s8(tb[blk].qs + 16)));
             out.offset = vmulq_n_f32(vmulq_f32(out.scales, vcombine_f32(vset_lane_f32(sum_b, vdup_n_f32(sum_a), 1),
                                                                         vset_lane_f32(sum_b, vdup_n_f32(sum_a), 1))),
                                      8.0f);
@@ -247,9 +258,16 @@ inline void unpack_x4(const BlockQ5_0x4& wb, uint8x16_t a[2][4]) {
         a[rp][3] = u[2 * rp + 1][1];
     }
 }
-template <typename Block> constexpr float offset_of();
-template <> constexpr float offset_of<BlockQ4_0x4>() { return 8.0f; }
-template <> constexpr float offset_of<BlockQ5_0x4>() { return 16.0f; }
+template <typename Block>
+constexpr float offset_of();
+template <>
+constexpr float offset_of<BlockQ4_0x4>() {
+    return 8.0f;
+}
+template <>
+constexpr float offset_of<BlockQ5_0x4>() {
+    return 16.0f;
+}
 
 // 4 packed rows x (2 * kPairs) tokens. Weights stay unsigned; the offset is
 // removed afterwards: sum((q - o) x) = sum(q x) - o sum(x). pair.offset holds
@@ -260,7 +278,9 @@ void tile_x4(const Block* group, std::size_t blocks, const TokenPairBlock* pair_
     constexpr float offset_scale = offset_of<Block>() / 8.0f;
     float32x4_t acc[2][kPairs];
     for (int rp = 0; rp < 2; ++rp) {
-        for (int tp = 0; tp < kPairs; ++tp) acc[rp][tp] = vdupq_n_f32(0.0f);
+        for (int tp = 0; tp < kPairs; ++tp) {
+            acc[rp][tp] = vdupq_n_f32(0.0f);
+        }
     }
     for (std::size_t blk = 0; blk < blocks; ++blk) {
         const Block& wb = group[blk];
@@ -306,12 +326,14 @@ void matmul_x4_i8mm(const void* w, std::size_t rows, std::size_t cols, const voi
         std::size_t t = 0;
         for (; t + 8 <= n; t += 8) {
             for (std::size_t g = g0; g < g1; ++g) {
-                tile_x4<4, Block>(weights + g * blocks, blocks, pairs + (t / 2) * blocks, out + t * out_stride + 4 * g, out_stride);
+                tile_x4<4, Block>(weights + g * blocks, blocks, pairs + (t / 2) * blocks, out + t * out_stride + 4 * g,
+                                  out_stride);
             }
         }
         for (; t + 4 <= n; t += 4) {
             for (std::size_t g = g0; g < g1; ++g) {
-                tile_x4<2, Block>(weights + g * blocks, blocks, pairs + (t / 2) * blocks, out + t * out_stride + 4 * g, out_stride);
+                tile_x4<2, Block>(weights + g * blocks, blocks, pairs + (t / 2) * blocks, out + t * out_stride + 4 * g,
+                                  out_stride);
             }
         }
         for (; t < n; ++t) {
@@ -323,7 +345,7 @@ void matmul_x4_i8mm(const void* w, std::size_t rows, std::size_t cols, const voi
 }
 
 void matmul_q4_0x4_i8mm(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride) {
+                        std::size_t out_stride) {
     matmul_x4_i8mm<BlockQ4_0x4, matvec_q4_0x4_dotprod>(w, rows, cols, x, n, out, out_stride);
 }
 
@@ -357,9 +379,13 @@ inline KPrepared view_k_prepared(const void* x, std::size_t n, std::size_t block
 
 template <int kShift>
 inline uint8x16_t ternary_layer_u8(uint8x16_t packed) {
-    if constexpr (kShift == 0) return vandq_u8(packed, vdupq_n_u8(3));
-    else if constexpr (kShift == 6) return vshrq_n_u8(packed, 6);
-    else return vandq_u8(vshrq_n_u8(packed, kShift), vdupq_n_u8(3));
+    if constexpr (kShift == 0) {
+        return vandq_u8(packed, vdupq_n_u8(3));
+    } else if constexpr (kShift == 6) {
+        return vshrq_n_u8(packed, 6);
+    } else {
+        return vandq_u8(vshrq_n_u8(packed, kShift), vdupq_n_u8(3));
+    }
 }
 
 // [sum over token a, sum over token b, same, same] of a pair's 16-element sums.
@@ -390,20 +416,25 @@ void ternary_tile(const BlockTQ2_0x4* group, std::size_t blocks, const KTokenPai
                   std::size_t out_stride) {
     float32x4_t accf[2][kPairs];
     for (int rp = 0; rp < 2; ++rp) {
-        for (int tp = 0; tp < kPairs; ++tp) accf[rp][tp] = vdupq_n_f32(0.0f);
+        for (int tp = 0; tp < kPairs; ++tp) {
+            accf[rp][tp] = vdupq_n_f32(0.0f);
+        }
     }
     for (std::size_t blk = 0; blk < blocks; ++blk) {
         const BlockTQ2_0x4& wb = group[blk];
         int32x4_t acc[2][kPairs];
         for (int rp = 0; rp < 2; ++rp) {
-            for (int tp = 0; tp < kPairs; ++tp) acc[rp][tp] = vdupq_n_s32(0);
+            for (int tp = 0; tp < kPairs; ++tp) {
+                acc[rp][tp] = vdupq_n_s32(0);
+            }
         }
         for (int v = 0; v < 8; ++v) {
             const uint8x16_t w0 = vld1q_u8(wb.qs + 16 * v);
             const uint8x16_t w1 = vld1q_u8(wb.qs + 128 + 16 * v);
-            const uint8x16_t a[2][4] = {
-                {ternary_layer_u8<0>(w0), ternary_layer_u8<2>(w0), ternary_layer_u8<4>(w0), ternary_layer_u8<6>(w0)},
-                {ternary_layer_u8<0>(w1), ternary_layer_u8<2>(w1), ternary_layer_u8<4>(w1), ternary_layer_u8<6>(w1)}};
+            const uint8x16_t a[2][4] = {{ternary_layer_u8<0>(w0), ternary_layer_u8<2>(w0), ternary_layer_u8<4>(w0),
+                                         ternary_layer_u8<6>(w0)},
+                                        {ternary_layer_u8<0>(w1), ternary_layer_u8<2>(w1), ternary_layer_u8<4>(w1),
+                                         ternary_layer_u8<6>(w1)}};
             for (int tp = 0; tp < kPairs; ++tp) {
                 const int8x16_t* b = pair_blocks[static_cast<std::size_t>(tp) * blocks + blk].b + 4 * v;
                 for (int l = 0; l < 4; ++l) {
@@ -434,7 +465,9 @@ void q4_k_tile(const BlockQ4_Kx4* group, std::size_t blocks, const KTokenPairBlo
     const uint8x16_t low_mask = vdupq_n_u8(0x0F);
     float32x4_t accf[2][kPairs];
     for (int rp = 0; rp < 2; ++rp) {
-        for (int tp = 0; tp < kPairs; ++tp) accf[rp][tp] = vdupq_n_f32(0.0f);
+        for (int tp = 0; tp < kPairs; ++tp) {
+            accf[rp][tp] = vdupq_n_f32(0.0f);
+        }
     }
     for (std::size_t blk = 0; blk < blocks; ++blk) {
         const BlockQ4_Kx4& wb = group[blk];
@@ -449,7 +482,9 @@ void q4_k_tile(const BlockQ4_Kx4* group, std::size_t blocks, const KTokenPairBlo
         }
         int32x4_t acc[2][kPairs];
         for (int rp = 0; rp < 2; ++rp) {
-            for (int tp = 0; tp < kPairs; ++tp) acc[rp][tp] = vdupq_n_s32(0);
+            for (int tp = 0; tp < kPairs; ++tp) {
+                acc[rp][tp] = vdupq_n_s32(0);
+            }
         }
         for (int sb = 0; sb < 8; ++sb) {
             uint8x16_t a[2][4];
@@ -461,7 +496,8 @@ void q4_k_tile(const BlockQ4_Kx4* group, std::size_t blocks, const KTokenPairBlo
                 a[rp][1] = vandq_u8(v1, low_mask);
                 a[rp][2] = vshrq_n_u8(v0, 4);
                 a[rp][3] = vshrq_n_u8(v1, 4);
-                scale[rp] = int32x4_t{scales[2 * rp][sb], scales[2 * rp][sb], scales[2 * rp + 1][sb], scales[2 * rp + 1][sb]};
+                scale[rp] = int32x4_t{scales[2 * rp][sb], scales[2 * rp][sb], scales[2 * rp + 1][sb],
+                                      scales[2 * rp + 1][sb]};
             }
             for (int tp = 0; tp < kPairs; ++tp) {
                 const int8x16_t* b = pair_blocks[static_cast<std::size_t>(tp) * blocks + blk].b + 4 * sb;
@@ -488,9 +524,11 @@ void q4_k_tile(const BlockQ4_Kx4* group, std::size_t blocks, const KTokenPairBlo
                 const int16x8_t m0 = vld1q_s16(mins[2 * rp]);
                 const int16x8_t m1 = vld1q_s16(mins[2 * rp + 1]);
                 auto dot = [](int16x8_t p, int16x8_t q) {
-                    return vaddvq_s32(vmlal_s16(vmull_s16(vget_low_s16(p), vget_low_s16(q)), vget_high_s16(p), vget_high_s16(q)));
+                    return vaddvq_s32(
+                            vmlal_s16(vmull_s16(vget_low_s16(p), vget_low_s16(q)), vget_high_s16(p), vget_high_s16(q)));
                 };
-                const int32x4_t offsets = {dot(m0, bsum32[0]), dot(m0, bsum32[1]), dot(m1, bsum32[0]), dot(m1, bsum32[1])};
+                const int32x4_t offsets = {dot(m0, bsum32[0]), dot(m0, bsum32[1]), dot(m1, bsum32[0]),
+                                           dot(m1, bsum32[1])};
                 accf[rp][tp] = vmlaq_f32(accf[rp][tp], vcvtq_f32_s32(acc[rp][tp]), vmulq_f32(rs[rp], pair.scales));
                 accf[rp][tp] = vmlsq_f32(accf[rp][tp], vcvtq_f32_s32(offsets), vmulq_f32(rmin[rp], pair.scales));
             }
@@ -524,13 +562,17 @@ void q6_k_tile(const BlockQ6_Kx4* group, std::size_t blocks, const KTokenPairBlo
                std::size_t out_stride) {
     float32x4_t accf[2][kPairs];
     for (int rp = 0; rp < 2; ++rp) {
-        for (int tp = 0; tp < kPairs; ++tp) accf[rp][tp] = vdupq_n_f32(0.0f);
+        for (int tp = 0; tp < kPairs; ++tp) {
+            accf[rp][tp] = vdupq_n_f32(0.0f);
+        }
     }
     for (std::size_t blk = 0; blk < blocks; ++blk) {
         const BlockQ6_Kx4& wb = group[blk];
         int32x4_t acc[2][kPairs];
         for (int rp = 0; rp < 2; ++rp) {
-            for (int tp = 0; tp < kPairs; ++tp) acc[rp][tp] = vdupq_n_s32(0);
+            for (int tp = 0; tp < kPairs; ++tp) {
+                acc[rp][tp] = vdupq_n_s32(0);
+            }
         }
         for (int grp = 0; grp < 4; ++grp) {
             uint8x16_t a[2][8];
@@ -539,8 +581,8 @@ void q6_k_tile(const BlockQ6_Kx4* group, std::size_t blocks, const KTokenPairBlo
             for (int j = 0; j < 4; ++j) {
                 const int sb = 4 * grp + j;
                 const int32x4_t scale[2] = {
-                    int32x4_t{wb.scales[0][sb], wb.scales[0][sb], wb.scales[1][sb], wb.scales[1][sb]},
-                    int32x4_t{wb.scales[2][sb], wb.scales[2][sb], wb.scales[3][sb], wb.scales[3][sb]}};
+                        int32x4_t{wb.scales[0][sb], wb.scales[0][sb], wb.scales[1][sb], wb.scales[1][sb]},
+                        int32x4_t{wb.scales[2][sb], wb.scales[2][sb], wb.scales[3][sb], wb.scales[3][sb]}};
                 for (int tp = 0; tp < kPairs; ++tp) {
                     const int8x16_t* b = pair_blocks[static_cast<std::size_t>(tp) * blocks + blk].b + 8 * grp + 2 * j;
                     for (int rp = 0; rp < 2; ++rp) {
@@ -576,8 +618,8 @@ void q6_k_tile(const BlockQ6_Kx4* group, std::size_t blocks, const KTokenPairBlo
 }
 
 template <typename Block, typename Tile8, typename Tile4, typename Matvec>
-void grouped_k_matmul(const Block* weights, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride, Tile8 tile8, Tile4 tile4, Matvec matvec) {
+void grouped_k_matmul(const Block* weights, std::size_t rows, std::size_t cols, const void* x, std::size_t n,
+                      float* out, std::size_t out_stride, Tile8 tile8, Tile4 tile4, Matvec matvec) {
     const std::size_t blocks = cols / kSuperBlockSize;
     const KPrepared prepared = view_k_prepared(x, n, blocks);
     const std::size_t groups = rows / 4;
@@ -585,13 +627,21 @@ void grouped_k_matmul(const Block* weights, std::size_t rows, std::size_t cols, 
         const std::size_t g1 = std::min(groups, g0 + kGroupBand);
         std::size_t t = 0;
         for (; t + 8 <= n; t += 8) {
-            for (std::size_t g = g0; g < g1; ++g) tile8(weights + g * blocks, blocks, prepared.pairs + (t / 2) * blocks, out + t * out_stride + 4 * g, out_stride);
+            for (std::size_t g = g0; g < g1; ++g) {
+                tile8(weights + g * blocks, blocks, prepared.pairs + (t / 2) * blocks, out + t * out_stride + 4 * g,
+                      out_stride);
+            }
         }
         for (; t + 4 <= n; t += 4) {
-            for (std::size_t g = g0; g < g1; ++g) tile4(weights + g * blocks, blocks, prepared.pairs + (t / 2) * blocks, out + t * out_stride + 4 * g, out_stride);
+            for (std::size_t g = g0; g < g1; ++g) {
+                tile4(weights + g * blocks, blocks, prepared.pairs + (t / 2) * blocks, out + t * out_stride + 4 * g,
+                      out_stride);
+            }
         }
         for (; t < n; ++t) {
-            for (std::size_t g = g0; g < g1; ++g) matvec(weights + g * blocks, 4, cols, prepared.rows + t * blocks, out + t * out_stride + 4 * g);
+            for (std::size_t g = g0; g < g1; ++g) {
+                matvec(weights + g * blocks, 4, cols, prepared.rows + t * blocks, out + t * out_stride + 4 * g);
+            }
         }
     }
 }
@@ -612,7 +662,9 @@ void prepare_k_i8mm(const void* x_raw, std::size_t n, std::size_t blocks, void* 
         const BlockQ8_K* tb = ta + blocks;
         for (std::size_t blk = 0; blk < blocks; ++blk) {
             KTokenPairBlock& out = prepared[p * blocks + blk];
-            for (int c = 0; c < 32; ++c) out.b[c] = vcombine_s8(vld1_s8(ta[blk].qs + 8 * c), vld1_s8(tb[blk].qs + 8 * c));
+            for (int c = 0; c < 32; ++c) {
+                out.b[c] = vcombine_s8(vld1_s8(ta[blk].qs + 8 * c), vld1_s8(tb[blk].qs + 8 * c));
+            }
             const float32x2_t d = vset_lane_f32(tb[blk].d, vdup_n_f32(ta[blk].d), 1);
             out.scales = vcombine_f32(d, d);
             out.bsums[0][0] = vld1q_s16(ta[blk].bsums);
@@ -624,19 +676,19 @@ void prepare_k_i8mm(const void* x_raw, std::size_t n, std::size_t blocks, void* 
 }
 
 void matmul_tq2_0x4_i8mm(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride) {
-    grouped_k_matmul(static_cast<const BlockTQ2_0x4*>(w), rows, cols, x, n, out, out_stride, ternary_tile<4>, ternary_tile<2>,
-                     matvec_tq2_0x4_dotprod);
+                         std::size_t out_stride) {
+    grouped_k_matmul(static_cast<const BlockTQ2_0x4*>(w), rows, cols, x, n, out, out_stride, ternary_tile<4>,
+                     ternary_tile<2>, matvec_tq2_0x4_dotprod);
 }
 
 void matmul_q4_kx4_i8mm(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride) {
+                        std::size_t out_stride) {
     grouped_k_matmul(static_cast<const BlockQ4_Kx4*>(w), rows, cols, x, n, out, out_stride, q4_k_tile<4>, q4_k_tile<2>,
                      matvec_q4_kx4_dotprod);
 }
 
 void matmul_q6_kx4_i8mm(const void* w, std::size_t rows, std::size_t cols, const void* x, std::size_t n, float* out,
-                      std::size_t out_stride) {
+                        std::size_t out_stride) {
     grouped_k_matmul(static_cast<const BlockQ6_Kx4*>(w), rows, cols, x, n, out, out_stride, q6_k_tile<4>, q6_k_tile<2>,
                      matvec_q6_kx4_dotprod);
 }

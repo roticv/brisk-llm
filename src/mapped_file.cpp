@@ -23,9 +23,11 @@ namespace {
 
 MappedFile::MappedFile(const std::string& path) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) fail("cannot open", path);
+    if (fd < 0) {
+        fail("cannot open", path);
+    }
 
-    struct stat st {};
+    struct stat st{};
     if (::fstat(fd, &st) != 0) {
         const int saved = errno;
         ::close(fd);
@@ -52,7 +54,9 @@ MappedFile::MappedFile(const std::string& path) {
 
 std::size_t MappedFile::prefetch(std::size_t begin, std::size_t end, bool lock) const {
     end = std::min(end, size_);
-    if (data_ == nullptr || begin >= end) return 0;
+    if (data_ == nullptr || begin >= end) {
+        return 0;
+    }
     const long page = ::sysconf(_SC_PAGESIZE);
     const std::size_t step = page > 0 ? static_cast<std::size_t>(page) : 4096;
     begin -= begin % step;  // madvise and mlock want a page-aligned start
@@ -63,9 +67,13 @@ std::size_t MappedFile::prefetch(std::size_t begin, std::size_t end, bool lock) 
 #endif
     // One read per page: volatile so the loop is not optimised away.
     volatile std::byte sink{};
-    for (std::size_t i = begin; i < end; i += step) sink = data_[i];
+    for (std::size_t i = begin; i < end; i += step) {
+        sink = data_[i];
+    }
     (void)sink;
-    if (lock) ::mlock(addr, length);  // best effort
+    if (lock) {
+        ::mlock(addr, length);  // best effort
+    }
     return length;
 }
 

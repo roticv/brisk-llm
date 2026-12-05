@@ -45,28 +45,44 @@ float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 // An integer array of any width, as unsigned 64-bit values.
 std::vector<std::uint64_t> integers(const GgufFile& file, const std::string& key) {
     const auto a = file.get<GgufArray>(key);
-    if (!a) fail("missing metadata '" + key + "'");
+    if (!a) {
+        fail("missing metadata '" + key + "'");
+    }
     std::vector<std::uint64_t> out;
     auto take = [&](const auto& values) {
         for (const auto v : values) {
-            if (v < 0) fail("negative value in '" + key + "'");
+            if (v < 0) {
+                fail("negative value in '" + key + "'");
+            }
             out.push_back(static_cast<std::uint64_t>(v));
         }
     };
     switch (a->elem_type) {
-        case GgufType::U64: return a->values<std::uint64_t>();
-        case GgufType::I64: take(a->values<std::int64_t>()); break;
-        case GgufType::U32:
-            for (const std::uint32_t v : a->values<std::uint32_t>()) out.push_back(v);
+        case GgufType::U64:
+            return a->values<std::uint64_t>();
+        case GgufType::I64:
+            take(a->values<std::int64_t>());
             break;
-        case GgufType::I32: take(a->values<std::int32_t>()); break;
+        case GgufType::U32:
+            for (const std::uint32_t v : a->values<std::uint32_t>()) {
+                out.push_back(v);
+            }
+            break;
+        case GgufType::I32:
+            take(a->values<std::int32_t>());
+            break;
         case GgufType::U8:
-            for (const std::uint8_t v : a->values<std::uint8_t>()) out.push_back(v);
+            for (const std::uint8_t v : a->values<std::uint8_t>()) {
+                out.push_back(v);
+            }
             break;
         case GgufType::Bool:
-            for (std::size_t i = 0; i < a->count; ++i) out.push_back(a->data[i] != std::byte{0} ? 1 : 0);
+            for (std::size_t i = 0; i < a->count; ++i) {
+                out.push_back(a->data[i] != std::byte{0} ? 1 : 0);
+            }
             break;
-        default: fail("'" + key + "' is not an integer array");
+        default:
+            fail("'" + key + "' is not an integer array");
     }
     return out;
 }
@@ -96,7 +112,9 @@ ModelConfig parse_qwen4_config(const GgufFile& file) {
     c.head_count = require_u32(file, p + "attention.head_count");
     c.kv_head_count = require_u32(file, p + "attention.head_count_kv");
     c.head_dim = require_u32(file, p + "attention.key_length");
-    if (file.get<std::uint32_t>(p + "attention.value_length").value_or(c.head_dim) != c.head_dim) fail("qwen4: key and value head sizes differ");
+    if (file.get<std::uint32_t>(p + "attention.value_length").value_or(c.head_dim) != c.head_dim) {
+        fail("qwen4: key and value head sizes differ");
+    }
     c.context_length = require_u32(file, p + "context_length");
     c.rope_base = require_f32(file, p + "rope.freq_base");
     c.rms_epsilon = require_f32(file, p + "attention.layer_norm_rms_epsilon");
@@ -105,7 +123,8 @@ ModelConfig parse_qwen4_config(const GgufFile& file) {
     c.rope_neox = true;
     c.attention_gate = true;
     c.ssm_sigmoid_gate = true;
-    if (c.embedding_dim == 0 || c.layer_count == 0 || c.head_count == 0 || c.kv_head_count == 0 || c.context_length == 0) {
+    if (c.embedding_dim == 0 || c.layer_count == 0 || c.head_count == 0 || c.kv_head_count == 0 ||
+        c.context_length == 0) {
         fail("qwen4: a model dimension is zero");
     }
     if (c.head_dim == 0 || c.head_dim % 32 != 0 || c.rope_dim == 0 || c.rope_dim > c.head_dim || c.rope_dim % 2 != 0) {
@@ -120,34 +139,45 @@ ModelConfig parse_qwen4_config(const GgufFile& file) {
     c.ssm_v_heads = require_u32(file, p + "ssm.time_step_rank");
     c.ssm_inner = require_u32(file, p + "ssm.inner_size");
     c.ssm_conv = require_u32(file, p + "ssm.conv_kernel");
-    if (c.ssm_k_heads == 0 || c.ssm_v_heads == 0 || c.ssm_v_heads % c.ssm_k_heads != 0 || c.ssm_inner % c.ssm_v_heads != 0 ||
-        c.ssm_v_dim() != c.ssm_state || c.ssm_state > 256 || c.ssm_conv < 2 || c.ssm_conv > 8) {
+    if (c.ssm_k_heads == 0 || c.ssm_v_heads == 0 || c.ssm_v_heads % c.ssm_k_heads != 0 ||
+        c.ssm_inner % c.ssm_v_heads != 0 || c.ssm_v_dim() != c.ssm_state || c.ssm_state > 256 || c.ssm_conv < 2 ||
+        c.ssm_conv > 8) {
         fail("qwen4: unsupported DeltaNet shape");
     }
     const std::uint32_t interval = file.get<std::uint32_t>(p + "full_attention_interval").value_or(4);
-    if (interval == 0) fail("qwen4: full_attention_interval is zero");
+    if (interval == 0) {
+        fail("qwen4: full_attention_interval is zero");
+    }
     c.kv_head_counts.assign(c.layer_count, 0);
     for (std::size_t l = 0; l < c.layer_count; ++l) {
-        if ((l + 1) % interval == 0) c.kv_head_counts[l] = c.kv_head_count;
+        if ((l + 1) % interval == 0) {
+            c.kv_head_counts[l] = c.kv_head_count;
+        }
     }
     if (file.get<GgufArray>(p + "attention.recurrent_layers")) {
         const std::vector<std::uint64_t> recurrent = integers(file, p + "attention.recurrent_layers");
-        if (recurrent.size() < c.layer_count) fail("qwen4: recurrent_layers is too short");
+        if (recurrent.size() < c.layer_count) {
+            fail("qwen4: recurrent_layers is too short");
+        }
         for (std::size_t l = 0; l < c.layer_count; ++l) {
-            if ((recurrent[l] != 0) != c.layer_is_recurrent(l)) fail("qwen4: recurrent_layers disagrees with full_attention_interval");
+            if ((recurrent[l] != 0) != c.layer_is_recurrent(l)) {
+                fail("qwen4: recurrent_layers disagrees with full_attention_interval");
+            }
         }
     }
 
     c.hc_count = require_u32(file, p + "hyper_connection.count");
     c.hc_rank = require_u32(file, p + "hyper_connection.low_rank");
-    if (c.hc_count < 2 || c.hc_count > 16 || c.hc_rank == 0) fail("qwen4: unsupported hyper-connection shape");
+    if (c.hc_count < 2 || c.hc_count > 16 || c.hc_rank == 0) {
+        fail("qwen4: unsupported hyper-connection shape");
+    }
 
     c.expert_count = require_u32(file, p + "expert_count");
     c.expert_used = require_u32(file, p + "expert_used_count");
     c.expert_ff = require_u32(file, p + "expert_feed_forward_length");
     c.shared_ff = require_u32(file, p + "expert_shared_feed_forward_length");
-    if (c.expert_count == 0 || c.expert_used == 0 || c.expert_used > c.expert_count || c.expert_used > kMaxExpertsUsed ||
-        c.expert_ff == 0 || c.shared_ff == 0) {
+    if (c.expert_count == 0 || c.expert_used == 0 || c.expert_used > c.expert_count ||
+        c.expert_used > kMaxExpertsUsed || c.expert_ff == 0 || c.shared_ff == 0) {
         fail("qwen4: unsupported expert shape");
     }
     c.feed_forward_dim = c.shared_ff;  // sizes the shared expert's scratch
@@ -156,17 +186,27 @@ ModelConfig parse_qwen4_config(const GgufFile& file) {
     c.indexer_dim = require_u32(file, p + "attention.indexer.key_length");
     c.qsa_budget = require_u32(file, p + "attention.indexer.top_k");
     const std::vector<std::uint64_t> ratios = integers(file, p + "attention.compress_ratios");
-    if (ratios.size() < c.layer_count) fail("qwen4: compress_ratios is too short");
+    if (ratios.size() < c.layer_count) {
+        fail("qwen4: compress_ratios is too short");
+    }
     for (std::size_t l = 0; l < c.layer_count; ++l) {
-        if ((ratios[l] != 0) == c.layer_is_recurrent(l)) fail("qwen4: sparse attention is expected on exactly the attention layers");
-        if (ratios[l] == 0) continue;
-        if (c.qsa_block != 0 && ratios[l] != c.qsa_block) fail("qwen4: the sparse attention layers' block sizes differ");
+        if ((ratios[l] != 0) == c.layer_is_recurrent(l)) {
+            fail("qwen4: sparse attention is expected on exactly the attention layers");
+        }
+        if (ratios[l] == 0) {
+            continue;
+        }
+        if (c.qsa_block != 0 && ratios[l] != c.qsa_block) {
+            fail("qwen4: the sparse attention layers' block sizes differ");
+        }
         c.qsa_block = static_cast<std::uint32_t>(ratios[l]);
     }
     // BRISK_QSA_BUDGET (testing): a smaller budget, so sparse selection engages within a short text.
-    if (const char* budget = std::getenv("BRISK_QSA_BUDGET")) c.qsa_budget = static_cast<std::uint32_t>(std::strtoul(budget, nullptr, 10));
-    if (c.indexer_heads == 0 || c.indexer_dim == 0 || c.indexer_dim % 32 != 0 || c.indexer_dim < c.rope_dim || c.qsa_block < 2 ||
-        c.qsa_budget == 0 || c.qsa_budget % c.qsa_block != 0) {
+    if (const char* budget = std::getenv("BRISK_QSA_BUDGET")) {
+        c.qsa_budget = static_cast<std::uint32_t>(std::strtoul(budget, nullptr, 10));
+    }
+    if (c.indexer_heads == 0 || c.indexer_dim == 0 || c.indexer_dim % 32 != 0 || c.indexer_dim < c.rope_dim ||
+        c.qsa_block < 2 || c.qsa_budget == 0 || c.qsa_budget % c.qsa_block != 0) {
         fail("qwen4: unsupported sparse attention shape");
     }
 
@@ -187,17 +227,20 @@ ModelConfig parse_qwen4_config(const GgufFile& file) {
         c.ngram_vocab = integers(file, p + "ple.head_vocab_sizes");
         if (c.ngram_size < 2 || c.ngram_size > 8 || per_gram == 0 || c.ngram_dim == 0 || c.ngram_dim % 32 != 0 ||
             std::size_t{c.ngram_heads} * c.ngram_dim != c.embedding_dim || c.ngram_conv == 0 || c.ngram_conv > 8 ||
-            c.ngram_multipliers.size() < c.ngram_size || c.ngram_offsets.size() < c.ngram_heads || c.ngram_vocab.size() < c.ngram_heads) {
+            c.ngram_multipliers.size() < c.ngram_size || c.ngram_offsets.size() < c.ngram_heads ||
+            c.ngram_vocab.size() < c.ngram_heads) {
             fail("qwen4: unsupported n-gram embedding shape");
         }
         for (std::size_t h = 0; h < c.ngram_heads; ++h) {
-            if (c.ngram_vocab[h] == 0) fail("qwen4: an n-gram head has no rows");
+            if (c.ngram_vocab[h] == 0) {
+                fail("qwen4: an n-gram head has no rows");
+            }
         }
     }
 
     const TensorInfo* embedding = file.tensor("token_embd.weight");
-    if (embedding == nullptr || embedding->dims.size() != 2 || embedding->dims[0] != c.embedding_dim || embedding->dims[1] == 0 ||
-        embedding->dims[1] > 0x7FFFFFFF) {
+    if (embedding == nullptr || embedding->dims.size() != 2 || embedding->dims[0] != c.embedding_dim ||
+        embedding->dims[1] == 0 || embedding->dims[1] > 0x7FFFFFFF) {
         fail("qwen4: missing or misshapen token_embd.weight");
     }
     c.vocab_size = static_cast<std::uint32_t>(embedding->dims[1]);
@@ -216,21 +259,27 @@ Model::Layer::HcMixer Model::load_mixer(const GgufFile& file, const std::string&
         m.inject = load_matrix_rows(file, prefix + "down_inject.weight", c.hc_rank, c.hc_count, total, residual);
     } else {
         m.down = load_matrix(file, prefix + "down.weight", c.hc_rank, residual);
-        if (inject) m.inject = load_matrix(file, prefix + "inject.weight", c.hc_count, residual);
+        if (inject) {
+            m.inject = load_matrix(file, prefix + "inject.weight", c.hc_count, residual);
+        }
     }
     m.up = load_matrix(file, prefix + "up.weight", residual, c.hc_rank);
     return m;
 }
 
-std::vector<Matrix> Model::load_experts(const GgufFile& file, std::string_view name, std::size_t count, std::size_t rows, std::size_t cols) {
+std::vector<Matrix> Model::load_experts(const GgufFile& file, std::string_view name, std::size_t count,
+                                        std::size_t rows, std::size_t cols) {
     const TensorInfo* info = file.tensor(name);
-    if (info == nullptr) fail("missing tensor '" + std::string(name) + "'");
+    if (info == nullptr) {
+        fail("missing tensor '" + std::string(name) + "'");
+    }
     if (info->dims.size() != 3 || info->dims[0] != cols || info->dims[1] != rows || info->dims[2] != count) {
         fail("tensor '" + std::string(name) + "' has an unexpected shape");
     }
     const auto format = weight_format(info->type);
     if (!format || cols % block_elements(*format) != 0) {
-        fail("tensor '" + std::string(name) + "' has type " + std::string(to_string(info->type)) + ", not a supported quantised one");
+        fail("tensor '" + std::string(name) + "' has type " + std::string(to_string(info->type)) +
+             ", not a supported quantised one");
     }
     // Used in place, not repacked: the experts are most of the file, and a
     // copy would hold them in memory rather than in the page cache.
@@ -243,7 +292,9 @@ std::vector<Matrix> Model::load_experts(const GgufFile& file, std::string_view n
         fail("tensor '" + std::string(name) + "' has unexpected quantised data");
     }
     std::vector<Matrix> out(count, m);
-    for (std::size_t e = 0; e < count; ++e) out[e].bytes = info->data.subspan(e * bytes, bytes);
+    for (std::size_t e = 0; e < count; ++e) {
+        out[e].bytes = info->data.subspan(e * bytes, bytes);
+    }
     return out;
 }
 
@@ -254,19 +305,25 @@ void Model::load_qwen4(const GgufFile& file) {
     const std::size_t kv_dim = std::size_t{c.kv_head_count} * c.head_dim;
 
     token_embedding_ = load_matrix(file, "token_embd.weight", c.vocab_size, embd);
-    output_projection_ = file.tensor("output.weight") != nullptr ? load_matrix(file, "output.weight", c.vocab_size, embd) : token_embedding_;
+    output_projection_ = file.tensor("output.weight") != nullptr
+                                 ? load_matrix(file, "output.weight", c.vocab_size, embd)
+                                 : token_embedding_;
     output_hc_ = load_mixer(file, "output_hc_", false);
 
     if (c.has_ngram()) {
         const TensorInfo* table = file.tensor("per_layer_token_embd.weight");
-        if (table == nullptr) fail("missing tensor 'per_layer_token_embd.weight'");
+        if (table == nullptr) {
+            fail("missing tensor 'per_layer_token_embd.weight'");
+        }
         if (table->type != TensorType::IQ4_NL || table->dims.size() != 2 || table->dims[0] != c.ngram_dim) {
             fail("qwen4: per_layer_token_embd.weight is expected as IQ4_NL rows of " + std::to_string(c.ngram_dim));
         }
         ngram_row_bytes_ = c.ngram_dim / 32 * 18;
         ngram_table_ = table->data;
         for (std::size_t h = 0; h < c.ngram_heads; ++h) {
-            if (c.ngram_offsets[h] + c.ngram_vocab[h] > table->dims[1]) fail("qwen4: an n-gram head's rows lie outside the table");
+            if (c.ngram_offsets[h] + c.ngram_vocab[h] > table->dims[1]) {
+                fail("qwen4: an n-gram head's rows lie outside the table");
+            }
         }
     }
 
@@ -280,14 +337,17 @@ void Model::load_qwen4(const GgufFile& file) {
             const std::size_t qkv = c.ssm_qkv_dim();
             if (file.tensor(block + "attn_qkv_gate.weight") != nullptr) {  // q|k|v rows, then the output gate's
                 layer.ssm_qkv = load_matrix_rows(file, block + "attn_qkv_gate.weight", 0, qkv, qkv + c.ssm_inner, embd);
-                layer.ssm_gate = load_matrix_rows(file, block + "attn_qkv_gate.weight", qkv, c.ssm_inner, qkv + c.ssm_inner, embd);
+                layer.ssm_gate = load_matrix_rows(file, block + "attn_qkv_gate.weight", qkv, c.ssm_inner,
+                                                  qkv + c.ssm_inner, embd);
             } else {
                 layer.ssm_qkv = load_matrix(file, block + "attn_qkv.weight", qkv, embd);
                 layer.ssm_gate = load_matrix(file, block + "attn_gate.weight", c.ssm_inner, embd);
             }
             if (file.tensor(block + "ssm_beta_alpha.weight") != nullptr) {  // beta rows, then alpha
-                layer.ssm_beta = load_matrix_rows(file, block + "ssm_beta_alpha.weight", 0, c.ssm_v_heads, 2 * std::size_t{c.ssm_v_heads}, embd);
-                layer.ssm_alpha = load_matrix_rows(file, block + "ssm_beta_alpha.weight", c.ssm_v_heads, c.ssm_v_heads, 2 * std::size_t{c.ssm_v_heads}, embd);
+                layer.ssm_beta = load_matrix_rows(file, block + "ssm_beta_alpha.weight", 0, c.ssm_v_heads,
+                                                  2 * std::size_t{c.ssm_v_heads}, embd);
+                layer.ssm_alpha = load_matrix_rows(file, block + "ssm_beta_alpha.weight", c.ssm_v_heads, c.ssm_v_heads,
+                                                   2 * std::size_t{c.ssm_v_heads}, embd);
             } else {
                 layer.ssm_beta = load_matrix(file, block + "ssm_beta.weight", c.ssm_v_heads, embd);
                 layer.ssm_alpha = load_matrix(file, block + "ssm_alpha.weight", c.ssm_v_heads, embd);
@@ -298,13 +358,15 @@ void Model::load_qwen4(const GgufFile& file) {
             layer.ssm_norm = load(file, block + "ssm_norm.weight", c.ssm_v_dim());
             layer.ssm_out = load_matrix(file, block + "ssm_out.weight", embd, c.ssm_inner);
         } else {
-            layer.query = load_matrix(file, block + "attn_q.weight", 2 * query_dim, embd);  // each head's query, then its gate
+            layer.query = load_matrix(file, block + "attn_q.weight", 2 * query_dim,
+                                      embd);  // each head's query, then its gate
             layer.key = load_matrix(file, block + "attn_k.weight", kv_dim, embd);
             layer.value = load_matrix(file, block + "attn_v.weight", kv_dim, embd);
             layer.query_norm = load(file, block + "attn_q_norm.weight", c.head_dim);
             layer.key_norm = load(file, block + "attn_k_norm.weight", c.head_dim);
             layer.attention_output = load_matrix(file, block + "attn_output.weight", embd, query_dim);
-            layer.index_q = load_matrix(file, block + "indexer.q_proj.weight", std::size_t{c.indexer_heads} * c.indexer_dim, embd);
+            layer.index_q = load_matrix(file, block + "indexer.q_proj.weight",
+                                        std::size_t{c.indexer_heads} * c.indexer_dim, embd);
             layer.index_k = load_matrix(file, block + "indexer.k_proj.weight", c.indexer_dim, embd);
             layer.index_q_norm = load(file, block + "indexer.q_norm.weight", c.indexer_dim);
             layer.index_k_norm = load(file, block + "indexer.k_norm.weight", c.indexer_dim);
@@ -370,8 +432,8 @@ void Session::hc_mix(const Model::Layer::HcMixer& m, std::size_t n) {
         const Timed timed(profile_.norm_rope);
         pool_.run(n, [&](std::size_t t) {
             for (std::size_t s = 0; s < streams; ++s) {
-                rms_norm({hidden_.data() + t * residual + s * embd, embd}, m.norm.subspan(s * embd, embd), c.rms_epsilon,
-                         {hc_xn_.data() + t * residual + s * embd, embd});
+                rms_norm({hidden_.data() + t * residual + s * embd, embd}, m.norm.subspan(s * embd, embd),
+                         c.rms_epsilon, {hc_xn_.data() + t * residual + s * embd, embd});
             }
         });
     }
@@ -391,7 +453,9 @@ void Session::hc_mix(const Model::Layer::HcMixer& m, std::size_t n) {
                 low[i] = v / (1.0f + std::exp(-v));
             }
             if (inject) {
-                for (std::size_t s = 0; s < streams; ++s) hc_inject_[t * streams + s] *= inv;
+                for (std::size_t s = 0; s < streams; ++s) {
+                    hc_inject_[t * streams + s] *= inv;
+                }
             }
         });
     }
@@ -401,11 +465,17 @@ void Session::hc_mix(const Model::Layer::HcMixer& m, std::size_t n) {
         float* out = normed_.data() + t * embd;
         const float* xn = hc_xn_.data() + t * residual;
         const float* gate = hc_gate_.data() + t * residual;
-        for (std::size_t i = 0; i < embd; ++i) out[i] = xn[i] * sigmoid(gate[i]);
-        for (std::size_t s = 1; s < streams; ++s) {
-            for (std::size_t i = 0; i < embd; ++i) out[i] += xn[s * embd + i] * sigmoid(gate[s * embd + i]);
+        for (std::size_t i = 0; i < embd; ++i) {
+            out[i] = xn[i] * sigmoid(gate[i]);
         }
-        for (std::size_t i = 0; i < embd; ++i) out[i] *= inv;
+        for (std::size_t s = 1; s < streams; ++s) {
+            for (std::size_t i = 0; i < embd; ++i) {
+                out[i] += xn[s * embd + i] * sigmoid(gate[s * embd + i]);
+            }
+        }
+        for (std::size_t i = 0; i < embd; ++i) {
+            out[i] *= inv;
+        }
     });
 }
 
@@ -418,7 +488,9 @@ void Session::hc_combine(std::size_t n) {
         for (std::size_t s = 0; s < streams; ++s) {
             const float w = 2.0f * sigmoid(hc_inject_[t * streams + s]);
             float* h = hidden_.data() + t * residual + s * embd;
-            for (std::size_t i = 0; i < embd; ++i) h[i] += o[i] * w;
+            for (std::size_t i = 0; i < embd; ++i) {
+                h[i] += o[i] * w;
+            }
         }
     });
 }
@@ -440,18 +512,25 @@ void Session::multiply_grouped(std::span<const GroupedTarget> targets) {
     std::vector<Quantise> quantise;
     for (std::size_t i = 0; i < targets.size(); ++i) {
         const Matrix& m = *targets[i].matrix;
-        if (m.format == WeightFormat::F32) continue;
+        if (m.format == WeightFormat::F32) {
+            continue;
+        }
         inputs[i].kernels = kernels::kernels_for(m.format);
         bool shared = false;
         for (std::size_t j = 0; j < i && !shared; ++j) {
             const Matrix& o = *targets[j].matrix;
-            if (targets[j].x == targets[i].x && targets[j].n == targets[i].n && o.format == m.format && o.cols == m.cols) {
+            if (targets[j].x == targets[i].x && targets[j].n == targets[i].n && o.format == m.format &&
+                o.cols == m.cols) {
                 inputs[i].activations = inputs[j].activations;
                 shared = true;
             }
         }
-        if (shared) continue;
-        if (buffers == grouped_activations_.size()) grouped_activations_.emplace_back();
+        if (shared) {
+            continue;
+        }
+        if (buffers == grouped_activations_.size()) {
+            grouped_activations_.emplace_back();
+        }
         std::vector<std::byte>& buffer = grouped_activations_[buffers];
         const std::size_t blocks = m.cols / block_elements(m.format);
         buffer.resize(targets[i].n * blocks * (takes_q8_k(m.format) ? sizeof(BlockQ8_K) : sizeof(BlockQ8_0)));
@@ -460,16 +539,21 @@ void Session::multiply_grouped(std::span<const GroupedTarget> targets) {
     }
     // All rows of all inputs in one dispatch.
     std::vector<std::size_t> row_start(quantise.size() + 1, 0);
-    for (std::size_t q = 0; q < quantise.size(); ++q) row_start[q + 1] = row_start[q] + targets[quantise[q].target].n;
+    for (std::size_t q = 0; q < quantise.size(); ++q) {
+        row_start[q + 1] = row_start[q] + targets[quantise[q].target].n;
+    }
     pool_.run(row_start.back(), [&](std::size_t r) {
-        const std::size_t q = static_cast<std::size_t>(std::upper_bound(row_start.begin(), row_start.end(), r) - row_start.begin()) - 1;
+        const std::size_t q =
+                static_cast<std::size_t>(std::upper_bound(row_start.begin(), row_start.end(), r) - row_start.begin()) -
+                1;
         const GroupedTarget& t = targets[quantise[q].target];
         const Matrix& m = *t.matrix;
         const std::size_t row = r - row_start[q];
         const std::size_t blocks = m.cols / block_elements(m.format);
         std::byte* buffer = grouped_activations_[quantise[q].buffer].data();
         if (takes_q8_k(m.format)) {
-            quantize_q8_k(t.x + row * m.cols, reinterpret_cast<BlockQ8_K*>(buffer) + row * blocks, m.cols, activation_bits(m.format));
+            quantize_q8_k(t.x + row * m.cols, reinterpret_cast<BlockQ8_K*>(buffer) + row * blocks, m.cols,
+                          activation_bits(m.format));
         } else {
             quantize_q8_0(t.x + row * m.cols, reinterpret_cast<BlockQ8_0*>(buffer) + row * blocks, m.cols);
         }
@@ -477,9 +561,15 @@ void Session::multiply_grouped(std::span<const GroupedTarget> targets) {
     // Batched kernels that rearrange their activations first (not shared: rare here).
     for (std::size_t i = 0; i < targets.size(); ++i) {
         const Matrix& m = *targets[i].matrix;
-        if (m.format == WeightFormat::F32 || inputs[i].kernels.prepare == nullptr) continue;
-        if (targets[i].n == 1 && !inputs[i].kernels.prepared_matvec) continue;
-        if (buffers == grouped_activations_.size()) grouped_activations_.emplace_back();
+        if (m.format == WeightFormat::F32 || inputs[i].kernels.prepare == nullptr) {
+            continue;
+        }
+        if (targets[i].n == 1 && !inputs[i].kernels.prepared_matvec) {
+            continue;
+        }
+        if (buffers == grouped_activations_.size()) {
+            grouped_activations_.emplace_back();
+        }
         std::vector<std::byte>& buffer = grouped_activations_[buffers++];
         const std::size_t blocks = m.cols / block_elements(m.format);
         buffer.resize(inputs[i].kernels.prepared_bytes(targets[i].n, blocks));
@@ -492,25 +582,31 @@ void Session::multiply_grouped(std::span<const GroupedTarget> targets) {
         const Matrix& m = *targets[i].matrix;
         const std::size_t group = m.format == WeightFormat::TQ2_0x16 ? 16 : 4;
         inputs[i].chunk = (targets[i].n == 1 ? std::clamp<std::size_t>(m.rows / (pool_.size() * 8), 16, 256)
-                                             : std::clamp<std::size_t>(m.rows / (pool_.size() * 4), group, 64)) / group * group;
+                                             : std::clamp<std::size_t>(m.rows / (pool_.size() * 4), group, 64)) /
+                          group * group;
         inputs[i].first_task = total;
         total += (m.rows + inputs[i].chunk - 1) / inputs[i].chunk;
     }
     pool_.run(total, [&](std::size_t task) {
         std::size_t i = targets.size() - 1;
-        while (inputs[i].first_task > task) --i;
+        while (inputs[i].first_task > task) {
+            --i;
+        }
         const GroupedTarget& t = targets[i];
         const Matrix& m = *t.matrix;
         const std::size_t begin = (task - inputs[i].first_task) * inputs[i].chunk;
         const std::size_t end = std::min(m.rows, begin + inputs[i].chunk);
         if (m.format == WeightFormat::F32) {
             for (std::size_t r = begin; r < end; ++r) {
-                for (std::size_t k = 0; k < t.n; ++k) t.out[k * m.rows + r] = kernels::dot_f32(m.f32.data() + r * m.cols, t.x + k * m.cols, m.cols);
+                for (std::size_t k = 0; k < t.n; ++k) {
+                    t.out[k * m.rows + r] = kernels::dot_f32(m.f32.data() + r * m.cols, t.x + k * m.cols, m.cols);
+                }
             }
         } else if (t.n == 1) {
             inputs[i].kernels.matvec(m.row(begin), end - begin, m.cols, inputs[i].activations, t.out + begin);
         } else {
-            inputs[i].kernels.matmul(m.row(begin), end - begin, m.cols, inputs[i].activations, t.n, t.out + begin, m.rows);
+            inputs[i].kernels.matmul(m.row(begin), end - begin, m.cols, inputs[i].activations, t.n, t.out + begin,
+                                     m.rows);
         }
     });
 }
@@ -532,11 +628,14 @@ void Session::forward_moe(std::size_t l, std::size_t n) {
             kernels::softmax_f32(probs);
             std::vector<std::uint32_t> index(experts);
             std::iota(index.begin(), index.end(), 0u);
-            std::partial_sort(index.begin(), index.begin() + static_cast<std::ptrdiff_t>(used), index.end(), [&](std::uint32_t a, std::uint32_t b) {
-                return probs[a] > probs[b] || (probs[a] == probs[b] && a < b);
-            });
+            std::partial_sort(index.begin(), index.begin() + static_cast<std::ptrdiff_t>(used), index.end(),
+                              [&](std::uint32_t a, std::uint32_t b) {
+                                  return probs[a] > probs[b] || (probs[a] == probs[b] && a < b);
+                              });
             float sum = 0.0f;
-            for (std::size_t k = 0; k < used; ++k) sum += probs[index[k]];
+            for (std::size_t k = 0; k < used; ++k) {
+                sum += probs[index[k]];
+            }
             sum = std::max(sum, 6.103515625e-5f);  // llama.cpp's clamp (the smallest normal half)
             for (std::size_t k = 0; k < used; ++k) {
                 choice[t * used + k] = index[k];
@@ -547,7 +646,9 @@ void Session::forward_moe(std::size_t l, std::size_t n) {
 
     // Assignments grouped by expert, their input rows gathered.
     std::vector<std::uint32_t> count(experts + 1, 0);
-    for (const std::uint32_t e : choice) ++count[e + 1];
+    for (const std::uint32_t e : choice) {
+        ++count[e + 1];
+    }
     std::partial_sum(count.begin(), count.end(), count.begin());  // count[e]: the first assignment of expert e
     std::vector<std::uint32_t> slot(n * used), fill(count.begin(), count.end() - 1);
     for (std::size_t a = 0; a < n * used; ++a) {
@@ -564,19 +665,25 @@ void Session::forward_moe(std::size_t l, std::size_t n) {
     targets.reserve(2 * n * used);
     for (std::size_t e = 0; e < experts; ++e) {
         const std::size_t first = count[e], rows = count[e + 1] - count[e];
-        if (rows == 0) continue;
+        if (rows == 0) {
+            continue;
+        }
         targets.push_back({&layer.gate_exps[e], moe_x_.data() + first * embd, rows, moe_gate_.data() + first * ff});
         targets.push_back({&layer.up_exps[e], moe_x_.data() + first * embd, rows, moe_up_.data() + first * ff});
     }
     multiply_grouped(targets);
     {
         const Timed timed(profile_.activation);
-        pool_.run(n * used, [&](std::size_t pos) { kernels::silu_mul_f32(moe_gate_.data() + pos * ff, moe_up_.data() + pos * ff, ff); });
+        pool_.run(n * used, [&](std::size_t pos) {
+            kernels::silu_mul_f32(moe_gate_.data() + pos * ff, moe_up_.data() + pos * ff, ff);
+        });
     }
     targets.clear();
     for (std::size_t e = 0; e < experts; ++e) {
         const std::size_t first = count[e], rows = count[e + 1] - count[e];
-        if (rows == 0) continue;
+        if (rows == 0) {
+            continue;
+        }
         targets.push_back({&layer.down_exps[e], moe_gate_.data() + first * ff, rows, moe_out_.data() + first * embd});
     }
     multiply_grouped(targets);
@@ -604,7 +711,9 @@ void Session::forward_moe(std::size_t l, std::size_t n) {
             const std::uint32_t pos = slot[t * used + k];
             kernels::axpy_f32(moe_weight_[pos], moe_out_.data() + pos * embd, routed.data(), embd);
         }
-        for (std::size_t i = 0; i < embd; ++i) out[i] = routed[i] + out[i] * scale;
+        for (std::size_t i = 0; i < embd; ++i) {
+            out[i] = routed[i] + out[i] * scale;
+        }
     });
 }
 
@@ -636,11 +745,14 @@ void Session::forward_ngram(std::size_t l, std::size_t n) {
             }
             for (std::size_t g = 2; g <= size; ++g) {
                 std::uint64_t mixed = context[0] * c.ngram_multipliers[0];
-                for (std::size_t j = 1; j < g; ++j) mixed ^= context[j] * c.ngram_multipliers[j];
+                for (std::size_t j = 1; j < g; ++j) {
+                    mixed ^= context[j] * c.ngram_multipliers[j];
+                }
                 for (std::size_t q = 0; q < per_gram; ++q) {
                     const std::size_t h = (g - 2) * per_gram + q;
                     const std::size_t row = static_cast<std::size_t>(mixed % c.ngram_vocab[h] + c.ngram_offsets[h]);
-                    dequantize_iq4_nl(reinterpret_cast<const BlockQ4_0*>(model_.ngram_row(row)), ngram_emb_.data() + t * embd + h * dim, dim);
+                    dequantize_iq4_nl(reinterpret_cast<const BlockQ4_0*>(model_.ngram_row(row)),
+                                      ngram_emb_.data() + t * embd + h * dim, dim);
                 }
             }
         });
@@ -656,18 +768,25 @@ void Session::forward_ngram(std::size_t l, std::size_t n) {
         pool_.run(n, [&](std::size_t t) {
             std::vector<float> key(embd), query(embd);
             for (std::size_t s = 0; s < streams; ++s) {
-                rms_norm({ngram_key_.data() + t * residual + s * embd, embd}, layer.ngram_norm_key.subspan(s * embd, embd), c.rms_epsilon, key);
-                rms_norm({hidden_.data() + t * residual + s * embd, embd}, layer.ngram_norm_query.subspan(s * embd, embd), c.rms_epsilon, query);
+                rms_norm({ngram_key_.data() + t * residual + s * embd, embd},
+                         layer.ngram_norm_key.subspan(s * embd, embd), c.rms_epsilon, key);
+                rms_norm({hidden_.data() + t * residual + s * embd, embd},
+                         layer.ngram_norm_query.subspan(s * embd, embd), c.rms_epsilon, query);
                 float dot = 0.0f;
-                for (std::size_t i = 0; i < embd; ++i) dot += key[i] * query[i];
+                for (std::size_t i = 0; i < embd; ++i) {
+                    dot += key[i] * query[i];
+                }
                 dot *= inv_sqrt;
                 const float magnitude = std::sqrt(std::max(std::fabs(dot), 1e-6f));
                 const float sign = dot > 0.0f ? 1.0f : dot < 0.0f ? -1.0f : 0.0f;
                 const float gate = sigmoid(sign * magnitude);
                 float* gated = ngram_gated_.data() + t * residual + s * embd;
                 const float* value = ngram_value_.data() + t * embd;
-                for (std::size_t i = 0; i < embd; ++i) gated[i] = value[i] * gate;
-                rms_norm({gated, embd}, layer.ngram_norm_conv.subspan(s * embd, embd), c.rms_epsilon, {hc_xn_.data() + t * residual + s * embd, embd});
+                for (std::size_t i = 0; i < embd; ++i) {
+                    gated[i] = value[i] * gate;
+                }
+                rms_norm({gated, embd}, layer.ngram_norm_conv.subspan(s * embd, embd), c.rms_epsilon,
+                         {hc_xn_.data() + t * residual + s * embd, embd});
             }
         });
     }
@@ -676,7 +795,9 @@ void Session::forward_ngram(std::size_t l, std::size_t n) {
     // zeros before the sequence start).
     const std::size_t taps = c.ngram_conv, spacing = size, history = (taps - 1) * spacing;
     auto input_row = [&](std::ptrdiff_t o) -> const float* {
-        if (o >= 0) return hc_xn_.data() + static_cast<std::size_t>(o) * residual;
+        if (o >= 0) {
+            return hc_xn_.data() + static_cast<std::size_t>(o) * residual;
+        }
         return ngram_ring_.data() + static_cast<std::size_t>(o + static_cast<std::ptrdiff_t>(history)) * residual;
     };
     {
@@ -686,10 +807,15 @@ void Session::forward_ngram(std::size_t l, std::size_t n) {
             const float* gated = ngram_gated_.data() + t * residual;
             std::vector<float> conv(residual, 0.0f);
             for (std::size_t k = 0; k < taps; ++k) {
-                const float* in = input_row(static_cast<std::ptrdiff_t>(t) - static_cast<std::ptrdiff_t>((taps - 1 - k) * spacing));
-                for (std::size_t ch = 0; ch < residual; ++ch) conv[ch] += layer.ngram_conv[ch * taps + k] * in[ch];
+                const float* in = input_row(static_cast<std::ptrdiff_t>(t) -
+                                            static_cast<std::ptrdiff_t>((taps - 1 - k) * spacing));
+                for (std::size_t ch = 0; ch < residual; ++ch) {
+                    conv[ch] += layer.ngram_conv[ch * taps + k] * in[ch];
+                }
             }
-            for (std::size_t ch = 0; ch < residual; ++ch) h[ch] += gated[ch] + conv[ch] / (1.0f + std::exp(-conv[ch]));
+            for (std::size_t ch = 0; ch < residual; ++ch) {
+                h[ch] += gated[ch] + conv[ch] / (1.0f + std::exp(-conv[ch]));
+            }
         });
     }
     // The ring as it is before the batch's last token (the snapshot rollback
@@ -697,7 +823,8 @@ void Session::forward_ngram(std::size_t l, std::size_t n) {
     auto ring_ending = [&](std::ptrdiff_t end, std::vector<float>& out) {
         std::vector<float> rows(history * residual);
         for (std::size_t i = 0; i < history; ++i) {
-            std::copy_n(input_row(end - static_cast<std::ptrdiff_t>(history) + static_cast<std::ptrdiff_t>(i)), residual, rows.data() + i * residual);
+            std::copy_n(input_row(end - static_cast<std::ptrdiff_t>(history) + static_cast<std::ptrdiff_t>(i)),
+                        residual, rows.data() + i * residual);
         }
         out.swap(rows);
     };
@@ -713,7 +840,8 @@ void Session::forward_ngram(std::size_t l, std::size_t n) {
 void Session::qsa_select(std::size_t l, std::size_t n) {
     const ModelConfig& c = model_.config();
     const Model::Layer& layer = model_.layers()[l];
-    const std::size_t dim = c.indexer_dim, heads = c.indexer_heads, block = c.qsa_block, budget = c.qsa_budget / c.qsa_block;
+    const std::size_t dim = c.indexer_dim, heads = c.indexer_heads, block = c.qsa_block,
+                      budget = c.qsa_budget / c.qsa_block;
     const std::size_t rope_dim = c.rope_dim_of();
     std::vector<float>& raw = index_raw_[l];
     std::vector<float>& pooled = index_pooled_[l];
@@ -722,28 +850,36 @@ void Session::qsa_select(std::size_t l, std::size_t n) {
         pooled.resize((max_context_ / block + 1) * dim);
     }
     {
-        const Target targets[2] = {{&layer.index_k, raw.data() + position_ * dim}, {&layer.index_q, index_query_.data()}};
+        const Target targets[2] = {{&layer.index_k, raw.data() + position_ * dim},
+                                   {&layer.index_q, index_query_.data()}};
         multiply(targets, normed_.data(), n);
     }
     const Timed timed(profile_.attention);
-    const std::size_t first_block = position_ / block;  // blocks before it were completed (and pooled) by earlier batches
-    const std::size_t end_block = (position_ + n) / block;            // complete after this batch
+    const std::size_t first_block =
+            position_ / block;  // blocks before it were completed (and pooled) by earlier batches
+    const std::size_t end_block = (position_ + n) / block;  // complete after this batch
     pool_.run(end_block > first_block ? end_block - first_block : 0, [&](std::size_t i) {
         const std::size_t b = first_block + i;
         float* k = pooled.data() + b * dim;
         std::fill_n(k, dim, 0.0f);
         for (std::size_t m = 0; m < block; ++m) {
             const float* r = raw.data() + (b * block + m) * dim;
-            for (std::size_t j = 0; j < dim; ++j) k[j] += r[j];
+            for (std::size_t j = 0; j < dim; ++j) {
+                k[j] += r[j];
+            }
         }
-        for (std::size_t j = 0; j < dim; ++j) k[j] *= 1.0f / static_cast<float>(block);
+        for (std::size_t j = 0; j < dim; ++j) {
+            k[j] *= 1.0f / static_cast<float>(block);
+        }
         rms_norm({k, dim}, layer.index_k_norm, c.rms_epsilon, {k, dim});
         float rope[512];
         rope_at(b * block, rope_dim, c.rope_base, rope);
         apply_rope({k, dim}, {rope, rope_dim}, true);
     });
     qsa_sparse_ = end_block > budget;
-    if (!qsa_sparse_) return;
+    if (!qsa_sparse_) {
+        return;
+    }
     // Queries: per head normalised and rotated to the token's position.
     qsa_keep_.assign(n * end_block, 0);
     const float scale = 1.0f / std::sqrt(static_cast<float>(dim));
@@ -763,14 +899,20 @@ void Session::qsa_select(std::size_t l, std::size_t n) {
         std::vector<float> score(visible_blocks);
         for (std::size_t b = 0; b < visible_blocks; ++b) {
             float s = 0.0f;
-            for (std::size_t h = 0; h < heads; ++h) s += std::max(kernels::dot_f32(q + h * dim, pooled.data() + b * dim, dim), 0.0f);
+            for (std::size_t h = 0; h < heads; ++h) {
+                s += std::max(kernels::dot_f32(q + h * dim, pooled.data() + b * dim, dim), 0.0f);
+            }
             score[b] = s * scale;
         }
         std::vector<std::uint32_t> order(visible_blocks);
         std::iota(order.begin(), order.end(), 0u);
         std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(budget), order.end(),
-                         [&](std::uint32_t a, std::uint32_t b) { return score[a] > score[b] || (score[a] == score[b] && a < b); });
-        for (std::size_t i = 0; i < budget; ++i) keep[order[i]] = 1;
+                         [&](std::uint32_t a, std::uint32_t b) {
+                             return score[a] > score[b] || (score[a] == score[b] && a < b);
+                         });
+        for (std::size_t i = 0; i < budget; ++i) {
+            keep[order[i]] = 1;
+        }
     });
 }
 
@@ -778,23 +920,31 @@ void Session::eval_batch_qwen4(std::span<const Token> tokens, bool all_logits) {
     const ModelConfig& c = model_.config();
     const std::size_t n = tokens.size();
     const std::size_t embd = c.embedding_dim, residual = c.residual_dim(), streams = c.hc_count;
-    for (std::size_t t = 0; t < n; ++t) history_[position_ + t] = tokens[t];
+    for (std::size_t t = 0; t < n; ++t) {
+        history_[position_ + t] = tokens[t];
+    }
 
     // RoPE angles for the batch (the rotated part of a head), as eval_batch builds them.
     const std::size_t rope_dim = c.rope_dim_of();
-    for (std::size_t t = 0; t < n; ++t) rope_at(position_ + t, rope_dim, c.rope_base, rope_.data() + t * rope_dim);
+    for (std::size_t t = 0; t < n; ++t) {
+        rope_at(position_ + t, rope_dim, c.rope_base, rope_.data() + t * rope_dim);
+    }
     scores_.resize(n * c.head_count * (position_ + n));
 
     // The residual starts as copies of the embedding in every stream.
     pool_.run(n, [&](std::size_t t) {
         float* h = hidden_.data() + t * residual;
         embedding_row(model_.token_embedding(), static_cast<std::size_t>(tokens[t]), {h, embd});
-        for (std::size_t s = 1; s < streams; ++s) std::copy_n(h, embd, h + s * embd);
+        for (std::size_t s = 1; s < streams; ++s) {
+            std::copy_n(h, embd, h + s * embd);
+        }
     });
 
     for (std::size_t l = 0; l < c.layer_count; ++l) {
         const Model::Layer& layer = model_.layers()[l];
-        if (c.has_ngram() && l == c.ngram_layer) forward_ngram(l, n);
+        if (c.has_ngram() && l == c.ngram_layer) {
+            forward_ngram(l, n);
+        }
         hc_mix(layer.hc_attn, n);
         if (c.layer_is_recurrent(l)) {
             forward_recurrent(l, n);
@@ -808,8 +958,11 @@ void Session::eval_batch_qwen4(std::span<const Token> tokens, bool all_logits) {
         if (std::getenv("BRISK_CPU_DEBUG") != nullptr) {  // the last token's residual (stream 0) after each layer
             const float* h = hidden_.data() + (n - 1) * residual;
             double sum = 0.0;
-            for (std::size_t i = 0; i < residual; ++i) sum += std::fabs(h[i]);
-            std::fprintf(stderr, "layer %zu pos %zu: mean|h| %.6f  h[0..3] %.5f %.5f %.5f %.5f\n", l, position_ + n - 1, sum / residual, h[0], h[1], h[2], h[3]);
+            for (std::size_t i = 0; i < residual; ++i) {
+                sum += std::fabs(h[i]);
+            }
+            std::fprintf(stderr, "layer %zu pos %zu: mean|h| %.6f  h[0..3] %.5f %.5f %.5f %.5f\n", l, position_ + n - 1,
+                         sum / residual, h[0], h[1], h[2], h[3]);
         }
     }
 

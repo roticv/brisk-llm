@@ -45,10 +45,15 @@ CpuFeatures detect() {
 // testing the other kernel paths on a machine that has them all.
 CpuFeatures apply_override(CpuFeatures f) {
     const char* wanted = std::getenv("BRISK_KERNELS");
-    if (wanted == nullptr) return f;
+    if (wanted == nullptr) {
+        return f;
+    }
     const std::string_view level(wanted);
-    if (level == "generic" || level == "neon") f.dotprod = f.i8mm = false;
-    else if (level == "dotprod") f.i8mm = false;
+    if (level == "generic" || level == "neon") {
+        f.dotprod = f.i8mm = false;
+    } else if (level == "dotprod") {
+        f.i8mm = false;
+    }
     return f;
 }
 

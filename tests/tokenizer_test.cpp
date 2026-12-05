@@ -24,7 +24,9 @@ void expect(std::string_view text, brisk::PreTokenizer pre, const std::vector<st
     const std::vector<std::string_view> got = brisk::pretokenize(text, pre);
     if (got != expected) {
         std::fprintf(stderr, "pretokenize(%s) gave:", std::string(text).c_str());
-        for (const auto w : got) std::fprintf(stderr, " [%s]", std::string(w).c_str());
+        for (const auto w : got) {
+            std::fprintf(stderr, " [%s]", std::string(w).c_str());
+        }
         std::fprintf(stderr, "\n");
         std::exit(1);
     }
@@ -47,7 +49,7 @@ int main() {
     expect("x = 3.14 + 2000", llama, {"x", " =", " ", "3", ".", "14", " +", " ", "200", "0"});
     expect("naïve café", qwen, {"naïve", " café"});
     expect("你好,世界", qwen, {"你好", ",世界"});  // punctuation may prefix a run of letters
-    expect("a b", qwen, {"a", " b"});  // no-break space is whitespace, so it prefixes the letters
+    expect("a b", qwen, {"a", " b"});              // no-break space is whitespace, so it prefixes the letters
     expect("", qwen, {});
 
     std::printf("tokenizer_test: ok\n");

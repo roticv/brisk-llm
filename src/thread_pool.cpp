@@ -28,14 +28,18 @@ constexpr std::uint64_t kTaskMask = (1ull << kTaskBits) - 1;
 constexpr std::size_t kMaxTasks = kTaskMask - 1024;  // claims may run a little past the count
 
 inline std::uint64_t claim_generation(std::uint64_t claim) { return claim >> (kIndexBits + kTaskBits); }
-inline std::size_t claim_tasks(std::uint64_t claim) { return static_cast<std::size_t>((claim >> kIndexBits) & kTaskMask); }
+inline std::size_t claim_tasks(std::uint64_t claim) {
+    return static_cast<std::size_t>((claim >> kIndexBits) & kTaskMask);
+}
 inline std::size_t claim_index(std::uint64_t claim) { return static_cast<std::size_t>(claim & kIndexMask); }
 
 }  // namespace
 
 ThreadPool::ThreadPool(std::size_t threads) {
     raise_thread_priority();  // the caller works too
-    for (std::size_t i = 1; i < threads; ++i) workers_.emplace_back([this] { worker_loop(); });
+    for (std::size_t i = 1; i < threads; ++i) {
+        workers_.emplace_back([this] { worker_loop(); });
+    }
 }
 
 ThreadPool::~ThreadPool() {
@@ -45,13 +49,19 @@ ThreadPool::~ThreadPool() {
         generation_.fetch_add(1, std::memory_order_release);
     }
     wake_.notify_all();
-    for (std::thread& worker : workers_) worker.join();
+    for (std::thread& worker : workers_) {
+        worker.join();
+    }
 }
 
 void ThreadPool::run(std::size_t tasks, const std::function<void(std::size_t)>& fn) {
-    if (tasks == 0) return;
+    if (tasks == 0) {
+        return;
+    }
     if (workers_.empty() || tasks == 1) {
-        for (std::size_t i = 0; i < tasks; ++i) fn(i);
+        for (std::size_t i = 0; i < tasks; ++i) {
+            fn(i);
+        }
         return;
     }
 
@@ -59,7 +69,9 @@ void ThreadPool::run(std::size_t tasks, const std::function<void(std::size_t)>& 
     // generation and task count, so a worker that is late to notice a new run
     // can never pair a task index with the wrong function.
     if (tasks > kMaxTasks) {
-        for (std::size_t i = 0; i < tasks; ++i) fn(i);
+        for (std::size_t i = 0; i < tasks; ++i) {
+            fn(i);
+        }
         return;
     }
     fn_ = &fn;
@@ -76,7 +88,8 @@ void ThreadPool::run(std::size_t tasks, const std::function<void(std::size_t)>& 
     work(generation);
     // Wait for the tasks, not for every worker: a slow core that never got
     // a task does not hold up the run.
-    while (completed_.load(std::memory_order_acquire) < tasks) {}
+    while (completed_.load(std::memory_order_acquire) < tasks) {
+    }
     fn_ = nullptr;
 }
 
@@ -92,15 +105,21 @@ void ThreadPool::work(std::uint64_t generation) {
         const std::uint64_t claim = claims_.fetch_add(1, std::memory_order_acq_rel);
         const std::uint64_t claimed_generation = claim_generation(claim);
         if (claimed_generation != generation) {
-            if (done > 0) completed_.fetch_add(done, std::memory_order_release);
+            if (done > 0) {
+                completed_.fetch_add(done, std::memory_order_release);
+            }
             done = 0;
             generation = claimed_generation;
         }
-        if (claim_index(claim) >= claim_tasks(claim)) break;
+        if (claim_index(claim) >= claim_tasks(claim)) {
+            break;
+        }
         (*fn_)(claim_index(claim));
         ++done;
     }
-    if (done > 0) completed_.fetch_add(done, std::memory_order_release);
+    if (done > 0) {
+        completed_.fetch_add(done, std::memory_order_release);
+    }
 }
 
 void ThreadPool::worker_loop() {
@@ -118,7 +137,9 @@ void ThreadPool::worker_loop() {
             generation = generation_.load(std::memory_order_acquire);
         }
         seen = generation;
-        if (stop_.load()) return;
+        if (stop_.load()) {
+            return;
+        }
         work(generation);
     }
 }

@@ -10,11 +10,11 @@
 namespace brisk {
 
 struct CatalogEntry {
-    std::string_view name;   // what `brisk pull` takes
-    std::string_view file;   // the file name under models/
-    std::string_view url;    // where it comes from
-    std::uint64_t bytes;     // its size, checked after the download
-    std::string_view note;   // family and what the file is for
+    std::string_view name;  // what `brisk pull` takes
+    std::string_view file;  // the file name under models/
+    std::string_view url;   // where it comes from
+    std::uint64_t bytes;    // its size, checked after the download
+    std::string_view note;  // family and what the file is for
 };
 
 std::span<const CatalogEntry> catalog();

@@ -46,8 +46,11 @@ void print_string(std::string_view s) {
     const std::string_view shown = s.substr(0, kStringPreview);
     std::printf("\"");
     for (const char c : shown) {
-        if (c == '\n') std::printf("\\n");
-        else std::putchar(c);
+        if (c == '\n') {
+            std::printf("\\n");
+        } else {
+            std::putchar(c);
+        }
     }
     std::printf("\"%s", s.size() > shown.size() ? "..." : "");
 }
@@ -55,13 +58,17 @@ void print_string(std::string_view s) {
 void print_array(const GgufArray& array) {
     std::printf("[%s x %llu]", std::string(to_string(array.elem_type)).c_str(),
                 static_cast<unsigned long long>(array.count));
-    if (array.elem_type != GgufType::String) return;
+    if (array.elem_type != GgufType::String) {
+        return;
+    }
     const auto items = array.strings();
     for (std::size_t i = 0; i < items.size() && i < kArrayPreview; ++i) {
         std::printf(" ");
         print_string(items[i]);
     }
-    if (items.size() > kArrayPreview) std::printf(" ...");
+    if (items.size() > kArrayPreview) {
+        std::printf(" ...");
+    }
 }
 
 struct ValuePrinter {
@@ -104,14 +111,20 @@ int cmd_info(const std::string& path, bool list_tensors) {
         total.tensors += 1;
         total.elements += t.n_elements();
         total.bytes += t.data.size();
-        if (!list_tensors) continue;
+        if (!list_tensors) {
+            continue;
+        }
 
         std::string shape;
-        for (const std::uint64_t d : t.dims) shape += (shape.empty() ? "" : " x ") + std::to_string(d);
+        for (const std::uint64_t d : t.dims) {
+            shape += (shape.empty() ? "" : " x ") + std::to_string(d);
+        }
         std::printf("%-44.*s %-6s %-18s %10.2f MB\n", static_cast<int>(t.name.size()), t.name.data(),
                     std::string(to_string(t.type)).c_str(), shape.c_str(), static_cast<double>(t.data.size()) / 1e6);
     }
-    if (list_tensors) std::printf("\n");
+    if (list_tensors) {
+        std::printf("\n");
+    }
 
     for (const auto& [type, total] : totals) {
         std::printf("%-6s %4zu tensors %8.1f M weights %9.1f MB\n", std::string(type).c_str(), total.tensors,
@@ -121,7 +134,9 @@ int cmd_info(const std::string& path, bool list_tensors) {
 }
 
 void print_ids(const std::vector<brisk::Token>& ids) {
-    for (std::size_t i = 0; i < ids.size(); ++i) std::printf(i ? " %d" : "%d", ids[i]);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        std::printf(i ? " %d" : "%d", ids[i]);
+    }
     std::printf("\n");
 }
 
@@ -145,7 +160,9 @@ int cmd_tokenize(const std::string& model_path, bool parse_special, const std::s
         std::uint32_t len = 0;
         std::memcpy(&len, bytes.data() + pos, 4);
         pos += 4;
-        if (len > bytes.size() - pos) throw std::runtime_error("truncated strings file");
+        if (len > bytes.size() - pos) {
+            throw std::runtime_error("truncated strings file");
+        }
         print_ids(tokenizer.encode({reinterpret_cast<const char*>(bytes.data()) + pos, len}, parse_special));
         pos += len;
     }
@@ -156,12 +173,12 @@ struct GenerateOptions {
     std::string model_path;
     std::string prompt;
     std::size_t max_tokens = 128;
-    bool chat = false;         // wrap the prompt as a single user turn
-    bool think = true;         // with chat: let the model reason before answering
+    bool chat = false;             // wrap the prompt as a single user turn
+    bool think = true;             // with chat: let the model reason before answering
     bool think_requested = false;  // --think: ask for it where the template's default is off (Gemma 4)
-    bool print_ids = false;    // print token ids instead of text
-    bool stop_at_end = true;   // stop when the model ends its turn
-    std::string logits_path;   // if set, the logits after the prompt are written here
+    bool print_ids = false;        // print token ids instead of text
+    bool stop_at_end = true;       // stop when the model ends its turn
+    std::string logits_path;       // if set, the logits after the prompt are written here
     std::size_t threads = std::thread::hardware_concurrency();
     bool gpu = false;              // run the model on the Metal GPU
     bool warmup = false;           // evaluate the prompt once untimed before the timed run
@@ -188,18 +205,27 @@ int cmd_generate(const GenerateOptions& options) {
         text = brisk::render_chat(file, {brisk::ChatMessage{"user", options.prompt}}, chat_options);
     }
     std::vector<brisk::Token> prompt = tokenizer.encode(text);
-    if (tokenizer.bos() >= 0) prompt.insert(prompt.begin(), tokenizer.bos());
-    if (prompt.empty()) throw std::runtime_error("the prompt is empty");
+    if (tokenizer.bos() >= 0) {
+        prompt.insert(prompt.begin(), tokenizer.bos());
+    }
+    if (prompt.empty()) {
+        throw std::runtime_error("the prompt is empty");
+    }
     const brisk::ModelConfig config = brisk::Model::parse_config(file);
     if (prompt.size() + options.max_tokens > config.context_length) {
         throw std::runtime_error("prompt plus generated tokens exceed the model's context length");
     }
-    if (options.print_ids) print_ids(prompt);
+    if (options.print_ids) {
+        print_ids(prompt);
+    }
 
     // Room for the prompt, the answer, and a round of speculative guesses.
     const std::size_t max_context = prompt.size() + options.max_tokens + options.draft_tokens + 1;
-    if (options.gpu && config.architecture == brisk::Architecture::Qwen4) throw std::runtime_error("Qwen4 runs on the CPU only so far (no --gpu)");
-    brisk::check_memory(brisk::estimate_memory(file, config, /*repack=*/!options.gpu, max_context), max_context, "generate");
+    if (options.gpu && config.architecture == brisk::Architecture::Qwen4) {
+        throw std::runtime_error("Qwen4 runs on the CPU only so far (no --gpu)");
+    }
+    brisk::check_memory(brisk::estimate_memory(file, config, /*repack=*/!options.gpu, max_context), max_context,
+                        "generate");
     const brisk::Model model(file, /*repack=*/!options.gpu);
     const double load_seconds = seconds_since(load_start);
     std::unique_ptr<brisk::Engine> engine;
@@ -226,7 +252,9 @@ int cmd_generate(const GenerateOptions& options) {
     if (!options.logits_path.empty()) {
         std::ofstream out(options.logits_path, std::ios::binary);
         out.write(reinterpret_cast<const char*>(logits.data()), static_cast<std::streamsize>(logits.size_bytes()));
-        if (!out) throw std::runtime_error("cannot write '" + options.logits_path + "'");
+        if (!out) {
+            throw std::runtime_error("cannot write '" + options.logits_path + "'");
+        }
     }
 
     brisk::Sampler sampler(options.sampler);
@@ -235,7 +263,9 @@ int cmd_generate(const GenerateOptions& options) {
 
     if (!options.draft.empty()) {
         // Speculative decoding reproduces greedy output exactly, so it only applies there.
-        if (options.sampler.temperature > 0.0f) throw std::runtime_error("--draft requires greedy sampling (--temp 0)");
+        if (options.sampler.temperature > 0.0f) {
+            throw std::runtime_error("--draft requires greedy sampling (--temp 0)");
+        }
         std::unique_ptr<brisk::ModelFiles> draft_files;
         std::unique_ptr<brisk::Model> draft_model;
         std::unique_ptr<brisk::Drafter> drafter;
@@ -258,7 +288,8 @@ int cmd_generate(const GenerateOptions& options) {
         bool done = false;
         while (!done && generated.size() < options.max_tokens) {
             for (const brisk::Token next : speculator.step()) {
-                if ((options.stop_at_end && tokenizer.is_end_of_generation(next)) || generated.size() >= options.max_tokens) {
+                if ((options.stop_at_end && tokenizer.is_end_of_generation(next)) ||
+                    generated.size() >= options.max_tokens) {
                     done = true;
                     break;
                 }
@@ -271,23 +302,28 @@ int cmd_generate(const GenerateOptions& options) {
             }
         }
         const double generate_seconds = seconds_since(generate_start);
-        if (options.print_ids) print_ids(generated);
-        else std::printf("\n");
+        if (options.print_ids) {
+            print_ids(generated);
+        } else {
+            std::printf("\n");
+        }
         std::fflush(stdout);
         const brisk::SpeculativeStats& st = speculator.stats();
         std::fprintf(stderr,
                      "load %.2f s | prompt %zu tokens, %.1f tokens/s | generation %zu tokens, %.1f tokens/s | "
                      "%zu drafted rounds + %zu plain, %zu of %zu guesses accepted | %zu threads, %.*s kernels\n",
                      load_seconds, prompt.size(), static_cast<double>(prompt.size()) / prompt_seconds, generated.size(),
-                     static_cast<double>(generated.size()) / generate_seconds, st.rounds, st.plain, st.accepted, st.drafted,
-                     options.threads, static_cast<int>(brisk::kernels::kernel_set_name().size()),
+                     static_cast<double>(generated.size()) / generate_seconds, st.rounds, st.plain, st.accepted,
+                     st.drafted, options.threads, static_cast<int>(brisk::kernels::kernel_set_name().size()),
                      brisk::kernels::kernel_set_name().data());
         return 0;
     }
 
     while (generated.size() < options.max_tokens) {
         const brisk::Token next = sampler.sample(logits);
-        if (options.stop_at_end && tokenizer.is_end_of_generation(next)) break;
+        if (options.stop_at_end && tokenizer.is_end_of_generation(next)) {
+            break;
+        }
         generated.push_back(next);
         if (!options.print_ids && !tokenizer.is_control(next)) {
             const std::string_view piece = tokenizer.piece(next);
@@ -295,24 +331,33 @@ int cmd_generate(const GenerateOptions& options) {
             std::fflush(stdout);
         }
         // The logits after the final token are never used, so skip computing them.
-        if (generated.size() < options.max_tokens) logits = session.eval(next);
+        if (generated.size() < options.max_tokens) {
+            logits = session.eval(next);
+        }
     }
     const double generate_seconds = seconds_since(generate_start);
 
-    if (const auto* cpu = dynamic_cast<brisk::Session*>(engine.get()); cpu != nullptr && std::getenv("BRISK_PROFILE") != nullptr) {
+    if (const auto* cpu = dynamic_cast<brisk::Session*>(engine.get());
+        cpu != nullptr && std::getenv("BRISK_PROFILE") != nullptr) {
         const brisk::Session::Profile& p = cpu->profile();
-        std::fprintf(stderr, "profile: matmul %.2f s | quantize %.2f s | attention %.2f s | norm+rope %.2f s | activation %.2f s\n",
-                     p.matmul - p.quantize, p.quantize, p.attention, p.norm_rope, p.activation);
+        std::fprintf(
+                stderr,
+                "profile: matmul %.2f s | quantize %.2f s | attention %.2f s | norm+rope %.2f s | activation %.2f s\n",
+                p.matmul - p.quantize, p.quantize, p.attention, p.norm_rope, p.activation);
     }
 
-    if (options.print_ids) print_ids(generated);
-    else std::printf("\n");
+    if (options.print_ids) {
+        print_ids(generated);
+    } else {
+        std::printf("\n");
+    }
     std::fflush(stdout);
 
     // The last generated token is not evaluated, so one fewer pass was timed.
     const std::size_t timed = generated.empty() ? 0 : generated.size() - (generated.size() == options.max_tokens);
     std::fprintf(stderr,
-                 "load %.2f s | prompt %zu tokens, %.1f tokens/s | generation %zu tokens, %.1f tokens/s | %zu threads, %.*s kernels\n",
+                 "load %.2f s | prompt %zu tokens, %.1f tokens/s | generation %zu tokens, %.1f tokens/s | %zu threads, "
+                 "%.*s kernels\n",
                  load_seconds, prompt.size(), static_cast<double>(prompt.size()) / prompt_seconds, generated.size(),
                  timed > 0 ? static_cast<double>(timed) / generate_seconds : 0.0, options.threads,
                  static_cast<int>(brisk::kernels::kernel_set_name().size()), brisk::kernels::kernel_set_name().data());
@@ -326,11 +371,18 @@ int cmd_perplexity(const std::string& model_path, const std::string& text, std::
     const brisk::GgufFile& file = files.gguf();
     const brisk::Tokenizer tokenizer(file);
     const std::vector<brisk::Token> tokens = tokenizer.encode(text);
-    if (tokens.size() < 2) throw std::runtime_error("the text is too short to score");
+    if (tokens.size() < 2) {
+        throw std::runtime_error("the text is too short to score");
+    }
     const brisk::ModelConfig config = brisk::Model::parse_config(file);
-    if (tokens.size() > config.context_length) throw std::runtime_error("the text exceeds the context length");
-    if (gpu && config.architecture == brisk::Architecture::Qwen4) throw std::runtime_error("Qwen4 runs on the CPU only so far (no --gpu)");
-    brisk::check_memory(brisk::estimate_memory(file, config, /*repack=*/!gpu, tokens.size()), tokens.size(), "perplexity");
+    if (tokens.size() > config.context_length) {
+        throw std::runtime_error("the text exceeds the context length");
+    }
+    if (gpu && config.architecture == brisk::Architecture::Qwen4) {
+        throw std::runtime_error("Qwen4 runs on the CPU only so far (no --gpu)");
+    }
+    brisk::check_memory(brisk::estimate_memory(file, config, /*repack=*/!gpu, tokens.size()), tokens.size(),
+                        "perplexity");
     const brisk::Model model(file, /*repack=*/!gpu);
 
     std::unique_ptr<brisk::Engine> engine;
@@ -352,41 +404,45 @@ int cmd_perplexity(const std::string& model_path, const std::string& text, std::
 }
 
 int usage() {
-    std::fprintf(stderr,
-                 "usage: brisk info [--tensors | --memory [<context>]] <model.gguf>   (--memory: what a session needs)\n"
-                 "       brisk tokenize <model.gguf> [--no-special] (--batch <strings.bin> | <text>)\n"
-                 "       brisk generate <model.gguf> (-p <prompt> | -f <prompt-file>) [options]\n"
-                 "       brisk perplexity <model.gguf> -f <text-file> [-t <threads>] [--gpu]\n"
-                 "       brisk serve <model.gguf> [--host <addr>] [--port <n>] [-t <threads>] [--gpu] [--ctx <tokens>]\n"
-                 "                  [--name <id>] [-v] [--no-prefetch] [--mlock] [--queue <n>]\n"
-                 "                  OpenAI-compatible API (/v1/chat/completions, /v1/models); the weights are paged in at start\n"
-                 "       brisk template <model.gguf> (<role> <content>)...   the rendered chat prompt\n"
-                 "       brisk pull [<name>...] [--dir <dir>]   download a verified model file (no name: list them)\n"
-                 "\n"
-                 "generate options:\n"
-                 "  -n <count>            most tokens to generate (default 128)\n"
-                 "  -t <threads>          CPU threads to use (default: all cores)\n"
-                 "  --gpu                 run on the Metal GPU (Apple silicon; Q4_0 models)\n"
-                 "  --warmup              evaluate the prompt once untimed first (benchmarking)\n"
-                 "  --chat                treat the prompt as a user message\n"
-                 "  --no-think            with --chat, answer without a reasoning block\n"
-                 "  --think               with --chat, ask for one where the template's default is off (Gemma 4)\n"
-                 "  --temp <t>            sampling temperature; 0 always picks the likeliest token (default 0)\n"
-                 "  --top-k <k>           sample from the k likeliest tokens; 0 = all (default 20)\n"
-                 "  --top-p <p>           sample from the smallest set reaching probability p (default 0.95)\n"
-                 "  --seed <n>            random seed (default 0)\n"
-                 "  --ids                 print token ids (prompt line, then generated line) instead of text\n"
-                 "  --no-stop             keep generating past the end-of-turn token\n"
-                 "  --dump-logits <file>  write the float32 logits that follow the prompt\n"
-                 "  --draft <model|lookup> speculative decoding: guess with a smaller model, or by\n"
-                 "                        looking up repeats in the text (greedy sampling only)\n"
-                 "  --draft-tokens <k>    guesses per round (default 5)\n");
+    std::fprintf(
+            stderr,
+            "usage: brisk info [--tensors | --memory [<context>]] <model.gguf>   (--memory: what a session needs)\n"
+            "       brisk tokenize <model.gguf> [--no-special] (--batch <strings.bin> | <text>)\n"
+            "       brisk generate <model.gguf> (-p <prompt> | -f <prompt-file>) [options]\n"
+            "       brisk perplexity <model.gguf> -f <text-file> [-t <threads>] [--gpu]\n"
+            "       brisk serve <model.gguf> [--host <addr>] [--port <n>] [-t <threads>] [--gpu] [--ctx <tokens>]\n"
+            "                  [--name <id>] [-v] [--no-prefetch] [--mlock] [--queue <n>]\n"
+            "                  OpenAI-compatible API (/v1/chat/completions, /v1/models); the weights are paged in at "
+            "start\n"
+            "       brisk template <model.gguf> (<role> <content>)...   the rendered chat prompt\n"
+            "       brisk pull [<name>...] [--dir <dir>]   download a verified model file (no name: list them)\n"
+            "\n"
+            "generate options:\n"
+            "  -n <count>            most tokens to generate (default 128)\n"
+            "  -t <threads>          CPU threads to use (default: all cores)\n"
+            "  --gpu                 run on the Metal GPU (Apple silicon; Q4_0 models)\n"
+            "  --warmup              evaluate the prompt once untimed first (benchmarking)\n"
+            "  --chat                treat the prompt as a user message\n"
+            "  --no-think            with --chat, answer without a reasoning block\n"
+            "  --think               with --chat, ask for one where the template's default is off (Gemma 4)\n"
+            "  --temp <t>            sampling temperature; 0 always picks the likeliest token (default 0)\n"
+            "  --top-k <k>           sample from the k likeliest tokens; 0 = all (default 20)\n"
+            "  --top-p <p>           sample from the smallest set reaching probability p (default 0.95)\n"
+            "  --seed <n>            random seed (default 0)\n"
+            "  --ids                 print token ids (prompt line, then generated line) instead of text\n"
+            "  --no-stop             keep generating past the end-of-turn token\n"
+            "  --dump-logits <file>  write the float32 logits that follow the prompt\n"
+            "  --draft <model|lookup> speculative decoding: guess with a smaller model, or by\n"
+            "                        looking up repeats in the text (greedy sampling only)\n"
+            "  --draft-tokens <k>    guesses per round (default 5)\n");
     return 2;
 }
 
 std::string read_text_file(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot open '" + path + "'");
+    if (!in) {
+        throw std::runtime_error("cannot open '" + path + "'");
+    }
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
@@ -398,12 +454,18 @@ T parse_number(const std::string& flag, const std::string& value) {
         if constexpr (std::is_floating_point_v<T>) {
             out = static_cast<T>(std::stod(value, &used));
         } else {
-            if (!value.empty() && value[0] == '-') throw std::invalid_argument("negative");
+            if (!value.empty() && value[0] == '-') {
+                throw std::invalid_argument("negative");
+            }
             const unsigned long long parsed = std::stoull(value, &used);
             out = static_cast<T>(parsed);
-            if (static_cast<unsigned long long>(out) != parsed) throw std::out_of_range("too large");
+            if (static_cast<unsigned long long>(out) != parsed) {
+                throw std::out_of_range("too large");
+            }
         }
-        if (used != value.size()) throw std::invalid_argument("trailing characters");
+        if (used != value.size()) {
+            throw std::invalid_argument("trailing characters");
+        }
         return out;
     } catch (const std::logic_error&) {
         throw std::runtime_error("invalid value '" + value + "' for " + flag);
@@ -411,7 +473,9 @@ T parse_number(const std::string& flag, const std::string& value) {
 }
 
 int run(const std::vector<std::string>& args) {
-    if (args.empty()) return usage();
+    if (args.empty()) {
+        return usage();
+    }
     const std::string& command = args[0];
 
     if (command == "info") {
@@ -419,18 +483,23 @@ int run(const std::vector<std::string>& args) {
         const bool memory = args.size() > 1 && args[1] == "--memory";
         if (memory) {
             // brisk info --memory <model> [<context>]: what a session needs, CPU and GPU, against what is free.
-            if (args.size() < 3 || args.size() > 4) return usage();
+            if (args.size() < 3 || args.size() > 4) {
+                return usage();
+            }
             const brisk::ModelFiles files(args[2]);
             const brisk::GgufFile& file = files.gguf();
             const brisk::ModelConfig config = brisk::Model::parse_config(file);
-            const std::size_t context = args.size() == 4 ? std::stoul(args[3]) : std::min<std::size_t>(config.context_length, 8192);
+            const std::size_t context =
+                    args.size() == 4 ? std::stoul(args[3]) : std::min<std::size_t>(config.context_length, 8192);
             std::printf("context %zu tokens\nCPU: %s\nGPU: %s\navailable now: %.2f GB\n", context,
                         brisk::estimate_memory(file, config, true, context).describe().c_str(),
                         brisk::estimate_memory(file, config, false, context).describe().c_str(),
                         static_cast<double>(brisk::available_memory()) / (1024.0 * 1024.0 * 1024.0));
             return 0;
         }
-        if (args.size() != (list_tensors ? 3u : 2u)) return usage();
+        if (args.size() != (list_tensors ? 3u : 2u)) {
+            return usage();
+        }
         return cmd_info(args.back(), list_tensors);
     }
 
@@ -439,23 +508,31 @@ int run(const std::vector<std::string>& args) {
         std::string dir = "models";
         std::vector<std::string> names;
         for (std::size_t i = 1; i < args.size(); ++i) {
-            if (args[i] == "--dir" && i + 1 < args.size()) dir = args[++i];
-            else names.push_back(args[i]);
+            if (args[i] == "--dir" && i + 1 < args.size()) {
+                dir = args[++i];
+            } else {
+                names.push_back(args[i]);
+            }
         }
         if (names.empty()) {
             std::printf("%-18s %9s  %-40s %s\n", "name", "size", "file", "notes");
             for (const brisk::CatalogEntry& e : brisk::catalog()) {
                 const bool present = std::filesystem::exists(std::filesystem::path(dir) / std::string(e.file));
                 std::printf("%-18.*s %7.2f GB  %-40.*s %.*s%s\n", static_cast<int>(e.name.size()), e.name.data(),
-                            static_cast<double>(e.bytes) / (1024.0 * 1024.0 * 1024.0), static_cast<int>(e.file.size()), e.file.data(),
-                            static_cast<int>(e.note.size()), e.note.data(), present ? " [present]" : "");
+                            static_cast<double>(e.bytes) / (1024.0 * 1024.0 * 1024.0), static_cast<int>(e.file.size()),
+                            e.file.data(), static_cast<int>(e.note.size()), e.note.data(), present ? " [present]" : "");
             }
-            std::printf("\nbrisk pull <name> downloads into %s/ (resumable); then: brisk generate %s/<file> --chat -p \"...\"\n", dir.c_str(), dir.c_str());
+            std::printf(
+                    "\nbrisk pull <name> downloads into %s/ (resumable); then: brisk generate %s/<file> --chat -p "
+                    "\"...\"\n",
+                    dir.c_str(), dir.c_str());
             return 0;
         }
         for (const std::string& name : names) {
             const brisk::CatalogEntry* e = brisk::catalog_find(name);
-            if (e == nullptr) throw std::runtime_error("unknown model '" + name + "'; brisk pull lists the names");
+            if (e == nullptr) {
+                throw std::runtime_error("unknown model '" + name + "'; brisk pull lists the names");
+            }
             std::fprintf(stderr, "pulling %.*s (%.2f GB)\n", static_cast<int>(e->file.size()), e->file.data(),
                          static_cast<double>(e->bytes) / (1024.0 * 1024.0 * 1024.0));
             const std::string path = brisk::pull(*e, dir, false);
@@ -465,27 +542,43 @@ int run(const std::vector<std::string>& args) {
     }
 
     if (command == "serve") {
-        if (args.size() < 2) return usage();
+        if (args.size() < 2) {
+            return usage();
+        }
         brisk::ServeOptions o;
         o.model_path = args[1];
         o.threads = static_cast<std::size_t>(std::thread::hardware_concurrency());
         for (std::size_t i = 2; i < args.size(); ++i) {
             const std::string& flag = args[i];
             auto value = [&]() -> const std::string& {
-                if (i + 1 >= args.size()) throw std::runtime_error(flag + " needs a value");
+                if (i + 1 >= args.size()) {
+                    throw std::runtime_error(flag + " needs a value");
+                }
                 return args[++i];
             };
-            if (flag == "--host") o.host = value();
-            else if (flag == "--port") o.port = std::stoi(value());
-            else if (flag == "-t") o.threads = std::stoul(value());
-            else if (flag == "--gpu") o.gpu = true;
-            else if (flag == "--ctx") o.max_context = std::stoul(value());
-            else if (flag == "--name") o.name = value();
-            else if (flag == "-v" || flag == "--verbose") o.verbose = true;
-            else if (flag == "--no-prefetch") o.prefetch = false;
-            else if (flag == "--mlock") o.lock = true;
-            else if (flag == "--queue") o.max_queue = std::stoul(value());  // requests that may wait (default 8); more get a 503
-            else return usage();
+            if (flag == "--host") {
+                o.host = value();
+            } else if (flag == "--port") {
+                o.port = std::stoi(value());
+            } else if (flag == "-t") {
+                o.threads = std::stoul(value());
+            } else if (flag == "--gpu") {
+                o.gpu = true;
+            } else if (flag == "--ctx") {
+                o.max_context = std::stoul(value());
+            } else if (flag == "--name") {
+                o.name = value();
+            } else if (flag == "-v" || flag == "--verbose") {
+                o.verbose = true;
+            } else if (flag == "--no-prefetch") {
+                o.prefetch = false;
+            } else if (flag == "--mlock") {
+                o.lock = true;
+            } else if (flag == "--queue") {
+                o.max_queue = std::stoul(value());  // requests that may wait (default 8); more get a 503
+            } else {
+                return usage();
+            }
         }
         return brisk::serve(o);
     }
@@ -504,18 +597,24 @@ int run(const std::vector<std::string>& args) {
             std::fwrite(text.data(), 1, text.size(), stdout);
             return 0;
         }
-        if (args.size() < 4 || args.size() % 2 != 0) return usage();
+        if (args.size() < 4 || args.size() % 2 != 0) {
+            return usage();
+        }
         const brisk::ModelFiles files(args[1]);
         const brisk::GgufFile& file = files.gguf();
         std::vector<brisk::ChatMessage> messages;
-        for (std::size_t i = 2; i + 1 < args.size(); i += 2) messages.push_back({args[i], args[i + 1]});
+        for (std::size_t i = 2; i + 1 < args.size(); i += 2) {
+            messages.push_back({args[i], args[i + 1]});
+        }
         const std::string text = brisk::render_chat(file, messages);
         std::fwrite(text.data(), 1, text.size(), stdout);
         return 0;
     }
 
     if (command == "tokenize") {
-        if (args.size() < 3) return usage();
+        if (args.size() < 3) {
+            return usage();
+        }
         bool parse_special = true;
         std::string batch_path;
         std::string text;
@@ -533,52 +632,87 @@ int run(const std::vector<std::string>& args) {
                 return usage();
             }
         }
-        if (!have_input) return usage();
+        if (!have_input) {
+            return usage();
+        }
         return cmd_tokenize(args[1], parse_special, batch_path, text);
     }
 
     if (command == "perplexity") {
-        if (args.size() < 4 || args[2] != "-f") return usage();
+        if (args.size() < 4 || args[2] != "-f") {
+            return usage();
+        }
         std::size_t threads = std::thread::hardware_concurrency();
         bool gpu = false;
         for (std::size_t i = 4; i < args.size(); ++i) {
-            if (args[i] == "-t" && i + 1 < args.size()) threads = parse_number<std::size_t>("-t", args[++i]);
-            else if (args[i] == "--gpu") gpu = true;
-            else return usage();
+            if (args[i] == "-t" && i + 1 < args.size()) {
+                threads = parse_number<std::size_t>("-t", args[++i]);
+            } else if (args[i] == "--gpu") {
+                gpu = true;
+            } else {
+                return usage();
+            }
         }
         return cmd_perplexity(args[1], read_text_file(args[3]), threads, gpu);
     }
 
     if (command == "generate") {
-        if (args.size() < 2) return usage();
+        if (args.size() < 2) {
+            return usage();
+        }
         GenerateOptions options;
         options.model_path = args[1];
         bool have_prompt = false;
         for (std::size_t i = 2; i < args.size(); ++i) {
             const std::string& flag = args[i];
             const bool has_value = i + 1 < args.size();
-            if (flag == "--chat") options.chat = true;
-            else if (flag == "--no-think") options.think = false;
-            else if (flag == "--think") options.think_requested = true;
-            else if (flag == "--ids") options.print_ids = true;
-            else if (flag == "--no-stop") options.stop_at_end = false;
-            else if (flag == "--gpu") options.gpu = true;
-            else if (flag == "--warmup") options.warmup = true;
-            else if (!has_value) return usage();
-            else if (flag == "-p") { options.prompt = args[++i]; have_prompt = true; }
-            else if (flag == "-f") { options.prompt = read_text_file(args[++i]); have_prompt = true; }
-            else if (flag == "-n") options.max_tokens = parse_number<std::size_t>(flag, args[++i]);
-            else if (flag == "-t") options.threads = parse_number<std::size_t>(flag, args[++i]);
-            else if (flag == "--temp") options.sampler.temperature = parse_number<float>(flag, args[++i]);
-            else if (flag == "--top-k") options.sampler.top_k = parse_number<std::uint32_t>(flag, args[++i]);
-            else if (flag == "--top-p") options.sampler.top_p = parse_number<float>(flag, args[++i]);
-            else if (flag == "--seed") options.sampler.seed = parse_number<std::uint64_t>(flag, args[++i]);
-            else if (flag == "--dump-logits") options.logits_path = args[++i];
-            else if (flag == "--draft") options.draft = args[++i];
-            else if (flag == "--draft-tokens") options.draft_tokens = parse_number<std::size_t>(flag, args[++i]);
-            else return usage();
+            if (flag == "--chat") {
+                options.chat = true;
+            } else if (flag == "--no-think") {
+                options.think = false;
+            } else if (flag == "--think") {
+                options.think_requested = true;
+            } else if (flag == "--ids") {
+                options.print_ids = true;
+            } else if (flag == "--no-stop") {
+                options.stop_at_end = false;
+            } else if (flag == "--gpu") {
+                options.gpu = true;
+            } else if (flag == "--warmup") {
+                options.warmup = true;
+            } else if (!has_value) {
+                return usage();
+            } else if (flag == "-p") {
+                options.prompt = args[++i];
+                have_prompt = true;
+            } else if (flag == "-f") {
+                options.prompt = read_text_file(args[++i]);
+                have_prompt = true;
+            } else if (flag == "-n") {
+                options.max_tokens = parse_number<std::size_t>(flag, args[++i]);
+            } else if (flag == "-t") {
+                options.threads = parse_number<std::size_t>(flag, args[++i]);
+            } else if (flag == "--temp") {
+                options.sampler.temperature = parse_number<float>(flag, args[++i]);
+            } else if (flag == "--top-k") {
+                options.sampler.top_k = parse_number<std::uint32_t>(flag, args[++i]);
+            } else if (flag == "--top-p") {
+                options.sampler.top_p = parse_number<float>(flag, args[++i]);
+            } else if (flag == "--seed") {
+                options.sampler.seed = parse_number<std::uint64_t>(flag, args[++i]);
+            } else if (flag == "--dump-logits") {
+                options.logits_path = args[++i];
+            } else if (flag == "--draft") {
+                options.draft = args[++i];
+            } else if (flag == "--draft-tokens") {
+                options.draft_tokens = parse_number<std::size_t>(flag, args[++i]);
+            } else {
+                return usage();
+            }
         }
-        if (!have_prompt) return usage();
+        if (!have_prompt) {
+            return usage();
+        }
         return cmd_generate(options);
     }
 

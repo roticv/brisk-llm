@@ -26,8 +26,9 @@ float bfloat_to_float(std::uint16_t b) {
 }
 
 void embedding_row(const Matrix& m, std::size_t r, std::span<float> out) {
-    const bool grouped = m.format == WeightFormat::Q4_0x4 || m.format == WeightFormat::Q5_0x4 || m.format == WeightFormat::TQ2_0x4 ||
-                         m.format == WeightFormat::TQ2_0x16 || m.format == WeightFormat::Q4_Kx4 || m.format == WeightFormat::Q6_Kx4;
+    const bool grouped = m.format == WeightFormat::Q4_0x4 || m.format == WeightFormat::Q5_0x4 ||
+                         m.format == WeightFormat::TQ2_0x4 || m.format == WeightFormat::TQ2_0x16 ||
+                         m.format == WeightFormat::Q4_Kx4 || m.format == WeightFormat::Q6_Kx4;
     const std::byte* row = m.format == WeightFormat::F32 || grouped ? nullptr : m.row(r);
     switch (m.format) {
         case WeightFormat::F32: {
@@ -35,25 +36,42 @@ void embedding_row(const Matrix& m, std::size_t r, std::span<float> out) {
             std::copy(f32.begin(), f32.end(), out.begin());
             break;
         }
-        case WeightFormat::Q4_0: dequantize_q4_0(reinterpret_cast<const BlockQ4_0*>(row), out.data(), m.cols); break;
+        case WeightFormat::Q4_0:
+            dequantize_q4_0(reinterpret_cast<const BlockQ4_0*>(row), out.data(), m.cols);
+            break;
         case WeightFormat::Q4_0x4:
             dequantize_q4_0x4_row(reinterpret_cast<const BlockQ4_0x4*>(m.bytes.data() + (r / 4) * 4 * m.row_bytes()),
                                   r % 4, out.data(), m.cols);
             break;
-        case WeightFormat::Q4_1: dequantize_q4_1(reinterpret_cast<const BlockQ4_1*>(row), out.data(), m.cols); break;
-        case WeightFormat::Q5_0: dequantize_q5_0(reinterpret_cast<const BlockQ5_0*>(row), out.data(), m.cols); break;
+        case WeightFormat::Q4_1:
+            dequantize_q4_1(reinterpret_cast<const BlockQ4_1*>(row), out.data(), m.cols);
+            break;
+        case WeightFormat::Q5_0:
+            dequantize_q5_0(reinterpret_cast<const BlockQ5_0*>(row), out.data(), m.cols);
+            break;
         case WeightFormat::Q5_0x4:
             dequantize_q5_0x4_row(reinterpret_cast<const BlockQ5_0x4*>(m.bytes.data() + (r / 4) * 4 * m.row_bytes()),
                                   r % 4, out.data(), m.cols);
             break;
-        case WeightFormat::Q8_0: dequantize_q8_0(reinterpret_cast<const BlockQ8_0*>(row), out.data(), m.cols); break;
-        case WeightFormat::Q4_K: dequantize_q4_k(reinterpret_cast<const BlockQ4_K*>(row), out.data(), m.cols); break;
-        case WeightFormat::Q5_K: dequantize_q5_k(reinterpret_cast<const BlockQ5_K*>(row), out.data(), m.cols); break;
-        case WeightFormat::Q6_K: dequantize_q6_k(reinterpret_cast<const BlockQ6_K*>(row), out.data(), m.cols); break;
-        case WeightFormat::TQ2_0: dequantize_tq2_0(reinterpret_cast<const BlockTQ2_0*>(row), out.data(), m.cols); break;
+        case WeightFormat::Q8_0:
+            dequantize_q8_0(reinterpret_cast<const BlockQ8_0*>(row), out.data(), m.cols);
+            break;
+        case WeightFormat::Q4_K:
+            dequantize_q4_k(reinterpret_cast<const BlockQ4_K*>(row), out.data(), m.cols);
+            break;
+        case WeightFormat::Q5_K:
+            dequantize_q5_k(reinterpret_cast<const BlockQ5_K*>(row), out.data(), m.cols);
+            break;
+        case WeightFormat::Q6_K:
+            dequantize_q6_k(reinterpret_cast<const BlockQ6_K*>(row), out.data(), m.cols);
+            break;
+        case WeightFormat::TQ2_0:
+            dequantize_tq2_0(reinterpret_cast<const BlockTQ2_0*>(row), out.data(), m.cols);
+            break;
         case WeightFormat::TQ2_0x16:
-            dequantize_tq2_0x16_row(reinterpret_cast<const BlockTQ2_0x16*>(m.bytes.data() + (r / 16) * 16 * m.row_bytes()),
-                                    r % 16, out.data(), m.cols);
+            dequantize_tq2_0x16_row(
+                    reinterpret_cast<const BlockTQ2_0x16*>(m.bytes.data() + (r / 16) * 16 * m.row_bytes()), r % 16,
+                    out.data(), m.cols);
             break;
         case WeightFormat::TQ2_0x4:
             dequantize_tq2_0x4_row(reinterpret_cast<const BlockTQ2_0x4*>(m.bytes.data() + (r / 4) * 4 * m.row_bytes()),
@@ -72,29 +90,44 @@ void embedding_row(const Matrix& m, std::size_t r, std::span<float> out) {
 
 std::optional<WeightFormat> weight_format(TensorType type) {
     switch (type) {
-        case TensorType::Q4_0: return WeightFormat::Q4_0;
-        case TensorType::Q4_1: return WeightFormat::Q4_1;
-        case TensorType::Q5_0: return WeightFormat::Q5_0;
-        case TensorType::Q8_0: return WeightFormat::Q8_0;
-        case TensorType::Q4_K: return WeightFormat::Q4_K;
-        case TensorType::Q5_K: return WeightFormat::Q5_K;
-        case TensorType::Q6_K: return WeightFormat::Q6_K;
-        case TensorType::TQ2_0: return WeightFormat::TQ2_0;
-        default: return std::nullopt;
+        case TensorType::Q4_0:
+            return WeightFormat::Q4_0;
+        case TensorType::Q4_1:
+            return WeightFormat::Q4_1;
+        case TensorType::Q5_0:
+            return WeightFormat::Q5_0;
+        case TensorType::Q8_0:
+            return WeightFormat::Q8_0;
+        case TensorType::Q4_K:
+            return WeightFormat::Q4_K;
+        case TensorType::Q5_K:
+            return WeightFormat::Q5_K;
+        case TensorType::Q6_K:
+            return WeightFormat::Q6_K;
+        case TensorType::TQ2_0:
+            return WeightFormat::TQ2_0;
+        default:
+            return std::nullopt;
     }
 }
 
 // out = x / sqrt(mean(x^2) + epsilon) * weight. `x` and `out` may alias.
 void rms_norm(std::span<const float> x, std::span<const float> weight, float epsilon, std::span<float> out) {
     double sum = 0.0;
-    for (const float v : x) sum += static_cast<double>(v * v);  // squared in float, as llama.cpp does
+    for (const float v : x) {
+        sum += static_cast<double>(v * v);  // squared in float, as llama.cpp does
+    }
     const float mean = static_cast<float>(sum / static_cast<double>(x.size()));
     const float scale = 1.0f / std::sqrt(mean + epsilon);
     if (weight.empty()) {  // no weight: plain normalisation (Gemma 4's V)
-        for (std::size_t i = 0; i < x.size(); ++i) out[i] = x[i] * scale;
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            out[i] = x[i] * scale;
+        }
         return;
     }
-    for (std::size_t i = 0; i < x.size(); ++i) out[i] = x[i] * scale * weight[i];
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        out[i] = x[i] * scale * weight[i];
+    }
 }
 
 // Rotary position embedding. `rope` holds cos, sin for each pair; in the
@@ -116,20 +149,24 @@ void apply_rope(std::span<float> head, std::span<const float> rope, bool neox) {
 }
 
 void add_bias(std::span<float> x, std::span<const float> bias) {
-    for (std::size_t i = 0; i < x.size(); ++i) x[i] += bias[i];
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        x[i] += bias[i];
+    }
 }
-
-
 
 std::uint32_t require_u32(const GgufFile& file, const std::string& key) {
     const auto value = file.get<std::uint32_t>(key);
-    if (!value) fail("missing metadata '" + key + "'");
+    if (!value) {
+        fail("missing metadata '" + key + "'");
+    }
     return *value;
 }
 
 float require_f32(const GgufFile& file, const std::string& key) {
     const auto value = file.get<float>(key);
-    if (!value) fail("missing metadata '" + key + "'");
+    if (!value) {
+        fail("missing metadata '" + key + "'");
+    }
     return *value;
 }
 
@@ -139,17 +176,39 @@ using namespace detail;
 
 Architecture architecture_of(const GgufFile& file) {
     const auto architecture = file.get<std::string_view>("general.architecture");
-    if (architecture == "qwen3") return Architecture::Qwen3;
-    if (architecture == "qwen2") return Architecture::Qwen2;
-    if (architecture == "llama") return Architecture::Llama;
-    if (architecture == "gemma3") return Architecture::Gemma3;
-    if (architecture == "gemma4") return Architecture::Gemma4;
-    if (architecture == "bitnet" || architecture == "bitnet-b1.58") return Architecture::BitNet;
-    if (architecture == "phi3") return Architecture::Phi3;
-    if (architecture == "lfm2") return Architecture::LFM2;
-    if (architecture == "smollm3") return Architecture::SmolLM3;
-    if (architecture == "qwen35") return Architecture::Qwen35;
-    if (architecture == "qwen4exp") return Architecture::Qwen4;
+    if (architecture == "qwen3") {
+        return Architecture::Qwen3;
+    }
+    if (architecture == "qwen2") {
+        return Architecture::Qwen2;
+    }
+    if (architecture == "llama") {
+        return Architecture::Llama;
+    }
+    if (architecture == "gemma3") {
+        return Architecture::Gemma3;
+    }
+    if (architecture == "gemma4") {
+        return Architecture::Gemma4;
+    }
+    if (architecture == "bitnet" || architecture == "bitnet-b1.58") {
+        return Architecture::BitNet;
+    }
+    if (architecture == "phi3") {
+        return Architecture::Phi3;
+    }
+    if (architecture == "lfm2") {
+        return Architecture::LFM2;
+    }
+    if (architecture == "smollm3") {
+        return Architecture::SmolLM3;
+    }
+    if (architecture == "qwen35") {
+        return Architecture::Qwen35;
+    }
+    if (architecture == "qwen4exp") {
+        return Architecture::Qwen4;
+    }
     fail("unsupported architecture '" + std::string(architecture.value_or("(none)")) +
          "'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, qwen35 and qwen4exp are supported");
 }
@@ -157,20 +216,28 @@ Architecture architecture_of(const GgufFile& file) {
 // A float32 tensor of the file, in place (the config's rope factors).
 std::span<const float> f32_tensor(const GgufFile& file, std::string_view name, std::size_t count) {
     const TensorInfo* info = file.tensor(name);
-    if (info == nullptr) fail("missing tensor '" + std::string(name) + "'");
-    if (info->type != TensorType::F32 || info->n_elements() != count) fail("tensor '" + std::string(name) + "' is not float32 of the expected size");
+    if (info == nullptr) {
+        fail("missing tensor '" + std::string(name) + "'");
+    }
+    if (info->type != TensorType::F32 || info->n_elements() != count) {
+        fail("tensor '" + std::string(name) + "' is not float32 of the expected size");
+    }
     return {reinterpret_cast<const float*>(info->data.data()), count};
 }
 
 ModelConfig Model::parse_config(const GgufFile& file) {
     ModelConfig config;
     config.architecture = architecture_of(file);
-    if (config.architecture == Architecture::Qwen4) return parse_qwen4_config(file);
+    if (config.architecture == Architecture::Qwen4) {
+        return parse_qwen4_config(file);
+    }
     const auto architecture = file.get<std::string_view>("general.architecture");
     const std::string prefix = std::string(*architecture) + ".";
     const bool bitnet = config.architecture == Architecture::BitNet;
     config.rope_neox = config.architecture != Architecture::Llama && config.architecture != Architecture::SmolLM3;
-    if (config.architecture == Architecture::SmolLM3) config.no_rope_step = 4;  // llama.cpp's n_no_rope_layer_step
+    if (config.architecture == Architecture::SmolLM3) {
+        config.no_rope_step = 4;  // llama.cpp's n_no_rope_layer_step
+    }
     const bool gemma = config.architecture == Architecture::Gemma3 || config.architecture == Architecture::Gemma4;
     if (gemma) {
         config.sliding_window = file.get<std::uint32_t>(prefix + "attention.sliding_window").value_or(0);
@@ -182,7 +249,8 @@ ModelConfig Model::parse_config(const GgufFile& file) {
     if (config.architecture == Architecture::Phi3) {
         config.rope_dim = file.get<std::uint32_t>(prefix + "rope.dimension_count").value_or(0);
         config.rope_attn_factor = file.get<float>(prefix + "rope.scaling.attn_factor").value_or(1.0f);
-        config.rope_original_context = file.get<std::uint32_t>(prefix + "rope.scaling.original_context_length").value_or(0);
+        config.rope_original_context =
+                file.get<std::uint32_t>(prefix + "rope.scaling.original_context_length").value_or(0);
         if (file.tensor("rope_factors_short.weight") != nullptr) {
             const std::span<const float> fs = f32_tensor(file, "rope_factors_short.weight", config.rope_dim / 2);
             const std::span<const float> fl = f32_tensor(file, "rope_factors_long.weight", config.rope_dim / 2);
@@ -194,7 +262,9 @@ ModelConfig Model::parse_config(const GgufFile& file) {
     if (config.architecture == Architecture::Gemma4) {
         if (const auto pattern = file.get<GgufArray>(prefix + "attention.sliding_window_pattern")) {
             // A bool array: one byte per entry.
-            if (pattern->elem_type != GgufType::Bool) fail("sliding_window_pattern is not a bool array");
+            if (pattern->elem_type != GgufType::Bool) {
+                fail("sliding_window_pattern is not a bool array");
+            }
             for (const std::byte b : pattern->data.subspan(0, static_cast<std::size_t>(pattern->count))) {
                 config.sliding_pattern.push_back(b != std::byte{0} ? 1 : 0);
             }
@@ -205,18 +275,24 @@ ModelConfig Model::parse_config(const GgufFile& file) {
         config.attention_scale = 1.0f;
         config.value_norm = true;
         if (const auto ff = file.get<GgufArray>(prefix + "feed_forward_length")) {
-            const auto widths = ff->elem_type == GgufType::I32 ? ff->values<std::int32_t>()
-                                                                : std::vector<std::int32_t>();
+            const auto widths =
+                    ff->elem_type == GgufType::I32 ? ff->values<std::int32_t>() : std::vector<std::int32_t>();
             if (widths.empty()) {
-                for (const std::uint32_t w : ff->values<std::uint32_t>()) config.ff_dims.push_back(w);
+                for (const std::uint32_t w : ff->values<std::uint32_t>()) {
+                    config.ff_dims.push_back(w);
+                }
             } else {
                 for (const std::int32_t w : widths) {
-                    if (w <= 0) fail("non-positive feed-forward width");
+                    if (w <= 0) {
+                        fail("non-positive feed-forward width");
+                    }
                     config.ff_dims.push_back(static_cast<std::uint32_t>(w));
                 }
             }
         }
-        if (shared != 0) config.kv_from_start = config.layer_count - shared;  // set below once layer_count is known
+        if (shared != 0) {
+            config.kv_from_start = config.layer_count - shared;  // set below once layer_count is known
+        }
     }
 
     config.embedding_dim = require_u32(file, prefix + "embedding_length");
@@ -224,54 +300,71 @@ ModelConfig Model::parse_config(const GgufFile& file) {
     if (config.architecture == Architecture::Gemma4) {
         const std::uint32_t shared = file.get<std::uint32_t>(prefix + "attention.shared_kv_layers").value_or(0);
         if (shared != 0) {
-            if (shared + 2 > config.layer_count) fail("more shared K/V layers than layers");
+            if (shared + 2 > config.layer_count) {
+                fail("more shared K/V layers than layers");
+            }
             config.kv_from_start = config.layer_count - shared;
         }
-        if (!config.sliding_pattern.empty() && config.sliding_pattern.size() != config.layer_count) fail("sliding window pattern length");
-        if (!config.ff_dims.empty() && config.ff_dims.size() != config.layer_count) fail("feed_forward_length array length");
+        if (!config.sliding_pattern.empty() && config.sliding_pattern.size() != config.layer_count) {
+            fail("sliding window pattern length");
+        }
+        if (!config.ff_dims.empty() && config.ff_dims.size() != config.layer_count) {
+            fail("feed_forward_length array length");
+        }
     }
     config.head_count = require_u32(file, prefix + "attention.head_count");
     if (const auto kv = file.get<GgufArray>(prefix + "attention.head_count_kv")) {  // per layer (Gemma 4 12B)
         if (kv->elem_type == GgufType::I32) {
-            for (const std::int32_t v : kv->values<std::int32_t>()) config.kv_head_counts.push_back(static_cast<std::uint32_t>(v));
+            for (const std::int32_t v : kv->values<std::int32_t>()) {
+                config.kv_head_counts.push_back(static_cast<std::uint32_t>(v));
+            }
         } else {
             config.kv_head_counts = kv->values<std::uint32_t>();
         }
-        if (config.kv_head_counts.size() != config.layer_count) fail("head_count_kv array length");
+        if (config.kv_head_counts.size() != config.layer_count) {
+            fail("head_count_kv array length");
+        }
         config.kv_head_count = *std::max_element(config.kv_head_counts.begin(), config.kv_head_counts.end());
     } else {
         config.kv_head_count = require_u32(file, prefix + "attention.head_count_kv");
     }
     config.feed_forward_dim = config.ff_dims.empty() ? require_u32(file, prefix + "feed_forward_length")
-                                                       : *std::max_element(config.ff_dims.begin(), config.ff_dims.end());
+                                                     : *std::max_element(config.ff_dims.begin(), config.ff_dims.end());
     config.context_length = require_u32(file, prefix + "context_length");
     config.rope_base = require_f32(file, prefix + "rope.freq_base");
     config.rms_epsilon = require_f32(file, prefix + "attention.layer_norm_rms_epsilon");
 
-    if (config.embedding_dim == 0 || config.layer_count == 0 || config.head_count == 0 ||
-        config.kv_head_count == 0 || config.feed_forward_dim == 0 || config.context_length == 0) {
+    if (config.embedding_dim == 0 || config.layer_count == 0 || config.head_count == 0 || config.kv_head_count == 0 ||
+        config.feed_forward_dim == 0 || config.context_length == 0) {
         fail("a model dimension is zero");
     }
     if (config.architecture == Architecture::LFM2) {
         config.conv_taps = file.get<std::uint32_t>(prefix + "shortconv.l_cache").value_or(0);
-        if (config.conv_taps < 2 || config.conv_taps > 8) fail("unsupported short-convolution width");
+        if (config.conv_taps < 2 || config.conv_taps > 8) {
+            fail("unsupported short-convolution width");
+        }
     }
     if (config.architecture == Architecture::Qwen35) {
         const std::uint32_t interval = file.get<std::uint32_t>(prefix + "full_attention_interval").value_or(0);
-        if (interval == 0) fail("qwen35: full_attention_interval is missing");
+        if (interval == 0) {
+            fail("qwen35: full_attention_interval is missing");
+        }
         config.ssm_state = require_u32(file, prefix + "ssm.state_size");
         config.ssm_k_heads = require_u32(file, prefix + "ssm.group_count");
         config.ssm_v_heads = require_u32(file, prefix + "ssm.time_step_rank");
         config.ssm_inner = require_u32(file, prefix + "ssm.inner_size");
         config.ssm_conv = require_u32(file, prefix + "ssm.conv_kernel");
-        if (config.ssm_v_heads == 0 || config.ssm_inner % config.ssm_v_heads != 0 || config.ssm_v_dim() != config.ssm_state ||
-            config.ssm_k_heads != config.ssm_v_heads || config.ssm_conv < 2 || config.ssm_conv > 8) {
+        if (config.ssm_v_heads == 0 || config.ssm_inner % config.ssm_v_heads != 0 ||
+            config.ssm_v_dim() != config.ssm_state || config.ssm_k_heads != config.ssm_v_heads || config.ssm_conv < 2 ||
+            config.ssm_conv > 8) {
             fail("qwen35: unsupported DeltaNet shape (equal key and value heads of state_size values are supported)");
         }
         if (config.kv_head_counts.empty()) {
             config.kv_head_counts.assign(config.layer_count, 0);
             for (std::size_t l = 0; l < config.layer_count; ++l) {
-                if ((l + 1) % interval == 0) config.kv_head_counts[l] = config.kv_head_count;
+                if ((l + 1) % interval == 0) {
+                    config.kv_head_counts[l] = config.kv_head_count;
+                }
             }
         }
         config.attention_gate = true;
@@ -279,16 +372,26 @@ ModelConfig Model::parse_config(const GgufFile& file) {
     }
     for (std::size_t l = 0; l < config.layer_count; ++l) {
         const std::uint32_t kv = config.kv_head_count_of(l);
-        if (kv == 0 && (config.architecture == Architecture::LFM2 || config.architecture == Architecture::Qwen35)) continue;  // a convolution or recurrent layer
-        if (kv == 0 || config.head_count % kv != 0) fail("head_count is not a multiple of head_count_kv");
-        if (config.head_count / kv > kMaxHeadsPerKv) fail("more than 16 query heads per key/value head is not supported");
+        if (kv == 0 && (config.architecture == Architecture::LFM2 || config.architecture == Architecture::Qwen35)) {
+            continue;  // a convolution or recurrent layer
+        }
+        if (kv == 0 || config.head_count % kv != 0) {
+            fail("head_count is not a multiple of head_count_kv");
+        }
+        if (config.head_count / kv > kMaxHeadsPerKv) {
+            fail("more than 16 query heads per key/value head is not supported");
+        }
     }
 
     // Qwen3 sets the head size explicitly; it is not always embedding_dim / head_count.
-    config.head_dim = file.get<std::uint32_t>(prefix + "attention.key_length")
-                           .value_or(config.embedding_dim / config.head_count);
-    if (config.head_dim == 0 || config.head_dim % 32 != 0) fail("head size must be a non-zero multiple of 32");
-    if (gemma) config.embedding_scale = std::sqrt(static_cast<float>(config.embedding_dim));
+    config.head_dim =
+            file.get<std::uint32_t>(prefix + "attention.key_length").value_or(config.embedding_dim / config.head_count);
+    if (config.head_dim == 0 || config.head_dim % 32 != 0) {
+        fail("head size must be a non-zero multiple of 32");
+    }
+    if (gemma) {
+        config.embedding_scale = std::sqrt(static_cast<float>(config.embedding_dim));
+    }
     if (config.head_dim_local != 0 && (config.head_dim_local % 32 != 0 || config.head_dim_local > config.head_dim)) {
         fail("the sliding layers' head size must be a multiple of 32 no larger than the global one");
     }
@@ -300,7 +403,9 @@ ModelConfig Model::parse_config(const GgufFile& file) {
     if (embedding == nullptr || embedding->dims.size() != 2 || embedding->dims[0] != config.embedding_dim) {
         fail("missing or misshapen token_embd.weight");
     }
-    if (embedding->dims[1] == 0 || embedding->dims[1] > 0x7FFFFFFF) fail("invalid vocabulary size");
+    if (embedding->dims[1] == 0 || embedding->dims[1] > 0x7FFFFFFF) {
+        fail("invalid vocabulary size");
+    }
     config.vocab_size = static_cast<std::uint32_t>(embedding->dims[1]);
     return config;
 }
@@ -335,9 +440,10 @@ Model::Model(const GgufFile& file, bool repack) : repack_(repack) {
     token_embedding_ = load_matrix(file, "token_embd.weight", config_.vocab_size, embd);
     // Without a separate output matrix the token embedding is reused for it.
     output_projection_ = file.tensor("output.weight") != nullptr
-                             ? load_matrix(file, "output.weight", config_.vocab_size, embd)
-                             : token_embedding_;
-    output_norm_ = load(file, config_.architecture == Architecture::LFM2 ? "token_embd_norm.weight" : "output_norm.weight", embd);
+                                 ? load_matrix(file, "output.weight", config_.vocab_size, embd)
+                                 : token_embedding_;
+    output_norm_ = load(
+            file, config_.architecture == Architecture::LFM2 ? "token_embd_norm.weight" : "output_norm.weight", embd);
 
     layers_.resize(config_.layer_count);
     for (std::size_t i = 0; i < layers_.size(); ++i) {
@@ -381,7 +487,8 @@ Model::Model(const GgufFile& file, bool repack) : repack_(repack) {
             const std::size_t qkv = query_dim_l + 2 * kv_dim_l;
             layer.query = load_matrix_rows(file, block + "attn_qkv.weight", 0, query_dim_l, qkv, embd);
             layer.key = load_matrix_rows(file, block + "attn_qkv.weight", query_dim_l, kv_dim_l, qkv, embd);
-            layer.value = load_matrix_rows(file, block + "attn_qkv.weight", query_dim_l + kv_dim_l, kv_dim_l, qkv, embd);
+            layer.value =
+                    load_matrix_rows(file, block + "attn_qkv.weight", query_dim_l + kv_dim_l, kv_dim_l, qkv, embd);
             layer.attention_output = load_matrix(file, block + "attn_output.weight", embd, query_dim_l);
             layer.feed_forward_norm = load(file, block + "ffn_norm.weight", embd);
             layer.gate = load_matrix_rows(file, block + "ffn_up.weight", 0, ff_l, 2 * ff_l, embd);
@@ -390,12 +497,14 @@ Model::Model(const GgufFile& file, bool repack) : repack_(repack) {
             continue;
         }
         // Qwen3.5: the query projection carries a sigmoid gate after each head's query.
-        layer.query = load_matrix(file, block + "attn_q.weight", config_.attention_gate ? 2 * query_dim_l : query_dim_l, embd);
+        layer.query = load_matrix(file, block + "attn_q.weight", config_.attention_gate ? 2 * query_dim_l : query_dim_l,
+                                  embd);
         if (own_kv) {
             layer.key = load_matrix(file, block + "attn_k.weight", kv_dim_l, embd);
             // Gemma 4 global layers may have no V projection: K serves as V.
-            layer.value = file.tensor(block + "attn_v.weight") != nullptr ? load_matrix(file, block + "attn_v.weight", kv_dim_l, embd)
-                                                                           : layer.key;
+            layer.value = file.tensor(block + "attn_v.weight") != nullptr
+                                  ? load_matrix(file, block + "attn_v.weight", kv_dim_l, embd)
+                                  : layer.key;
         }
         if (bitnet) {
             layer.attention_sub_norm = load(file, block + "attn_sub_norm.weight", embd);
@@ -403,7 +512,9 @@ Model::Model(const GgufFile& file, bool repack) : repack_(repack) {
         } else if (config_.architecture == Architecture::Qwen3 || config_.architecture == Architecture::LFM2 || gemma ||
                    config_.architecture == Architecture::Qwen35) {
             layer.query_norm = load(file, block + "attn_q_norm.weight", head_dim_l);
-            if (own_kv) layer.key_norm = load(file, block + "attn_k_norm.weight", head_dim_l);
+            if (own_kv) {
+                layer.key_norm = load(file, block + "attn_k_norm.weight", head_dim_l);
+            }
         }
         if (gemma) {
             layer.attention_post_norm = load(file, block + "post_attention_norm.weight", embd);
@@ -424,7 +535,11 @@ Model::Model(const GgufFile& file, bool repack) : repack_(repack) {
             layer.value_bias = load(file, block + "attn_v.bias", kv_dim);
         }
         layer.attention_output = load_matrix(file, block + "attn_output.weight", embd, query_dim_l);
-        layer.feed_forward_norm = load(file, block + (config_.architecture == Architecture::Qwen35 ? "post_attention_norm.weight" : "ffn_norm.weight"), embd);
+        layer.feed_forward_norm =
+                load(file,
+                     block + (config_.architecture == Architecture::Qwen35 ? "post_attention_norm.weight"
+                                                                           : "ffn_norm.weight"),
+                     embd);
         layer.gate = load_matrix(file, block + "ffn_gate.weight", ff_l, embd);
         layer.up = load_matrix(file, block + "ffn_up.weight", ff_l, embd);
         layer.down = load_matrix(file, block + "ffn_down.weight", embd, ff_l);
@@ -433,8 +548,12 @@ Model::Model(const GgufFile& file, bool repack) : repack_(repack) {
 
 std::span<const float> Model::load(const GgufFile& file, std::string_view name, std::size_t expected_elements) {
     const TensorInfo* info = file.tensor(name);
-    if (info == nullptr) fail("missing tensor '" + std::string(name) + "'");
-    if (info->n_elements() != expected_elements) fail("tensor '" + std::string(name) + "' has an unexpected size");
+    if (info == nullptr) {
+        fail("missing tensor '" + std::string(name) + "'");
+    }
+    if (info->n_elements() != expected_elements) {
+        fail("tensor '" + std::string(name) + "' has an unexpected size");
+    }
 
     const std::byte* bytes = info->data.data();
     switch (info->type) {
@@ -448,7 +567,9 @@ std::span<const float> Model::load(const GgufFile& file, std::string_view name, 
         case TensorType::F16:
         case TensorType::BF16: {
             // Widened once, however many row ranges of the tensor are loaded.
-            if (const auto it = widened_.find(std::string(name)); it != widened_.end()) return it->second;
+            if (const auto it = widened_.find(std::string(name)); it != widened_.end()) {
+                return it->second;
+            }
             std::vector<float>& out = owned_.emplace_back(expected_elements);
             const bool bfloat = info->type == TensorType::BF16;
             for (std::size_t i = 0; i < expected_elements; ++i) {
@@ -473,7 +594,9 @@ Matrix Model::load_matrix_rows(const GgufFile& file, std::string_view name, std:
                                std::size_t total_rows, std::size_t cols) {
     // GGUF lists the innermost dimension first, so a rows x cols matrix is stored as {cols, rows}.
     const TensorInfo* info = file.tensor(name);
-    if (info == nullptr) fail("missing tensor '" + std::string(name) + "'");
+    if (info == nullptr) {
+        fail("missing tensor '" + std::string(name) + "'");
+    }
     if (info->dims.size() != 2 || info->dims[0] != cols || info->dims[1] != total_rows || row0 + rows > total_rows) {
         fail("tensor '" + std::string(name) + "' has an unexpected shape");
     }
@@ -486,7 +609,8 @@ Matrix Model::load_matrix_rows(const GgufFile& file, std::string_view name, std:
         if (cols % block_elements(*format) != 0) {
             fail("tensor '" + std::string(name) + "' row length is not a multiple of its block size");
         }
-        if (info->data.size() != total_rows * m.row_bytes() || reinterpret_cast<std::uintptr_t>(info->data.data()) % 4 != 0) {
+        if (info->data.size() != total_rows * m.row_bytes() ||
+            reinterpret_cast<std::uintptr_t>(info->data.data()) % 4 != 0) {
             fail("tensor '" + std::string(name) + "' has unexpected quantised data");
         }
         m.bytes = info->data.subspan(row0 * m.row_bytes(), rows * m.row_bytes());
@@ -565,11 +689,14 @@ void Session::multiply(std::span<const Target> targets, const float* x, std::siz
     std::size_t total_tasks = 0;
     for (std::size_t i = 0; i < targets.size(); ++i) {
         const Matrix& m = *targets[i].matrix;
-        if (m.cols != cols) fail("fused multiply needs matrices with the same input size");
+        if (m.cols != cols) {
+            fail("fused multiply needs matrices with the same input size");
+        }
         // Chunks are multiples of the layout's row group (4, or 16 for the lookup-table ternary layout).
         const std::size_t group = m.format == WeightFormat::TQ2_0x16 ? 16 : 4;
         plans[i].chunk = (n == 1 ? std::clamp<std::size_t>(m.rows / (pool_.size() * 8), 16, 256)
-                                 : std::clamp<std::size_t>(m.rows / (pool_.size() * 4), group, 64)) / group * group;
+                                 : std::clamp<std::size_t>(m.rows / (pool_.size() * 4), group, 64)) /
+                         group * group;
         plans[i].first_task = total_tasks;
         total_tasks += (m.rows + plans[i].chunk - 1) / plans[i].chunk;
     }
@@ -578,13 +705,16 @@ void Session::multiply(std::span<const Target> targets, const float* x, std::siz
     const auto quantize_start = std::chrono::steady_clock::now();
     bool have_q8_0 = false, have_q8_k = false;
     for (const Target& t : targets) {
-        if (t.matrix->format == WeightFormat::F32) continue;
+        if (t.matrix->format == WeightFormat::F32) {
+            continue;
+        }
         const std::size_t blocks = cols / block_elements(t.matrix->format);
         if (takes_q8_k(t.matrix->format) && !have_q8_k) {
             // The targets sharing this quantisation must want the same width (a BitNet layer's matrices all do).
             const int bits = activation_bits(t.matrix->format);
             for (const Target& u : targets) {
-                if (u.matrix->format != WeightFormat::F32 && takes_q8_k(u.matrix->format) && activation_bits(u.matrix->format) != bits) {
+                if (u.matrix->format != WeightFormat::F32 && takes_q8_k(u.matrix->format) &&
+                    activation_bits(u.matrix->format) != bits) {
                     fail("fused multiply mixes activation widths");
                 }
             }
@@ -604,10 +734,12 @@ void Session::multiply(std::span<const Target> targets, const float* x, std::siz
     std::size_t prepared_used = 0;
     for (std::size_t i = 0; i < targets.size(); ++i) {
         const Matrix& m = *targets[i].matrix;
-        if (m.format == WeightFormat::F32) continue;
+        if (m.format == WeightFormat::F32) {
+            continue;
+        }
         plans[i].kernels = kernels::kernels_for(m.format);
-        plans[i].activations = takes_q8_k(m.format) ? static_cast<const void*>(q8_k_.data())
-                                                    : static_cast<const void*>(q8_0_.data());
+        plans[i].activations =
+                takes_q8_k(m.format) ? static_cast<const void*>(q8_k_.data()) : static_cast<const void*>(q8_0_.data());
         if ((n > 1 || plans[i].kernels.prepared_matvec) && plans[i].kernels.prepare != nullptr) {
             bool shared = false;
             for (std::size_t j = 0; j < i && !shared; ++j) {
@@ -617,7 +749,9 @@ void Session::multiply(std::span<const Target> targets, const float* x, std::siz
                 }
             }
             if (!shared) {
-                if (prepared_used == 2) fail("fused multiply supports at most two kernel sets");
+                if (prepared_used == 2) {
+                    fail("fused multiply supports at most two kernel sets");
+                }
                 const std::size_t blocks = cols / block_elements(m.format);
                 std::vector<std::byte>& buffer = prepared_[prepared_used++];
                 buffer.resize(plans[i].kernels.prepared_bytes(n, blocks));
@@ -629,7 +763,9 @@ void Session::multiply(std::span<const Target> targets, const float* x, std::siz
 
     pool_.run(total_tasks, [&](std::size_t task) {
         std::size_t i = targets.size() - 1;
-        while (plans[i].first_task > task) --i;
+        while (plans[i].first_task > task) {
+            --i;
+        }
         const Matrix& m = *targets[i].matrix;
         float* out = targets[i].out;
         const Plan& plan = plans[i];
@@ -670,11 +806,15 @@ Session::Session(const Model& model, std::size_t threads, std::size_t max_contex
         conv_cache_.resize(c.layer_count);
     }
     if (c.has_recurrent()) {
-        if (c.ssm_state > kMaxSsmState) fail("qwen35: a DeltaNet state wider than 256 is not supported");
+        if (c.ssm_state > kMaxSsmState) {
+            fail("qwen35: a DeltaNet state wider than 256 is not supported");
+        }
         ssm_state_.resize(c.layer_count);
         ssm_ring_.resize(c.layer_count);
         for (std::size_t l = 0; l < c.layer_count; ++l) {
-            if (!c.layer_is_recurrent(l)) continue;
+            if (!c.layer_is_recurrent(l)) {
+                continue;
+            }
             ssm_state_[l].assign(std::size_t{c.ssm_v_heads} * c.ssm_state * c.ssm_state, 0.0f);
             ssm_ring_[l].assign((c.ssm_conv - 1) * c.ssm_qkv_dim(), 0.0f);
         }
@@ -697,16 +837,24 @@ Session::Session(const Model& model, std::size_t threads, std::size_t max_contex
         ple_gate_.resize(kMaxBatch * c.ple_dim);
     }
     logits_.resize(c.vocab_size);
-    if (c.architecture == Architecture::Qwen4) init_qwen4();
+    if (c.architecture == Architecture::Qwen4) {
+        init_qwen4();
+    }
 }
 
 std::span<const float> Session::eval(std::span<const Token> tokens) {
     const ModelConfig& c = model_.config();
-    if (tokens.empty()) fail("no tokens to evaluate");
-    for (const Token token : tokens) {
-        if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size) fail("token id out of range");
+    if (tokens.empty()) {
+        fail("no tokens to evaluate");
     }
-    if (tokens.size() > max_context_ - position_) fail("context length exceeded");
+    for (const Token token : tokens) {
+        if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size) {
+            fail("token id out of range");
+        }
+    }
+    if (tokens.size() > max_context_ - position_) {
+        fail("context length exceeded");
+    }
 
     for (std::size_t begin = 0; begin < tokens.size(); begin += kMaxBatch) {
         eval_batch(tokens.subspan(begin, std::min(kMaxBatch, tokens.size() - begin)), false);
@@ -716,24 +864,36 @@ std::span<const float> Session::eval(std::span<const Token> tokens) {
 
 std::span<const float> Session::eval_all(std::span<const Token> tokens) {
     const ModelConfig& c = model_.config();
-    if (tokens.empty() || tokens.size() > kMaxScoredTokens) fail("eval_all takes 1 to 64 tokens");
-    for (const Token token : tokens) {
-        if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size) fail("token id out of range");
+    if (tokens.empty() || tokens.size() > kMaxScoredTokens) {
+        fail("eval_all takes 1 to 64 tokens");
     }
-    if (tokens.size() > max_context_ - position_) fail("context length exceeded");
+    for (const Token token : tokens) {
+        if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size) {
+            fail("token id out of range");
+        }
+    }
+    if (tokens.size() > max_context_ - position_) {
+        fail("context length exceeded");
+    }
     eval_batch(tokens, true);
     return std::span<const float>(logits_.data(), tokens.size() * c.vocab_size);
 }
 
 void Session::reset_recurrent() {
-    for (std::vector<float>& st : ssm_state_) std::fill(st.begin(), st.end(), 0.0f);
-    for (std::vector<float>& ring : ssm_ring_) std::fill(ring.begin(), ring.end(), 0.0f);
+    for (std::vector<float>& st : ssm_state_) {
+        std::fill(st.begin(), st.end(), 0.0f);
+    }
+    for (std::vector<float>& ring : ssm_ring_) {
+        std::fill(ring.begin(), ring.end(), 0.0f);
+    }
     std::fill(ngram_ring_.begin(), ngram_ring_.end(), 0.0f);
     snapshot_.valid = false;
 }
 
 void Session::rollback(std::size_t position) {
-    if (position > position_) fail("cannot roll forward");
+    if (position > position_) {
+        fail("cannot roll forward");
+    }
     if (model_.config().has_recurrent() && position != position_) {
         // The recurrent layers' states absorb every token: they can step back to
         // the snapshot taken before the latest batch's last token, or start over.
@@ -741,7 +901,9 @@ void Session::rollback(std::size_t position) {
         if (snapshot_.valid && snapshot_.position == position) {
             ssm_state_ = snapshot_.state;
             ssm_ring_ = snapshot_.ring;
-            if (!ngram_ring_.empty()) ngram_ring_ = snapshot_.ngram_ring;
+            if (!ngram_ring_.empty()) {
+                ngram_ring_ = snapshot_.ngram_ring;
+            }
             snapshot_.valid = false;
         } else {
             reset_recurrent();
@@ -768,24 +930,33 @@ void Session::forward_recurrent(std::size_t l, std::size_t n) {
     std::vector<float>& state = ssm_state_[l];
     std::vector<float>& ring = ssm_ring_[l];
 
-    const Target targets[4] = {{&layer.ssm_qkv, ssm_qkv_.data()}, {&layer.ssm_gate, ssm_z_.data()},
-                               {&layer.ssm_alpha, ssm_ab_.data()}, {&layer.ssm_beta, ssm_ab_.data() + kMaxBatch * heads}};
+    const Target targets[4] = {{&layer.ssm_qkv, ssm_qkv_.data()},
+                               {&layer.ssm_gate, ssm_z_.data()},
+                               {&layer.ssm_alpha, ssm_ab_.data()},
+                               {&layer.ssm_beta, ssm_ab_.data() + kMaxBatch * heads}};
     multiply(targets, normed_.data(), n);
 
     const Timed timed(profile_.attention);
     // The conv: input i of token t is the batch's token t - (taps - 1) + i, or the ring's.
     auto input_row = [&](std::ptrdiff_t t) -> const float* {
-        if (t >= 0) return ssm_qkv_.data() + static_cast<std::size_t>(t) * qkv_dim;
+        if (t >= 0) {
+            return ssm_qkv_.data() + static_cast<std::size_t>(t) * qkv_dim;
+        }
         return ring.data() + (static_cast<std::size_t>(t + static_cast<std::ptrdiff_t>(taps) - 1)) * qkv_dim;
     };
     pool_.run(n, [&](std::size_t t) {
         float* out = ssm_conv_out_.data() + t * qkv_dim;
         std::fill_n(out, qkv_dim, 0.0f);
         for (std::size_t i = 0; i < taps; ++i) {
-            const float* in = input_row(static_cast<std::ptrdiff_t>(t) - static_cast<std::ptrdiff_t>(taps - 1) + static_cast<std::ptrdiff_t>(i));
-            for (std::size_t ch = 0; ch < qkv_dim; ++ch) out[ch] += layer.ssm_conv_weight[ch * taps + i] * in[ch];
+            const float* in = input_row(static_cast<std::ptrdiff_t>(t) - static_cast<std::ptrdiff_t>(taps - 1) +
+                                        static_cast<std::ptrdiff_t>(i));
+            for (std::size_t ch = 0; ch < qkv_dim; ++ch) {
+                out[ch] += layer.ssm_conv_weight[ch * taps + i] * in[ch];
+            }
         }
-        for (std::size_t ch = 0; ch < qkv_dim; ++ch) out[ch] = out[ch] / (1.0f + std::exp(-out[ch]));
+        for (std::size_t ch = 0; ch < qkv_dim; ++ch) {
+            out[ch] = out[ch] / (1.0f + std::exp(-out[ch]));
+        }
     });
     // The snapshot: states as they are before the batch's last token.
     if (snapshot_.state.size() != ssm_state_.size()) {
@@ -796,21 +967,28 @@ void Session::forward_recurrent(std::size_t l, std::size_t n) {
         std::vector<float>& ring_before = snapshot_.ring[l];
         ring_before.resize(ring.size());
         for (std::size_t i = 0; i + 1 < taps; ++i) {  // the taps - 1 inputs before token n - 1
-            std::copy_n(input_row(static_cast<std::ptrdiff_t>(n) - 1 - static_cast<std::ptrdiff_t>(taps - 1) + static_cast<std::ptrdiff_t>(i)), qkv_dim,
-                        ring_before.data() + i * qkv_dim);
+            std::copy_n(input_row(static_cast<std::ptrdiff_t>(n) - 1 - static_cast<std::ptrdiff_t>(taps - 1) +
+                                  static_cast<std::ptrdiff_t>(i)),
+                        qkv_dim, ring_before.data() + i * qkv_dim);
         }
     }
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(dim));
     for (std::size_t t = 0; t < n; ++t) {
-        if (t + 1 == n) snapshot_.state[l] = state;
+        if (t + 1 == n) {
+            snapshot_.state[l] = state;
+        }
         pool_.run(heads, [&](std::size_t h) {
             const float* row = ssm_conv_out_.data() + t * qkv_dim;
             float q[kMaxSsmState], k[kMaxSsmState], d[kMaxSsmState];
             auto l2 = [&](const float* src, float* dst, float extra) {
                 float sum = 0.0f;
-                for (std::size_t i = 0; i < dim; ++i) sum += src[i] * src[i];
+                for (std::size_t i = 0; i < dim; ++i) {
+                    sum += src[i] * src[i];
+                }
                 const float inv = extra / std::sqrt(sum + c.rms_epsilon);
-                for (std::size_t i = 0; i < dim; ++i) dst[i] = src[i] * inv;
+                for (std::size_t i = 0; i < dim; ++i) {
+                    dst[i] = src[i] * inv;
+                }
             };
             const std::size_t kh = h % c.ssm_k_heads;  // fewer key heads than value heads: tiled (Qwen4)
             l2(row + kh * dim, q, q_scale);
@@ -845,16 +1023,21 @@ void Session::forward_recurrent(std::size_t l, std::size_t n) {
             rms_norm(head, layer.ssm_norm, c.rms_epsilon, head);
             const float* z = ssm_z_.data() + t * c.ssm_inner + h * dim;
             if (c.ssm_sigmoid_gate) {
-                for (std::size_t j = 0; j < dim; ++j) o[j] *= 1.0f / (1.0f + std::exp(-z[j]));
+                for (std::size_t j = 0; j < dim; ++j) {
+                    o[j] *= 1.0f / (1.0f + std::exp(-z[j]));
+                }
             } else {
-                for (std::size_t j = 0; j < dim; ++j) o[j] *= z[j] / (1.0f + std::exp(-z[j]));
+                for (std::size_t j = 0; j < dim; ++j) {
+                    o[j] *= z[j] / (1.0f + std::exp(-z[j]));
+                }
             }
         });
     }
     // The ring: the last taps - 1 inputs seen.
     for (std::size_t i = 0; i + 1 < taps; ++i) {
-        std::copy_n(input_row(static_cast<std::ptrdiff_t>(n) - static_cast<std::ptrdiff_t>(taps - 1) + static_cast<std::ptrdiff_t>(i)), qkv_dim,
-                    ring.data() + i * qkv_dim);
+        std::copy_n(input_row(static_cast<std::ptrdiff_t>(n) - static_cast<std::ptrdiff_t>(taps - 1) +
+                              static_cast<std::ptrdiff_t>(i)),
+                    qkv_dim, ring.data() + i * qkv_dim);
     }
     snapshot_.position = position_ + n - 1;
     snapshot_.valid = true;
@@ -871,13 +1054,16 @@ void Session::forward_attention(std::size_t l, std::size_t n) {
     // Qwen4's sparse attention: the indexer picks each token's blocks (or finds the attention dense).
     const bool qsa = c.architecture == Architecture::Qwen4 && layer.index_q.rows != 0;
     qsa_sparse_ = false;
-    if (qsa) qsa_select(l, n);
+    if (qsa) {
+        qsa_select(l, n);
+    }
     const std::size_t head_dim = c.head_dim_of(l);
     const std::size_t query_dim = static_cast<std::size_t>(c.head_count) * head_dim;
     const std::size_t kv_head_count = c.kv_head_count_of(l);
     const std::size_t heads_per_kv = c.head_count / kv_head_count;
     const std::size_t kv_dim = kv_head_count * head_dim;
-    const float attention_scale = c.attention_scale != 0.0f ? c.attention_scale : 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const float attention_scale =
+            c.attention_scale != 0.0f ? c.attention_scale : 1.0f / std::sqrt(static_cast<float>(head_dim));
     // A layer without its own K/V reads the cache of an earlier layer of its kind (Gemma 4).
     const std::size_t kv_layer = c.kv_layer_of(l);
     const bool own_kv = kv_layer == l;
@@ -917,7 +1103,9 @@ void Session::forward_attention(std::size_t l, std::size_t n) {
     const bool slides = c.layer_slides(l);
     pool_.run(n, [&](std::size_t t) {
         // The rotated width: the layer's head size, or the model's partial rotary dimension.
-        const std::size_t rope_dim = !c.layer_has_rope(l) ? 0 : slides ? head_dim : std::min<std::size_t>(c.rope_dim_of(), head_dim);
+        const std::size_t rope_dim = !c.layer_has_rope(l) ? 0
+                                     : slides             ? head_dim
+                                                          : std::min<std::size_t>(c.rope_dim_of(), head_dim);
         const std::span<const float> rope((slides ? rope_local_ : rope_).data() + t * rope_dim, rope_dim);
         if (!layer.query_bias.empty()) {
             add_bias({query_.data() + t * query_dim, query_dim}, layer.query_bias);
@@ -926,15 +1114,23 @@ void Session::forward_attention(std::size_t l, std::size_t n) {
         }
         for (std::size_t h = 0; h < c.head_count; ++h) {
             const std::span<float> q(query_.data() + t * query_dim + h * head_dim, head_dim);
-            if (!layer.query_norm.empty()) rms_norm(q, layer.query_norm, c.rms_epsilon, q);
+            if (!layer.query_norm.empty()) {
+                rms_norm(q, layer.query_norm, c.rms_epsilon, q);
+            }
             apply_rope(q, rope, c.rope_neox);
         }
-        if (!own_kv) return;
+        if (!own_kv) {
+            return;
+        }
         for (std::size_t h = 0; h < kv_head_count; ++h) {
             const std::span<float> k(new_keys + t * kv_dim + h * head_dim, head_dim);
             const std::span<float> v(new_values + t * kv_dim + h * head_dim, head_dim);
-            if (!layer.key_norm.empty()) rms_norm(k, layer.key_norm, c.rms_epsilon, k);
-            if (c.value_norm) rms_norm(v, {}, c.rms_epsilon, v);  // Gemma 4: V normalised, no weight
+            if (!layer.key_norm.empty()) {
+                rms_norm(k, layer.key_norm, c.rms_epsilon, k);
+            }
+            if (c.value_norm) {
+                rms_norm(v, {}, c.rms_epsilon, v);  // Gemma 4: V normalised, no weight
+            }
             apply_rope(k, rope, c.rope_neox);
             kernels::store_f16(k.data(), cache_row(keys, h, position_ + t), head_dim);
             kernels::store_f16(v.data(), cache_row(values, h, position_ + t), head_dim);
@@ -956,9 +1152,7 @@ void Session::forward_attention(std::size_t l, std::size_t n) {
         const std::size_t visible_last = position_ + t1;  // positions seen by the tile's last token
         // Scores: one row per (token, query head) of the tile.
         float* scores = scores_.data() + (t0 * c.head_count + kv * heads_per_kv) * length;
-        auto score_row = [&](std::size_t t, std::size_t g) {
-            return scores + ((t - t0) * c.head_count + g) * length;
-        };
+        auto score_row = [&](std::size_t t, std::size_t g) { return scores + ((t - t0) * c.head_count + g) * length; };
 
         // All the tile's queries (each token's heads for this key/value
         // head) against every position the last token sees; positions a
@@ -987,7 +1181,9 @@ void Session::forward_attention(std::size_t l, std::size_t n) {
                     float* row = score_row(t, g);
                     float max = -INFINITY;
                     for (std::size_t p = 0; p < visible; ++p) {
-                        if (p < visible_blocks * c.qsa_block && keep[p / c.qsa_block] == 0) row[p] = -INFINITY;
+                        if (p < visible_blocks * c.qsa_block && keep[p / c.qsa_block] == 0) {
+                            row[p] = -INFINITY;
+                        }
                         max = std::max(max, row[p]);
                     }
                     double sum = 0.0;
@@ -995,15 +1191,17 @@ void Session::forward_attention(std::size_t l, std::size_t n) {
                         row[p] = std::exp(row[p] - max);  // exp(-inf) = 0
                         sum += row[p];
                     }
-                    for (std::size_t p = 0; p < visible; ++p) row[p] = static_cast<float>(row[p] / sum);
+                    for (std::size_t p = 0; p < visible; ++p) {
+                        row[p] = static_cast<float>(row[p] / sum);
+                    }
                 }
             } else {
                 for (std::size_t g = 0; g < heads_per_kv; ++g) {
                     kernels::softmax_f32(std::span<float>(score_row(t, g) + start, visible - start));
                 }
             }
-            kernels::weighted_sum_f32(cache_row(values, kv, start), head_dim, visible - start,
-                                      score_row(t, 0) + start, length, heads_per_kv, head_dim,
+            kernels::weighted_sum_f32(cache_row(values, kv, start), head_dim, visible - start, score_row(t, 0) + start,
+                                      length, heads_per_kv, head_dim,
                                       attended_.data() + t * query_dim + kv * heads_per_kv * head_dim);
         }
     });
@@ -1019,7 +1217,9 @@ void Session::forward_attention(std::size_t l, std::size_t n) {
         pool_.run(n, [&](std::size_t t) {
             float* a = attended_.data() + t * query_dim;
             const float* g = attention_gate_.data() + t * query_dim;
-            for (std::size_t i = 0; i < query_dim; ++i) a[i] *= 1.0f / (1.0f + std::exp(-g[i]));
+            for (std::size_t i = 0; i < query_dim; ++i) {
+                a[i] *= 1.0f / (1.0f + std::exp(-g[i]));
+            }
         });
     }
     multiply(layer.attention_output, attended_.data(), n, projected_.data());
@@ -1056,13 +1256,17 @@ void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
         }
     };
     build_rope(rope_, c.rope_dim_of(), c.rope_base, c.rope_scale, true);
-    if (c.sliding_window != 0) build_rope(rope_local_, head_dim_local, c.rope_base_local, 1.0f, false);
+    if (c.sliding_window != 0) {
+        build_rope(rope_local_, head_dim_local, c.rope_base_local, 1.0f, false);
+    }
 
     for (std::size_t t = 0; t < n; ++t) {
         const std::span<float> h(hidden_.data() + t * embd, embd);
         embedding_row(model_.token_embedding(), static_cast<std::size_t>(tokens[t]), h);
         if (c.embedding_scale != 1.0f) {
-            for (float& v : h) v *= c.embedding_scale;
+            for (float& v : h) {
+                v *= c.embedding_scale;
+            }
         }
     }
     scores_.resize(n * c.head_count * length);
@@ -1080,7 +1284,9 @@ void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
             embedding_row(model_.ple_token_embedding(), static_cast<std::size_t>(tokens[t]), row);
             for (std::size_t l = 0; l < c.layer_count; ++l) {
                 const std::span<float> slice(ple_.data() + t * ple_all + l * ple_dim, ple_dim);
-                for (float& v : slice) v *= proj_scale;
+                for (float& v : slice) {
+                    v *= proj_scale;
+                }
                 rms_norm(slice, model_.ple_proj_norm(), c.rms_epsilon, slice);
                 for (std::size_t i = 0; i < ple_dim; ++i) {
                     slice[i] = (slice[i] + row[l * ple_dim + i] * table_scale) * 0.70710678f;
@@ -1109,7 +1315,9 @@ void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
             // conv_taps positions (kernel w[d][k], oldest first), then out_proj.
             const std::size_t taps = c.conv_taps;
             std::vector<std::uint16_t>& bx_cache = conv_cache_[l];
-            if (bx_cache.empty()) bx_cache.resize(max_context_ * embd);
+            if (bx_cache.empty()) {
+                bx_cache.resize(max_context_ * embd);
+            }
             {
                 const Timed timed(profile_.norm_rope);
                 pool_.run(n, [&](std::size_t t) {
@@ -1122,7 +1330,9 @@ void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
                 pool_.run(n, [&](std::size_t t) {  // the state first, every token's bx before any reads it
                     const float* b = conv_.data() + t * 3 * embd;
                     float* x = conv_.data() + t * 3 * embd + 2 * embd;  // x is overwritten with b * x
-                    for (std::size_t d = 0; d < embd; ++d) x[d] *= b[d];
+                    for (std::size_t d = 0; d < embd; ++d) {
+                        x[d] *= b[d];
+                    }
                     kernels::store_f16(x, bx_cache.data() + (position_ + t) * embd, embd);
                 });
                 pool_.run(n, [&](std::size_t t) {
@@ -1132,11 +1342,17 @@ void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
                     std::fill_n(out, embd, 0.0f);
                     std::vector<float> row(embd);
                     for (std::size_t k = 0; k < taps; ++k) {
-                        if (pos + k + 1 < taps) continue;  // before the start: zero state
+                        if (pos + k + 1 < taps) {
+                            continue;  // before the start: zero state
+                        }
                         kernels::load_f16(bx_cache.data() + (pos + k + 1 - taps) * embd, row.data(), embd);
-                        for (std::size_t d = 0; d < embd; ++d) out[d] += layer.conv_weight[d * taps + k] * row[d];
+                        for (std::size_t d = 0; d < embd; ++d) {
+                            out[d] += layer.conv_weight[d * taps + k] * row[d];
+                        }
                     }
-                    for (std::size_t d = 0; d < embd; ++d) out[d] *= gate[d];
+                    for (std::size_t d = 0; d < embd; ++d) {
+                        out[d] *= gate[d];
+                    }
                 });
             }
             multiply(layer.conv_out, attended_.data(), n, projected_.data());
@@ -1158,7 +1374,9 @@ void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
                     const std::span<float> ps(p, embd);
                     rms_norm(ps, layer.attention_post_norm, c.rms_epsilon, ps);
                 }
-                for (std::size_t i = 0; i < embd; ++i) h[i] += p[i];
+                for (std::size_t i = 0; i < embd; ++i) {
+                    h[i] += p[i];
+                }
                 rms_norm(rows(hidden_, t, embd), layer.feed_forward_norm, c.rms_epsilon, rows(normed_, t, embd));
             });
         }
@@ -1198,7 +1416,9 @@ void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
                     const std::span<float> ps(p, embd);
                     rms_norm(ps, layer.feed_forward_post_norm, c.rms_epsilon, ps);
                 }
-                for (std::size_t i = 0; i < embd; ++i) h[i] += p[i];
+                for (std::size_t i = 0; i < embd; ++i) {
+                    h[i] += p[i];
+                }
             });
         }
         if (ple_dim != 0) {
@@ -1214,11 +1434,15 @@ void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
                 float* h = hidden_.data() + t * embd;
                 const std::span<float> ps(projected_.data() + t * embd, embd);
                 rms_norm(ps, layer.ple_post_norm, c.rms_epsilon, ps);
-                for (std::size_t i = 0; i < embd; ++i) h[i] = (h[i] + ps[i]) * layer.out_scale;
+                for (std::size_t i = 0; i < embd; ++i) {
+                    h[i] = (h[i] + ps[i]) * layer.out_scale;
+                }
             });
         } else if (layer.out_scale != 1.0f) {
             pool_.run(n, [&](std::size_t t) {
-                for (float& v : rows(hidden_, t, embd)) v *= layer.out_scale;
+                for (float& v : rows(hidden_, t, embd)) {
+                    v *= layer.out_scale;
+                }
             });
         }
         if (std::getenv("BRISK_CPU_DEBUG") != nullptr) {  // the last token's residual after each layer
@@ -1228,8 +1452,9 @@ void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
                 sum += std::fabs(v);
                 peak = std::max(peak, std::fabs(v));
             }
-            std::fprintf(stderr, "layer %zu pos %zu: max|h| %.4f mean|h| %.6f  h[0..3] %.5f %.5f %.5f %.5f\n", l, position_ + n - 1, peak, sum / embd,
-                         hidden_[(n - 1) * embd], hidden_[(n - 1) * embd + 1], hidden_[(n - 1) * embd + 2], hidden_[(n - 1) * embd + 3]);
+            std::fprintf(stderr, "layer %zu pos %zu: max|h| %.4f mean|h| %.6f  h[0..3] %.5f %.5f %.5f %.5f\n", l,
+                         position_ + n - 1, peak, sum / embd, hidden_[(n - 1) * embd], hidden_[(n - 1) * embd + 1],
+                         hidden_[(n - 1) * embd + 2], hidden_[(n - 1) * embd + 3]);
         }
     }
 
@@ -1246,7 +1471,9 @@ void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
     }
     if (c.final_softcap != 0.0f) {
         const std::size_t count = (all_logits ? n : 1) * c.vocab_size;
-        for (std::size_t i = 0; i < count; ++i) logits_[i] = c.final_softcap * std::tanh(logits_[i] / c.final_softcap);
+        for (std::size_t i = 0; i < count; ++i) {
+            logits_[i] = c.final_softcap * std::tanh(logits_[i] / c.final_softcap);
+        }
     }
 
     position_ += n;

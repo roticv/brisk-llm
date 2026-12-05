@@ -20,11 +20,16 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
         // Exercise the accessors too: they must be safe on anything that parsed.
         for (const auto& [key, value] : file.metadata()) {
             if (const auto* array = std::get_if<brisk::GgufArray>(&value)) {
-                if (array->elem_type == brisk::GgufType::String) array->strings();
-                else if (array->elem_type == brisk::GgufType::F32) array->values<float>();
+                if (array->elem_type == brisk::GgufType::String) {
+                    array->strings();
+                } else if (array->elem_type == brisk::GgufType::F32) {
+                    array->values<float>();
+                }
             }
         }
-        for (const brisk::TensorInfo& t : file.tensors()) t.n_elements();
+        for (const brisk::TensorInfo& t : file.tensors()) {
+            t.n_elements();
+        }
     } catch (const std::runtime_error&) {
     }
     return 0;
