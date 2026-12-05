@@ -1101,10 +1101,13 @@ kernel void matmul_tq2_0(device const uchar* w0 [[buffer(0)]], device const ucha
 constant uint kTileFormat [[function_constant(0)]];
 // Grouped (a mixture of experts): w is a stack of expert matrices
 // p.expert_bytes apart and the activation rows are sorted by expert; tile y
-// is entry y of `tiles` (expert, first row, row count <= 64; tile_count of
-// them), taking that expert's matrix and those rows.
+// is entry y of `tiles` (expert, first row, row count <= 32; tile_count of
+// them), taking that expert's matrix and those rows. An expert sees only a
+// few of a batch's tokens (about 16 of 512 for 8 of 256 experts), so the
+// grouped tile is 32 tokens x 64 rows, each simdgroup 32 tokens x 16 rows.
 constant bool kGrouped [[function_constant(6)]];
 constant bool kIsGrouped = is_function_constant_defined(kGrouped) && kGrouped;
+constant uint kGroupTokens [[function_constant(7)]];  // the grouped tile's tokens: 16 or 32
 
 kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const half* x [[buffer(1)]],
                            device float* out [[buffer(2)]], constant MatmulParams& p [[buffer(3)]],
@@ -1139,12 +1142,18 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
         }
     }
 
-    const uint st = (sg / 2) * 32, sr = (sg % 2) * 32;  // this simdgroup's quarter of the tile
+    const bool narrow = kIsGrouped;                     // kGroupTokens tokens (see above)
+    const uint tokens = narrow ? kGroupTokens : 64;     // per tile
+    const uint token_blocks = narrow ? tokens / 8 : 4;  // 8-token blocks per simdgroup
+    const uint row_blocks = narrow ? 2 : 4;             // 8-row blocks per simdgroup
+    const uint st = narrow ? 0 : (sg / 2) * 32;         // this simdgroup's part of the tile: tokens
+    const uint sr = narrow ? sg * 16 : (sg % 2) * 32;   // and rows
     // This thread's weights (row r, the low or high nibbles of the step's
     // block, i.e. k = 0-15 or 16-31) and activation span (token t, columns
     // k0 .. k0 + 15) in each step.
     const uint r = tid / 2, high = tid % 2;
-    const uint t = tid % 64, k0 = (tid / 64) * 16;
+    // (Narrow: token t, columns k0 .. k0 + tokens / 4 - 1.)
+    const uint t = tid % tokens, k0 = (tid / tokens) * (32 * tokens / 128);
     const bool valid = t0 + t < t_end;
     const ulong row_bytes = kTileFormat == 0   ? (ulong)blocks * 18
                             : kTileFormat == 1 ? (ulong)(p.cols / 256) * 66
@@ -1152,7 +1161,7 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
     device const uchar* wrow = w + expert + (ulong)(row0 + r) * row_bytes;
     device const half4* xsrc = (device const half4*)(x + (t0 + (valid ? t : 0)) * p.cols + k0);
     threadgroup half* wdst = sa + 64 * ((high * 2) * 8 + r / 8) + r % 8;  // k = high * 16, then + 8 per block
-    threadgroup half4* xdst = (threadgroup half4*)(sb + 64 * ((t / 8) * 4 + k0 / 8) + 8 * (t % 8));
+    threadgroup half4* xdst = (threadgroup half4*)(sb + 64 * ((t / 8) * 4 + k0 / 8) + 8 * (t % 8) + k0 % 8);
     const uint shift = high * 4;
 
     half wd;
@@ -1182,7 +1191,7 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
                 wq[i] = blk->qs[i];
             }
         }
-        for (uint k = 0; k < 4; ++k) {
+        for (uint k = 0; k < tokens / 16; ++k) {
             xv[k] = valid ? xsrc[b * 8 + k] : half4(0.0h);
         }
     };
@@ -1200,9 +1209,13 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
             wdst[64 * 8 * kb + 8 * (kr + 3)] = v.w;
         }
         xdst[0] = xv[0];
-        xdst[1] = xv[1];
-        xdst[16] = xv[2];  // next k block: 64 halves = 16 half4 further
-        xdst[17] = xv[3];
+        if (tokens >= 32) {
+            xdst[1] = xv[1];
+        }
+        if (!narrow) {
+            xdst[16] = xv[2];  // next k block: 64 halves = 16 half4 further
+            xdst[17] = xv[3];
+        }
     };
 
     load(0);
@@ -1215,14 +1228,14 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
 
         for (uint kb = 0; kb < 4; ++kb) {
             simdgroup_half8x8 ma[4], mb[4];
-            for (uint i = 0; i < 4; ++i) {
+            for (uint i = 0; i < row_blocks; ++i) {
                 simdgroup_load(ma[i], sa + 64 * (kb * 8 + sr / 8 + i), 8);
             }
-            for (uint j = 0; j < 4; ++j) {
+            for (uint j = 0; j < token_blocks; ++j) {
                 simdgroup_load(mb[j], sb + 64 * ((st / 8 + j) * 4 + kb), 8);
             }
-            for (uint j = 0; j < 4; ++j) {
-                for (uint i = 0; i < 4; ++i) {
+            for (uint j = 0; j < token_blocks; ++j) {
+                for (uint i = 0; i < row_blocks; ++i) {
                     simdgroup_multiply_accumulate(acc[j][i], mb[j], ma[i], acc[j][i]);
                 }
             }
@@ -1233,16 +1246,16 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
     // Stage through shared memory 32 tokens at a time, apply the epilogue and
     // write the tokens that exist.
     threadgroup float* tile = (threadgroup float*)shared4;  // [token][row], 32 x 64
-    for (uint pass = 0; pass < 2; ++pass) {
-        if (sg / 2 == pass) {
-            for (uint j = 0; j < 4; ++j) {
-                for (uint i = 0; i < 4; ++i) {
+    for (uint pass = 0; pass < (narrow ? 1u : 2u); ++pass) {
+        if (narrow || sg / 2 == pass) {
+            for (uint j = 0; j < token_blocks; ++j) {
+                for (uint i = 0; i < row_blocks; ++i) {
                     simdgroup_store(acc[j][i], tile + (8 * j) * 64 + sr + 8 * i, 64);
                 }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < 32 * 64; i += 128) {
+        for (uint i = tid; i < (narrow ? tokens : 32u) * 64; i += 128) {
             const uint tt = pass * 32 + i / 64, rr = i % 64;
             if (t0 + tt < t_end) {
                 const ulong o = (ulong)(t0 + tt) * p.rows + row0 + rr;
@@ -1794,11 +1807,12 @@ kernel void hc_combine(device float* h [[buffer(0)]], device const float* inject
 // logits, the top `used` renormalised (the sum clamped as llama.cpp does), and
 // the shared expert's scale sigmoid(shared_w . x). moe_group: the assignments
 // (token, k) sorted by expert (stable), each one's position in that order
-// (slot), and the tiles of at most 64 rows of one expert for the grouped tile
+// (slot), and the tiles of at most 32 rows of one expert for the grouped tile
 // multiply. moe_gather copies each assignment's input row; moe_combine sums
 // the weighted expert outputs and the scaled shared expert into o.
 struct MoeParams {
     uint n, experts, used, dim;
+    uint tile;  // moe_group: rows per tile (the grouped tile's tokens)
 };
 
 kernel void moe_route(device const float* logits [[buffer(0)]], device const float* x [[buffer(1)]],
@@ -1910,8 +1924,8 @@ kernel void moe_group(device const uint* choice [[buffer(0)]], device const floa
         uint running = 0, nt = 0;
         for (uint e = 0; e < p.experts; ++e) {
             first[e] = running;
-            for (uint s = 0; s < count[e]; s += 64) {
-                tiles[nt++] = uint4(e, running + s, min(64u, count[e] - s), 0);
+            for (uint s = 0; s < count[e]; s += p.tile) {  // the grouped tile's tokens
+                tiles[nt++] = uint4(e, running + s, min(p.tile, count[e] - s), 0);
             }
             running += count[e];
         }

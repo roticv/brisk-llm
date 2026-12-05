@@ -79,8 +79,11 @@ struct HcParams {
     float eps, inv;
 };
 struct MoeParams {
-    uint32_t n, experts, used, dim;
+    uint32_t n, experts, used, dim, tile;
 };
+// Tokens per tile of the grouped expert multiply (the kernel takes 16 or 32;
+// on Qwen4's 497-token prompt the two were within 1%).
+constexpr uint32_t kExpertTile = 32;
 struct NgramConvParams {
     uint32_t n, dim, taps, spacing;
 };
@@ -429,6 +432,7 @@ struct MetalSession::Impl {
         [constants setConstantValue:&format type:MTLDataTypeUInt atIndex:0];
         const bool grouped = true;
         [constants setConstantValue:&grouped type:MTLDataTypeBool atIndex:6];
+        [constants setConstantValue:&kExpertTile type:MTLDataTypeUInt atIndex:7];
         NSError* error = nil;
         id<MTLFunction> fn = [library newFunctionWithName:@"matmul_q4_0_mm" constantValues:constants error:&error];
         if (fn == nil) {
@@ -665,12 +669,12 @@ struct MetalSession::Impl {
             fail("columns not a multiple of 32: " + name);
         }
         const std::size_t blocks = m.cols / 32;
-        std::vector<BlockQ8_0> q(m.rows * blocks);
+        std::vector<BlockQ8_0> quantised(m.rows * blocks);
         for (std::size_t r = 0; r < m.rows; ++r) {
-            quantize_q8_0(m.f32_row(r).data(), q.data() + r * blocks, m.cols);
+            quantize_q8_0(m.f32_row(r).data(), quantised.data() + r * blocks, m.cols);
         }
-        id<MTLBuffer> b = [device newBufferWithBytes:q.data()
-                                              length:q.size() * sizeof(BlockQ8_0)
+        id<MTLBuffer> b = [device newBufferWithBytes:quantised.data()
+                                              length:quantised.size() * sizeof(BlockQ8_0)
                                              options:MTLResourceStorageModeShared];
         if (b == nil) {
             fail("cannot allocate a GPU buffer for " + name);
@@ -800,7 +804,7 @@ struct MetalSession::Impl {
             moe_token = make(assignments * 4);
             moe_aweight = make(assignments * 4);
             moe_expert = make(assignments * 4);
-            moe_tiles = make((assignments / 64 + c.expert_count + 1) * 16);
+            moe_tiles = make((assignments / kExpertTile + c.expert_count + 1) * 16);
             moe_tile_count = make(4);
             moe_x = make(assignments * embd * 4);
             moe_x_h = make(assignments * embd * 2);
@@ -1473,7 +1477,9 @@ struct MetalSession::Impl {
         const ModelConfig& c = model.config();
         const std::size_t n_assign = n_tokens * c.expert_used;
         if (tiled(n_tokens)) {
-            const std::size_t max_tiles = (n_assign + 63) / 64 + std::min<std::size_t>(c.expert_count, n_assign);
+            // moe_group's tiles: at most kExpertTile rows of one expert each.
+            const std::size_t max_tiles =
+                    (n_assign + kExpertTile - 1) / kExpertTile + std::min<std::size_t>(c.expert_count, n_assign);
             auto tile = [&](const Buf& m, uint32_t m_stride, Mode mode, Act o) {
                 [enc setComputePipelineState:grouped_tile(m.format)];
                 set(enc, m, 0);
@@ -1534,7 +1540,7 @@ struct MetalSession::Impl {
         const ModelConfig& c = model.config();
         const std::size_t embd = c.embedding_dim, n_assign = n * c.expert_used;
         const Act normed_a{normed, normed_h}, gate_a{gate, gate_h};
-        const MoeParams mp{static_cast<uint32_t>(n), c.expert_count, c.expert_used, c.embedding_dim};
+        const MoeParams mp{static_cast<uint32_t>(n), c.expert_count, c.expert_used, c.embedding_dim, kExpertTile};
         encode_matmul(enc, {Target{&g.router, c.expert_count, Act{router_out, nil}}}, embd, normed_a, n);
         [enc setComputePipelineState:k4.moe_route];
         set(enc, router_out, 0);
