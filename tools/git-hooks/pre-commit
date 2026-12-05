@@ -1,0 +1,38 @@
+#!/bin/sh
+# Runs clang-format (.clang-format at the root) on the staged C++, Objective-C++
+# and Metal files. A file staged whole is formatted in place and re-staged; a
+# file with unstaged changes as well is left alone and the commit stops, so
+# formatting never mixes unstaged work into the commit.
+#
+# Enable once per clone: git config core.hooksPath tools/git-hooks
+
+if ! command -v clang-format >/dev/null 2>&1; then
+    echo "pre-commit: clang-format not found (brew install clang-format)" >&2
+    exit 1
+fi
+
+status=0
+files=$(git diff --cached --name-only --diff-filter=ACMR -- \
+    '*.cpp' '*.h' '*.mm' '*.metal' '*.inc' | grep -v '^third_party/' | grep -v 'unicode_tables.inc$')
+
+for f in $files; do
+    # clang-format has no Metal mode; Metal is C++ to it.
+    case "$f" in
+        *.metal) as="${f%.metal}.cpp" ;;
+        *) as="$f" ;;
+    esac
+    formatted=$(git show ":$f" | clang-format --assume-filename="$as")
+    if [ "$formatted" = "$(git show ":$f")" ]; then
+        continue
+    fi
+    if git diff --quiet -- "$f"; then
+        clang-format -i --assume-filename="$as" "$f"
+        git add -- "$f"
+        echo "pre-commit: formatted $f"
+    else
+        echo "pre-commit: $f needs clang-format but has unstaged changes;" >&2
+        echo "            run 'clang-format -i $f', review and stage it" >&2
+        status=1
+    fi
+done
+exit $status

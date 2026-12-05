@@ -1,0 +1,23 @@
+# Matches the existing hand style; the main rule is braces around every
+# control statement's body, each on its own lines.
+BasedOnStyle: Google
+Standard: c++20
+IndentWidth: 4
+ContinuationIndentWidth: 8
+AccessModifierOffset: -4
+IndentCaseLabels: true
+ColumnLimit: 120
+PointerAlignment: Left
+DerivePointerAlignment: false
+SortIncludes: Never
+IncludeBlocks: Preserve
+InsertBraces: true
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: All
+AllowShortLambdasOnASingleLine: All
+AlignTrailingComments: true
+SpacesBeforeTrailingComments: 2
+ReflowComments: false

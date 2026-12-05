@@ -64,6 +64,14 @@ Then point a chat front-end on another machine at `http://raspberrypi.local:8080
 
 `brisk generate` prints a timing line to stderr. `BRISK_EVAL_CHUNK=1` makes `perplexity` score one token at a time (the generation kernels rather than the batched ones); `BRISK_PROFILE=1` adds a per-phase breakdown on the CPU, `BRISK_GPU_PROFILE=1` per kernel class on the GPU (each class timed in its own command buffer, so small ones read high), `BRISK_GPU_TIME=1` the GPU time of each batch; `BRISK_GPU_LAYERS=<n>` evaluates only the first n layers while `BRISK_GPU_DEBUG=1` prints each intermediate buffer's magnitude and non-finite count and the last token's residual, and `BRISK_CPU_DEBUG=1` prints the same residual after each layer on the CPU, so the two backends can be compared layer by layer. `BRISK_KERNELS=generic|neon|dotprod|i8mm` caps the kernel set in use. Model files go in `models/` (ignored by git); `brisk pull` fetches the ones brisk is checked against (`src/catalog.cpp`: a published GGUF per family), and the pure Q4_0 files used in some benchmarks are made with `llama-quantize --pure`.
 
+## Code style
+
+`.clang-format` holds the style; every control statement's body is braced. Enable the pre-commit hook once per clone, which formats the staged C++, Objective-C++ and Metal files (`brew install clang-format`):
+
+```
+git config core.hooksPath tools/git-hooks
+```
+
 ## Tests
 
 ```
