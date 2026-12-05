@@ -190,6 +190,7 @@ struct MetalSession::Impl {
 
     Impl(const Model& m, std::span<const std::byte> f, std::size_t max_ctx) : model(m), file(f) {
         const ModelConfig& c = model.config();
+        if (c.architecture == Architecture::Qwen4) fail("Qwen4 runs on the CPU only so far (no --gpu)");
         max_context = max_ctx == 0 ? c.context_length : std::min<std::size_t>(max_ctx, c.context_length);
         max_context = (max_context + 7) / 8 * 8;  // the attention kernel reads keys in blocks of 8 positions
 

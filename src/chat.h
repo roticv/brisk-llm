@@ -34,7 +34,7 @@ std::string gemma4_arguments_to_json(std::string_view text);
 // A turn format. Chosen from the file's chat_template (several families
 // share one: SmolLM2 is a Llama that speaks ChatML), with the architecture
 // as the fallback.
-enum class ChatFormat { ChatML, Qwen3, Llama3, Gemma3, Gemma4, Mistral, DeepSeek, Phi, BitNet, SmolLM3, Qwen35 };
+enum class ChatFormat { ChatML, Qwen3, Llama3, Gemma3, Gemma4, Mistral, DeepSeek, Phi, BitNet, SmolLM3, Qwen35, Qwen4 };
 
 ChatFormat chat_format_of(const GgufFile& file);
 
@@ -45,6 +45,7 @@ struct ChatOptions {
     std::vector<std::string> tools;  // tool definitions as JSON text (OpenAI's {"type": "function", "function": ...})
     std::string default_system;      // ChatML: the system prompt the template supplies when the conversation has none
     bool empty_thought = false;      // Gemma 4 12B: the template prefills an empty thought block (thinking off)
+    std::string reasoning_effort;    // Qwen4: xhigh, high, low or off (empty: high, or off when `think` is false)
 };
 
 // The system prompt a ChatML template inserts when the conversation has none

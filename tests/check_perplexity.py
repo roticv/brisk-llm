@@ -30,7 +30,7 @@ def perplexity(brisk, model, text, gpu):
     command = [brisk, "perplexity", str(model), "-f", str(text)] + (["--gpu"] if gpu else [])
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
-        if gpu and "Metal backend needs" in result.stderr:
+        if gpu and ("Metal backend needs" in result.stderr or "runs on the CPU only" in result.stderr):
             return None
         if gpu and "no Metal device" in result.stderr:
             print("no Metal device on this machine; GPU check skipped")

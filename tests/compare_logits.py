@@ -19,6 +19,7 @@ Needs build/llama_ref (see tests/ref/build.sh).
 """
 
 import array
+import os
 import pathlib
 import subprocess
 import sys
@@ -36,7 +37,14 @@ TOLERANCE = 0.05
 # equally valid summation orders land anywhere in that band.
 QUANTIZED_MAX = 1.5
 QUANTIZED_MEAN = 0.3
+# Mixture-of-experts models are noisier: a rounding difference can change a
+# token's experts. On Qwen4-35B-A3B Q4_K_M llama.cpp's CPU and Metal paths
+# disagree by max 1.3-2.8 (mean 0.18-0.36) on prompts 3, 4 and 6 (2026-12-04),
+# as much as brisk differs from llama.cpp's CPU path there, so those prompts
+# fail these bars without being wrong. Perplexity is the check for that model.
 
+# BRISK_THREADS: brisk's thread count (its default otherwise; fewer when the cores are busy).
+THREADS = ["-t", os.environ["BRISK_THREADS"]] if os.environ.get("BRISK_THREADS") else []
 PROMPTS = [
     "The capital of France is",
     "Once upon a time, in a small village by the sea, there lived",
@@ -84,7 +92,7 @@ def main():
             theirs = run([str(ROOT / "build" / "llama_ref"), "eval", model, str(prompt_path), str(GENERATE),
                           str(tmp / "ref.bin")])
             ours = run([brisk, "generate", model, "-f", str(prompt_path), "-n", str(GENERATE), "--ids", "--no-stop",
-                        "--dump-logits", str(tmp / "ours.bin")])
+                        "--dump-logits", str(tmp / "ours.bin")] + THREADS)
 
             ref_logits = read_logits(tmp / "ref.bin")
             our_logits = read_logits(tmp / "ours.bin")

@@ -210,6 +210,9 @@ std::uint16_t float_to_half(float f);  // round to nearest, ties to even
 void quantize_q8_0(const float* x, BlockQ8_0* out, std::size_t count);
 void quantize_q8_k(const float* x, BlockQ8_K* out, std::size_t count, int bits = 8);
 void dequantize_q4_0(const BlockQ4_0* blocks, float* out, std::size_t count);
+// IQ4_NL: Q4_0's block layout, each nibble an index into a fixed non-linear table
+// (ggml's kvalues_iq4nl). Only rows are fetched (Qwen4's n-gram table); there is no kernel.
+void dequantize_iq4_nl(const BlockQ4_0* blocks, float* out, std::size_t count);
 void dequantize_q4_1(const BlockQ4_1* blocks, float* out, std::size_t count);
 void dequantize_q5_0(const BlockQ5_0* blocks, float* out, std::size_t count);
 void dequantize_q8_0(const BlockQ8_0* blocks, float* out, std::size_t count);

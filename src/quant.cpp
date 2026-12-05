@@ -204,6 +204,18 @@ void dequantize_q4_0(const BlockQ4_0* blocks, float* out, std::size_t count) {
     }
 }
 
+void dequantize_iq4_nl(const BlockQ4_0* blocks, float* out, std::size_t count) {
+    static constexpr std::int8_t kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    for (std::size_t b = 0; b < count / kBlockSize; ++b) {
+        const float d = half_to_float(blocks[b].d);
+        float* y = out + b * kBlockSize;
+        for (std::size_t i = 0; i < kBlockSize / 2; ++i) {
+            y[i] = static_cast<float>(kValues[blocks[b].qs[i] & 0x0F]) * d;
+            y[i + kBlockSize / 2] = static_cast<float>(kValues[blocks[b].qs[i] >> 4]) * d;
+        }
+    }
+}
+
 void dequantize_q4_1(const BlockQ4_1* blocks, float* out, std::size_t count) {
     for (std::size_t b = 0; b < count / kBlockSize; ++b) {
         const float d = half_to_float(blocks[b].d);

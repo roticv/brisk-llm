@@ -20,6 +20,7 @@
 #include "gguf.h"
 #include "kernels.h"
 #include "mapped_file.h"
+#include "model_files.h"
 #include "model.h"
 #if BRISK_METAL
 #include "metal/metal_session.h"
@@ -80,8 +81,8 @@ struct ValuePrinter {
 };
 
 int cmd_info(const std::string& path, bool list_tensors) {
-    const brisk::MappedFile mapped(path);
-    const brisk::GgufFile file = brisk::GgufFile::parse(mapped.bytes());
+    const brisk::ModelFiles files(path);
+    const brisk::GgufFile& file = files.gguf();
 
     std::printf("GGUF v%u, %zu metadata entries, %zu tensors\n\n", file.version(), file.metadata().size(),
                 file.tensors().size());
@@ -128,8 +129,8 @@ void print_ids(const std::vector<brisk::Token>& ids) {
 // printed per record; it exists so tests can cover text with any bytes in it.
 int cmd_tokenize(const std::string& model_path, bool parse_special, const std::string& batch_path,
                  const std::string& text) {
-    const brisk::MappedFile mapped(model_path);
-    const brisk::GgufFile file = brisk::GgufFile::parse(mapped.bytes());
+    const brisk::ModelFiles files(model_path);
+    const brisk::GgufFile& file = files.gguf();
     const brisk::Tokenizer tokenizer(file);
 
     if (batch_path.empty()) {
@@ -175,8 +176,8 @@ double seconds_since(std::chrono::steady_clock::time_point start) {
 
 int cmd_generate(const GenerateOptions& options) {
     const auto load_start = std::chrono::steady_clock::now();
-    const brisk::MappedFile mapped(options.model_path);
-    const brisk::GgufFile file = brisk::GgufFile::parse(mapped.bytes());
+    const brisk::ModelFiles files(options.model_path);
+    const brisk::GgufFile& file = files.gguf();
     const brisk::Tokenizer tokenizer(file);
 
     std::string text = options.prompt;
@@ -197,13 +198,14 @@ int cmd_generate(const GenerateOptions& options) {
 
     // Room for the prompt, the answer, and a round of speculative guesses.
     const std::size_t max_context = prompt.size() + options.max_tokens + options.draft_tokens + 1;
+    if (options.gpu && config.architecture == brisk::Architecture::Qwen4) throw std::runtime_error("Qwen4 runs on the CPU only so far (no --gpu)");
     brisk::check_memory(brisk::estimate_memory(file, config, /*repack=*/!options.gpu, max_context), max_context, "generate");
     const brisk::Model model(file, /*repack=*/!options.gpu);
     const double load_seconds = seconds_since(load_start);
     std::unique_ptr<brisk::Engine> engine;
     if (options.gpu) {
 #if BRISK_METAL
-        engine = std::make_unique<brisk::MetalSession>(model, mapped.bytes(), max_context);
+        engine = std::make_unique<brisk::MetalSession>(model, files.bytes(), max_context);
 #else
         throw std::runtime_error("this build has no GPU backend");
 #endif
@@ -234,16 +236,14 @@ int cmd_generate(const GenerateOptions& options) {
     if (!options.draft.empty()) {
         // Speculative decoding reproduces greedy output exactly, so it only applies there.
         if (options.sampler.temperature > 0.0f) throw std::runtime_error("--draft requires greedy sampling (--temp 0)");
-        std::unique_ptr<brisk::MappedFile> draft_mapped;
-        std::unique_ptr<brisk::GgufFile> draft_file;
+        std::unique_ptr<brisk::ModelFiles> draft_files;
         std::unique_ptr<brisk::Model> draft_model;
         std::unique_ptr<brisk::Drafter> drafter;
         if (options.draft == "lookup") {
             drafter = std::make_unique<brisk::LookupDrafter>();
         } else {
-            draft_mapped = std::make_unique<brisk::MappedFile>(options.draft);
-            draft_file = std::make_unique<brisk::GgufFile>(brisk::GgufFile::parse(draft_mapped->bytes()));
-            draft_model = std::make_unique<brisk::Model>(*draft_file);
+            draft_files = std::make_unique<brisk::ModelFiles>(options.draft);
+            draft_model = std::make_unique<brisk::Model>(draft_files->gguf());
             if (draft_model->config().vocab_size != model.config().vocab_size) {
                 throw std::runtime_error("the draft model's vocabulary differs from the target's");
             }
@@ -322,20 +322,21 @@ int cmd_generate(const GenerateOptions& options) {
 // Scores a text: the model's perplexity over it, the standard check that an
 // implementation is right, since kernel errors raise it and rounding noise averages out.
 int cmd_perplexity(const std::string& model_path, const std::string& text, std::size_t threads, bool gpu) {
-    const brisk::MappedFile mapped(model_path);
-    const brisk::GgufFile file = brisk::GgufFile::parse(mapped.bytes());
+    const brisk::ModelFiles files(model_path);
+    const brisk::GgufFile& file = files.gguf();
     const brisk::Tokenizer tokenizer(file);
     const std::vector<brisk::Token> tokens = tokenizer.encode(text);
     if (tokens.size() < 2) throw std::runtime_error("the text is too short to score");
     const brisk::ModelConfig config = brisk::Model::parse_config(file);
     if (tokens.size() > config.context_length) throw std::runtime_error("the text exceeds the context length");
+    if (gpu && config.architecture == brisk::Architecture::Qwen4) throw std::runtime_error("Qwen4 runs on the CPU only so far (no --gpu)");
     brisk::check_memory(brisk::estimate_memory(file, config, /*repack=*/!gpu, tokens.size()), tokens.size(), "perplexity");
     const brisk::Model model(file, /*repack=*/!gpu);
 
     std::unique_ptr<brisk::Engine> engine;
     if (gpu) {
 #if BRISK_METAL
-        engine = std::make_unique<brisk::MetalSession>(model, mapped.bytes(), tokens.size());
+        engine = std::make_unique<brisk::MetalSession>(model, files.bytes(), tokens.size());
 #else
         throw std::runtime_error("this build has no GPU backend");
 #endif
@@ -419,8 +420,8 @@ int run(const std::vector<std::string>& args) {
         if (memory) {
             // brisk info --memory <model> [<context>]: what a session needs, CPU and GPU, against what is free.
             if (args.size() < 3 || args.size() > 4) return usage();
-            const brisk::MappedFile mapped(args[2]);
-            const brisk::GgufFile file = brisk::GgufFile::parse(mapped.bytes());
+            const brisk::ModelFiles files(args[2]);
+            const brisk::GgufFile& file = files.gguf();
             const brisk::ModelConfig config = brisk::Model::parse_config(file);
             const std::size_t context = args.size() == 4 ? std::stoul(args[3]) : std::min<std::size_t>(config.context_length, 8192);
             std::printf("context %zu tokens\nCPU: %s\nGPU: %s\navailable now: %.2f GB\n", context,
@@ -493,8 +494,8 @@ int run(const std::vector<std::string>& args) {
         // brisk template <model> (<role> <content>)...: the rendered chat prompt, for checks against llama.cpp.
         // brisk template <model> --json <request.json>: the same from an OpenAI chat request (tools, thinking).
         if (args.size() == 4 && args[2] == "--json") {
-            const brisk::MappedFile mapped(args[1]);
-            const brisk::GgufFile file = brisk::GgufFile::parse(mapped.bytes());
+            const brisk::ModelFiles files(args[1]);
+            const brisk::GgufFile& file = files.gguf();
             std::ifstream in(args[3]);
             const nlohmann::ordered_json body = nlohmann::ordered_json::parse(in);
             std::vector<brisk::ChatMessage> messages;
@@ -504,8 +505,8 @@ int run(const std::vector<std::string>& args) {
             return 0;
         }
         if (args.size() < 4 || args.size() % 2 != 0) return usage();
-        const brisk::MappedFile mapped(args[1]);
-        const brisk::GgufFile file = brisk::GgufFile::parse(mapped.bytes());
+        const brisk::ModelFiles files(args[1]);
+        const brisk::GgufFile& file = files.gguf();
         std::vector<brisk::ChatMessage> messages;
         for (std::size_t i = 2; i + 1 < args.size(); i += 2) messages.push_back({args[i], args[i + 1]});
         const std::string text = brisk::render_chat(file, messages);

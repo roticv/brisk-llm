@@ -98,6 +98,7 @@ private:
     // BPE works on symbol ids. Ids below vocab_size() are token ids; higher
     // ids are merge operands or results that are not themselves tokens.
     std::unordered_map<std::string, std::uint32_t> symbol_ids_;
+    bool ignore_merges_ = false;  // a pre-tokenized piece found whole in the vocabulary is emitted as is
     std::vector<std::string> extra_symbols_;
     std::uint32_t byte_symbols_[256] = {};
     std::unordered_map<std::uint64_t, Merge> merges_;

@@ -744,12 +744,75 @@ std::string render_phi(const std::vector<ChatMessage>& messages, const ChatOptio
     return out;
 }
 
+// Qwen4: a system turn the template always opens with the reasoning effort
+// (and the tools), then each message as its own ChatML turn, contents as sent
+// (user and system untrimmed). An assistant turn is
+// <think>reasoning</think>content then its <tool_call> blocks, reasoning kept
+// in every turn (the template's preserve_thinking default); a tool result is a
+// turn of role tool. The generation prompt opens <think>, closed at once when
+// the effort is off. (The template's reordering of tool results by
+// tool_call_id is not reproduced: results are rendered in the order sent.)
+std::string render_qwen4(const std::vector<ChatMessage>& messages, const ChatOptions& o) {
+    std::string effort = o.reasoning_effort;
+    if (effort.empty()) effort = o.think ? "high" : "off";
+    if (effort != "xhigh" && effort != "high" && effort != "low" && effort != "off") {
+        throw std::runtime_error("chat: Qwen4 takes reasoning effort xhigh, high, low or off, not '" + effort + "'");
+    }
+    std::string out = "<|im_start|>system\nReasoning effort is set to " + effort + ".";
+    if (!o.tools.empty()) {
+        out += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+               "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for (const std::string& t : o.tools) out += python_json(t) + "\n";
+        out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+               "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+    }
+    out += "<|im_end|>\n";
+    for (const ChatMessage& m : messages) {
+        check_role(m, true);
+        if (m.role == "system" || m.role == "developer" || m.role == "user") {
+            out += "<|im_start|>" + std::string(m.role == "developer" ? "system" : m.role) + "\n" + m.content + "<|im_end|>\n";
+        } else if (m.role == "assistant") {
+            const std::string reasoning(trim(m.reasoning));
+            out += "<|im_start|>assistant\n<think>";
+            if (effort == "off" && reasoning.empty()) {
+                out += "</think>";
+            } else {
+                out += reasoning + "</think>";
+            }
+            out += std::string(trim(m.content));
+            for (const ToolCall& call : m.tool_calls) {
+                out += "<tool_call>\n<function=" + call.name + ">\n";
+                const ojson args = ojson::parse(call.arguments, nullptr, false);
+                if (args.is_object()) {
+                    for (const auto& [key, value] : args.items()) {
+                        out += "<parameter=" + key + ">\n";
+                        out += value.is_string() ? value.get<std::string>() : python_json(value.dump());
+                        out += "\n</parameter>\n";
+                    }
+                } else if (!args.is_null() && !(args.is_string() && trim(args.get<std::string>()).empty()) && !trim(call.arguments).empty()) {
+                    throw std::runtime_error("chat: Qwen4 tool call arguments must be a JSON object");
+                }
+                out += "</function>\n</tool_call>";
+            }
+            out += "<|im_end|>\n";
+        } else {  // tool
+            out += "<|im_start|>tool\n" + m.content + "\n<|im_end|>\n";
+        }
+    }
+    if (o.generation_prompt) {
+        out += "<|im_start|>assistant\n<think>";
+        if (effort == "off") out += "</think>";
+    }
+    return out;
+}
+
 }  // namespace
 
 ChatFormat chat_format_of(const GgufFile& file) {
     const std::string_view tmpl = file.get<std::string_view>("tokenizer.chat_template").value_or("");
     if (tmpl.find("<|im_start|>") != std::string_view::npos) {
         if (tmpl.find("Reasoning Mode:") != std::string_view::npos) return ChatFormat::SmolLM3;
+        if (tmpl.find("Reasoning effort is set to") != std::string_view::npos) return ChatFormat::Qwen4;
         if (tmpl.find("<function=") != std::string_view::npos) return ChatFormat::Qwen35;
         return tmpl.find("<think>") != std::string_view::npos ? ChatFormat::Qwen3 : ChatFormat::ChatML;
     }
@@ -771,6 +834,7 @@ ChatFormat chat_format_of(const GgufFile& file) {
         case Architecture::LFM2: return ChatFormat::ChatML;
         case Architecture::SmolLM3: return ChatFormat::SmolLM3;
         case Architecture::Qwen35: return ChatFormat::Qwen35;
+        case Architecture::Qwen4: return ChatFormat::Qwen4;
     }
     throw std::runtime_error("chat: no template for this file");
 }
@@ -905,7 +969,7 @@ std::string gemma4_arguments_to_json(std::string_view text) {
 
 bool chat_format_has_tools(ChatFormat format) {
     return format == ChatFormat::ChatML || format == ChatFormat::Qwen3 || format == ChatFormat::Llama3 || format == ChatFormat::Gemma4 ||
-           format == ChatFormat::Qwen35;
+           format == ChatFormat::Qwen35 || format == ChatFormat::Qwen4;
 }
 
 std::string render_chat(ChatFormat format, const std::vector<ChatMessage>& messages, const ChatOptions& options) {
@@ -929,6 +993,7 @@ std::string render_chat(ChatFormat format, const std::vector<ChatMessage>& messa
         case ChatFormat::BitNet: return render_bitnet(messages, options);
         case ChatFormat::SmolLM3: return render_smollm3(messages, options);
         case ChatFormat::Qwen35: return render_qwen35(messages, options);
+        case ChatFormat::Qwen4: return render_qwen4(messages, options);
     }
     throw std::runtime_error("chat: unknown format");
 }

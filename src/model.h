@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <string>
+#include <unordered_map>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -28,6 +30,8 @@ enum class Architecture {
     LFM2,    // Liquid LFM2: short-convolution layers (gated 3-tap causal conv) between attention layers
     SmolLM3, // Llama-shaped, with every fourth layer attending without RoPE (NoPE)
     Qwen35,  // Qwen3.5: Gated DeltaNet (linear attention) layers with every fourth layer gated full attention
+    Qwen4,   // Qwen4 MoE (qwen4exp): Qwen3.5's layers with mixture-of-experts feed-forwards, hyper-connections
+             // in place of the norms, sparse attention (QSA) and an n-gram hash embedding
 };
 
 // Query heads per key/value head, at most (the attention tiles size their query arrays by it).
@@ -102,11 +106,41 @@ struct ModelConfig {
     // a per-head ssm_state x ssm_state matrix state (ssm_v_heads heads of
     // ssm_inner / ssm_v_heads values), gated by a SiLU of a second projection.
     // Its attention layers carry a sigmoid gate in the query projection.
-    bool layer_is_recurrent(std::size_t layer) const { return architecture == Architecture::Qwen35 && kv_head_count_of(layer) == 0; }
+    bool layer_is_recurrent(std::size_t layer) const { return has_recurrent() && kv_head_count_of(layer) == 0; }
+    bool has_recurrent() const { return architecture == Architecture::Qwen35 || architecture == Architecture::Qwen4; }
     bool attention_gate = false;
     std::uint32_t ssm_state = 0, ssm_k_heads = 0, ssm_v_heads = 0, ssm_inner = 0, ssm_conv = 0;
     std::size_t ssm_qkv_dim() const { return 2 * std::size_t{ssm_k_heads} * ssm_state + ssm_inner; }
     std::size_t ssm_v_dim() const { return ssm_v_heads == 0 ? 0 : ssm_inner / ssm_v_heads; }
+    // The DeltaNet output gate: SiLU (Qwen3.5) or sigmoid (Qwen4). Value head h
+    // reads key head h % ssm_k_heads when there are fewer key heads (Qwen4: 16 for 32).
+    bool ssm_sigmoid_gate = false;
+
+    // Qwen4. Hyper-connections: the residual is hc_count streams of
+    // embedding_dim; before each block a mixer normalises every stream, gates it
+    // through a rank-hc_rank projection and averages the streams into the
+    // block's input, and the block's output is added back to each stream with a
+    // weight of its own. A final mixer stands in for the output norm.
+    std::uint32_t hc_count = 0, hc_rank = 0;
+    std::size_t residual_dim() const { return std::size_t{embedding_dim} * (hc_count == 0 ? 1 : hc_count); }
+    // Every layer's feed-forward is a mixture of experts: softmax over
+    // expert_count, the top expert_used renormalised, plus a shared expert with
+    // a sigmoid gate of its own. Widths: expert_ff per expert, shared_ff shared.
+    std::uint32_t expert_count = 0, expert_used = 0, expert_ff = 0, shared_ff = 0;
+    // Qwen Sparse Attention on the full-attention layers: an indexer
+    // (indexer_heads x indexer_dim) scores blocks of qsa_block positions, and
+    // each query attends to its best qsa_budget / qsa_block complete blocks plus
+    // the incomplete one. While the context holds no more complete blocks than
+    // that, every position is kept and the attention is dense.
+    std::uint32_t indexer_heads = 0, indexer_dim = 0, qsa_budget = 0, qsa_block = 0;
+    // The n-gram hash embedding, before layer ngram_layer's mixer: per token the
+    // 2- to ngram_size-grams of the token ids hash (ngram_multipliers, XOR, then
+    // modulo each head's prime ngram_vocab) to ngram_heads rows of ngram_dim in
+    // one table; an EOS (ngram_eos) or the sequence start cuts the window.
+    std::uint32_t ngram_layer = 0, ngram_size = 0, ngram_heads = 0, ngram_dim = 0, ngram_conv = 0;
+    std::int32_t ngram_eos = -1;
+    std::vector<std::uint64_t> ngram_multipliers, ngram_offsets, ngram_vocab;
+    bool has_ngram() const { return ngram_heads != 0; }
     bool layer_has_rope(std::size_t layer) const { return no_rope_step == 0 || (layer + 1) % no_rope_step != 0; }
     std::uint32_t head_dim_of(std::size_t layer) const {
         return head_dim_local != 0 && layer_slides(layer) ? head_dim_local : head_dim;
@@ -172,6 +206,20 @@ public:
         Matrix ple_proj;
         std::span<const float> ple_post_norm;
         float out_scale = 1.0f;
+
+        // Qwen4 (see ModelConfig). The mixers before the token mixer and the MoE.
+        struct HcMixer {
+            std::span<const float> norm;  // per stream, hc_count x embedding_dim
+            Matrix down, inject, up;      // down: hc_rank x residual, inject: hc_count x residual, up: residual x hc_rank
+        };
+        HcMixer hc_attn, hc_ffn;
+        Matrix index_q, index_k;          // the QSA indexer's projections
+        std::span<const float> index_q_norm, index_k_norm;
+        Matrix router;                    // expert_count x embedding_dim
+        std::vector<Matrix> gate_exps, up_exps, down_exps;  // per expert; `gate`, `up` and `down` are the shared expert
+        std::span<const float> shared_gate;  // the shared expert's gate vector (embedding_dim)
+        Matrix ngram_key, ngram_value;    // the n-gram embedding's projections (ngram layer only)
+        std::span<const float> ngram_norm_key, ngram_norm_query, ngram_norm_conv, ngram_conv;
     };
 
     // The buffer `file` was parsed from must outlive the model. Throws
@@ -192,6 +240,11 @@ public:
     const Matrix& ple_model_proj() const { return ple_model_proj_; }
     std::span<const float> ple_proj_norm() const { return ple_proj_norm_; }
     std::span<const float> output_norm() const { return output_norm_; }
+    // Qwen4: the final hyper-connection mixer, and the n-gram table's rows
+    // (IQ4_NL, ngram_dim values each), read in place.
+    const Layer::HcMixer& output_hc() const { return output_hc_; }
+    const std::byte* ngram_row(std::size_t row) const { return ngram_table_.data() + row * ngram_row_bytes_; }
+    std::size_t ngram_rows() const { return ngram_table_.size() / (ngram_row_bytes_ == 0 ? 1 : ngram_row_bytes_); }
     const std::vector<Layer>& layers() const { return layers_; }
 
     // The configuration alone, before any weight is loaded (for the memory estimate).
@@ -205,7 +258,15 @@ private:
     Matrix load_matrix_rows(const GgufFile& file, std::string_view name, std::size_t row0, std::size_t rows,
                             std::size_t total_rows, std::size_t cols);
 
+    void load_qwen4(const GgufFile& file);
+    Layer::HcMixer load_mixer(const GgufFile& file, const std::string& prefix, bool inject);
+    // Expert `count` slices of a [count][rows][cols] tensor, used in place.
+    std::vector<Matrix> load_experts(const GgufFile& file, std::string_view name, std::size_t count, std::size_t rows, std::size_t cols);
+
     ModelConfig config_;
+    Layer::HcMixer output_hc_;
+    std::span<const std::byte> ngram_table_;
+    std::size_t ngram_row_bytes_ = 0;
     Matrix token_embedding_;
     Matrix output_projection_;
     Matrix ple_token_embedding_;
@@ -215,6 +276,7 @@ private:
     std::vector<Layer> layers_;
     bool repack_ = true;
     std::deque<std::vector<float>> owned_;  // widened tensors; deque keeps them at stable addresses
+    std::unordered_map<std::string, std::span<const float>> widened_;  // by tensor name
     std::deque<std::vector<std::byte>> packed_;  // repacked quantised tensors
 };
 
@@ -249,7 +311,27 @@ private:
     // `all_logits` set, logits_ receives one row per token instead of only
     // the last token's.
     void eval_batch(std::span<const Token> tokens, bool all_logits);
+    // The token mixers, reading their input from normed_ (already normalised)
+    // and writing the projected output to projected_.
     void forward_recurrent(std::size_t layer, std::size_t n);  // Qwen3.5: a Gated DeltaNet layer's attention part
+    void forward_attention(std::size_t layer, std::size_t n);
+    // Qwen4: the whole forward pass, and its parts (model_qwen4.cpp).
+    void init_qwen4();
+    void eval_batch_qwen4(std::span<const Token> tokens, bool all_logits);
+    void hc_mix(const Model::Layer::HcMixer& mixer, std::size_t n);  // hidden_ -> normed_ (and hc_inject_ with an inject matrix)
+    void hc_combine(std::size_t n);                                   // hidden_ += 2 sigmoid(hc_inject_) projected_, per stream
+    void forward_moe(std::size_t layer, std::size_t n);               // normed_ -> projected_
+    void forward_ngram(std::size_t layer, std::size_t n);             // hidden_ += the n-gram embedding's contribution
+    void qsa_select(std::size_t layer, std::size_t n);                // fills qsa_keep_ for the batch, or leaves qsa_sparse_ false
+    // Matrices each applied to their own activation rows, in one pool dispatch
+    // (the experts). out has stride matrix->rows.
+    struct GroupedTarget {
+        const Matrix* matrix;
+        const float* x;
+        std::size_t n;
+        float* out;
+    };
+    void multiply_grouped(std::span<const GroupedTarget> targets);
     static constexpr std::size_t kMaxSsmState = 256;
     // out = x * m^T for `n` rows of x (stride m.cols); out has stride m.rows.
     void multiply(const Matrix& m, const float* x, std::size_t n, float* out);
@@ -284,9 +366,22 @@ private:
         std::size_t position = 0;  // the position the states belong to (tokens before it are absorbed)
         bool valid = false;
         std::vector<std::vector<float>> state, ring;
+        std::vector<float> ngram_ring;  // Qwen4: the n-gram conv's inputs
     } snapshot_;
     std::vector<float> ssm_qkv_, ssm_z_, ssm_ab_, ssm_conv_out_, attention_gate_, query_gate_;
     void reset_recurrent();
+    // Qwen4 scratch and state.
+    std::vector<float> hc_xn_, hc_low_, hc_gate_, hc_inject_;  // mixer: normalised streams, low-rank and inject rows, gates
+    std::vector<float> router_, moe_x_, moe_gate_, moe_up_, moe_out_, shared_scale_;
+    std::vector<std::uint32_t> moe_token_;  // the token of each (token, expert) assignment, grouped by expert
+    std::vector<float> moe_weight_;
+    std::vector<std::vector<std::byte>> grouped_activations_;  // per distinct input of multiply_grouped
+    std::vector<Token> history_;           // every token of the sequence (the n-gram window looks back)
+    std::vector<float> ngram_emb_, ngram_key_, ngram_value_, ngram_gated_, ngram_ring_;  // ring: the conv's last inputs
+    std::vector<std::vector<float>> index_raw_, index_pooled_;  // per QSA layer: raw indexer keys per position, pooled keys per block
+    std::vector<float> index_query_;
+    std::vector<std::uint8_t> qsa_keep_;   // [token][block]: 1 where the token attends to the block
+    bool qsa_sparse_ = false;              // some token of the batch attends sparsely
     std::vector<float> kv_staging_;  // this batch's new keys or values, [token][kv_dim], before copying in
 
     // Scratch, with one row per token of the current batch.

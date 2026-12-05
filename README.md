@@ -1,15 +1,15 @@
 # brisk-llm
 
-A small LLM inference engine in C++20, built for two machines: a MacBook Air M4 (CPU and Metal GPU) and a Raspberry Pi 4. It runs Qwen3, Qwen3.5, Qwen2.5, Llama 3.x, Gemma 3, Gemma 4, Phi-4-mini, LFM2, SmolLM3 and BitNet b1.58 models from GGUF files and aims to match or beat llama.cpp on them. `ROADMAP.md` has the plan and where it stands; `bench/RESULTS.md` has the measurements.
+A small LLM inference engine in C++20, built for two machines: a MacBook Air M4 (CPU and Metal GPU) and a Raspberry Pi 4. It runs Qwen3, Qwen3.5, Qwen4 (the 35B-A3B MoE, CPU only so far), Qwen2.5, Llama 3.x, Gemma 3, Gemma 4, Phi-4-mini, LFM2, SmolLM3 and BitNet b1.58 models from GGUF files and aims to match or beat llama.cpp on them. `ROADMAP.md` has the plan and where it stands; `bench/RESULTS.md` has the measurements.
 
 ## What it does
 
-- Reads GGUF files directly (bounds-checked parser, fuzzed), using quantised weights in place from the memory map.
+- Reads GGUF files directly (bounds-checked parser, fuzzed), using quantised weights in place from the memory map; a model split into shards (`name-00001-of-00003.gguf`) loads from its first shard.
 - Weight formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K and the ternary TQ2_0. At load, matrices are repacked into the layout the machine's kernels want: four-row interleaved on CPUs with `i8mm`, and for ternary weights on CPUs without it a 16-row lookup-table layout (bitnet.cpp's method: per-token tables of pair sums read with `tbl`, no multiplier).
 - NEON kernels in three variants (baseline for the Cortex-A72, `dotprod`, `i8mm`/`smmla`), chosen at startup; batched prompt processing with banded, multi-token kernels for every format; a half-precision K/V cache; a thread pool that hands out work dynamically so efficiency cores help.
 - Metal backend (`--gpu`) for all of the above formats on Apple silicon: weights used in place from the memory map, K/V cache on the GPU, simdgroup-matrix kernels for prompts, one command buffer per batch; shaders compiled at startup, so no Metal toolchain is needed.
 - An OpenAI-compatible server (`brisk serve`), a memory preflight that refuses a model that would swap, and `brisk pull` for the verified model files.
-- Models: Qwen3 (0.6B, 1.7B), Qwen2.5 (1.5B) and the DeepSeek-R1-Distill-Qwen 1.5B, Llama 3.2 (1B, 3B), Mistral 7B v0.3, SmolLM2 1.7B, Gemma 3 (1B, stock Q4_K_M and pure Q4_0 files), Gemma 4 (E2B, E4B, 12B), Phi-4-mini, LFM2 (1.2B), SmolLM3 3B, Qwen3.5 0.8B and BitNet b1.58 2B4T — each checked against llama.cpp (tokenizer identical on the test corpus, perplexity, chat template) and pinned. Tokenizers: the Qwen, Llama 3, GPT-2/SmolLM and GPT-4o byte-level BPEs, the Llama/Mistral and Gemma 3 SentencePiece ones, Gemma 4's character BPE. `--chat` and the server apply each file's turn format.
+- Models: Qwen3 (0.6B, 1.7B), Qwen2.5 (1.5B) and the DeepSeek-R1-Distill-Qwen 1.5B, Llama 3.2 (1B, 3B), Mistral 7B v0.3, SmolLM2 1.7B, Gemma 3 (1B, stock Q4_K_M and pure Q4_0 files), Gemma 4 (E2B, E4B, 12B), Phi-4-mini, LFM2 (1.2B), SmolLM3 3B, Qwen3.5 0.8B, Qwen4-35B-A3B (mixture of experts, hyper-connections, sparse attention and an n-gram embedding; CPU) and BitNet b1.58 2B4T — each checked against llama.cpp (tokenizer identical on the test corpus, perplexity, chat template) and pinned. Tokenizers: the Qwen, Llama 3, GPT-2/SmolLM and GPT-4o byte-level BPEs, the Llama/Mistral and Gemma 3 SentencePiece ones, Gemma 4's character BPE. `--chat` and the server apply each file's turn format.
 - Greedy and temperature/top-k/top-p sampling; speculative decoding with lookup (n-gram) or model drafting, exact with respect to greedy decoding.
 
 ## Build

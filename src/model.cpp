@@ -2,6 +2,7 @@
 
 #include "kernels.h"
 #include "kernels_f32.h"
+#include "model_internal.h"
 
 #include <algorithm>
 #include <chrono>
@@ -13,7 +14,7 @@
 
 namespace brisk {
 
-namespace {
+namespace detail {
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("model: " + what); }
 
@@ -132,7 +133,9 @@ float require_f32(const GgufFile& file, const std::string& key) {
     return *value;
 }
 
-}  // namespace
+}  // namespace detail
+
+using namespace detail;
 
 Architecture architecture_of(const GgufFile& file) {
     const auto architecture = file.get<std::string_view>("general.architecture");
@@ -146,8 +149,9 @@ Architecture architecture_of(const GgufFile& file) {
     if (architecture == "lfm2") return Architecture::LFM2;
     if (architecture == "smollm3") return Architecture::SmolLM3;
     if (architecture == "qwen35") return Architecture::Qwen35;
+    if (architecture == "qwen4exp") return Architecture::Qwen4;
     fail("unsupported architecture '" + std::string(architecture.value_or("(none)")) +
-         "'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3 and qwen35 are supported");
+         "'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, qwen35 and qwen4exp are supported");
 }
 
 // A float32 tensor of the file, in place (the config's rope factors).
@@ -161,6 +165,7 @@ std::span<const float> f32_tensor(const GgufFile& file, std::string_view name, s
 ModelConfig Model::parse_config(const GgufFile& file) {
     ModelConfig config;
     config.architecture = architecture_of(file);
+    if (config.architecture == Architecture::Qwen4) return parse_qwen4_config(file);
     const auto architecture = file.get<std::string_view>("general.architecture");
     const std::string prefix = std::string(*architecture) + ".";
     const bool bitnet = config.architecture == Architecture::BitNet;
@@ -302,6 +307,10 @@ ModelConfig Model::parse_config(const GgufFile& file) {
 
 Model::Model(const GgufFile& file, bool repack) : repack_(repack) {
     config_ = parse_config(file);
+    if (config_.architecture == Architecture::Qwen4) {
+        load_qwen4(file);
+        return;
+    }
     const std::string prefix = std::string(*file.get<std::string_view>("general.architecture")) + ".";
     const bool gemma = config_.architecture == Architecture::Gemma3 || config_.architecture == Architecture::Gemma4;
     const bool bitnet = config_.architecture == Architecture::BitNet;
@@ -438,6 +447,8 @@ std::span<const float> Model::load(const GgufFile& file, std::string_view name, 
             return owned_.back();
         case TensorType::F16:
         case TensorType::BF16: {
+            // Widened once, however many row ranges of the tensor are loaded.
+            if (const auto it = widened_.find(std::string(name)); it != widened_.end()) return it->second;
             std::vector<float>& out = owned_.emplace_back(expected_elements);
             const bool bfloat = info->type == TensorType::BF16;
             for (std::size_t i = 0; i < expected_elements; ++i) {
@@ -445,6 +456,7 @@ std::span<const float> Model::load(const GgufFile& file, std::string_view name, 
                 std::memcpy(&raw, bytes + i * sizeof(raw), sizeof(raw));
                 out[i] = bfloat ? bfloat_to_float(raw) : half_to_float(raw);
             }
+            widened_.emplace(std::string(name), std::span<const float>(out));
             return out;
         }
         default:
@@ -528,20 +540,6 @@ Matrix Model::load_matrix_rows(const GgufFile& file, std::string_view name, std:
     }
     return m;
 }
-
-// The most tokens processed in one pass; bounds the scratch memory.
-constexpr std::size_t kMaxBatch = 256;
-
-// Adds the time from its construction to its destruction to a profile counter.
-class Timed {
-public:
-    explicit Timed(double& counter) : counter_(counter), start_(std::chrono::steady_clock::now()) {}
-    ~Timed() { counter_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count(); }
-
-private:
-    double& counter_;
-    std::chrono::steady_clock::time_point start_;
-};
 
 void Session::multiply(const Matrix& m, const float* x, std::size_t n, float* out) {
     const Target target{&m, out};
@@ -671,7 +669,7 @@ Session::Session(const Model& model, std::size_t threads, std::size_t max_contex
         conv_.resize(kMaxBatch * 3 * c.embedding_dim);
         conv_cache_.resize(c.layer_count);
     }
-    if (c.architecture == Architecture::Qwen35) {
+    if (c.has_recurrent()) {
         if (c.ssm_state > kMaxSsmState) fail("qwen35: a DeltaNet state wider than 256 is not supported");
         ssm_state_.resize(c.layer_count);
         ssm_ring_.resize(c.layer_count);
@@ -699,6 +697,7 @@ Session::Session(const Model& model, std::size_t threads, std::size_t max_contex
         ple_gate_.resize(kMaxBatch * c.ple_dim);
     }
     logits_.resize(c.vocab_size);
+    if (c.architecture == Architecture::Qwen4) init_qwen4();
 }
 
 std::span<const float> Session::eval(std::span<const Token> tokens) {
@@ -729,18 +728,20 @@ std::span<const float> Session::eval_all(std::span<const Token> tokens) {
 void Session::reset_recurrent() {
     for (std::vector<float>& st : ssm_state_) std::fill(st.begin(), st.end(), 0.0f);
     for (std::vector<float>& ring : ssm_ring_) std::fill(ring.begin(), ring.end(), 0.0f);
+    std::fill(ngram_ring_.begin(), ngram_ring_.end(), 0.0f);
     snapshot_.valid = false;
 }
 
 void Session::rollback(std::size_t position) {
     if (position > position_) fail("cannot roll forward");
-    if (model_.config().architecture == Architecture::Qwen35 && position != position_) {
+    if (model_.config().has_recurrent() && position != position_) {
         // The recurrent layers' states absorb every token: they can step back to
         // the snapshot taken before the latest batch's last token, or start over.
         // Any other position becomes a restart; position() tells the caller.
         if (snapshot_.valid && snapshot_.position == position) {
             ssm_state_ = snapshot_.state;
             ssm_ring_ = snapshot_.ring;
+            if (!ngram_ring_.empty()) ngram_ring_ = snapshot_.ngram_ring;
             snapshot_.valid = false;
         } else {
             reset_recurrent();
@@ -750,32 +751,23 @@ void Session::rollback(std::size_t position) {
     position_ = position;  // the caches keep their storage; later entries are simply overwritten
 }
 
-// Qwen3.5's Gated DeltaNet layer for the batch's n tokens at position_:
-// q|k|v = W_qkv norm(h) through a causal conv over the last ssm_conv inputs
+// Qwen3.5's Gated DeltaNet layer (also Qwen4's) for the batch's n tokens at
+// position_, its input x already normalised in normed_:
+// q|k|v = W_qkv x through a causal conv over the last ssm_conv inputs
 // and a SiLU; per head, q and k are L2-normalised and the state S (values x
 // keys) takes the delta rule S = exp(g) S + k (v - S k)^T beta, o = S q, with
 // g = softplus(alpha + dt_bias) * A and beta = sigmoid(beta); the output is
-// RMS-normalised per head, gated by SiLU(W_gate norm(h)), and projected.
+// RMS-normalised per head, gated by SiLU (Qwen4: sigmoid) of W_gate x, and projected.
 // Tokens run in order (the recurrence), heads in parallel.
 void Session::forward_recurrent(std::size_t l, std::size_t n) {
     const ModelConfig& c = model_.config();
     const Model::Layer& layer = model_.layers()[l];
-    const std::size_t embd = c.embedding_dim;
     const std::size_t qkv_dim = c.ssm_qkv_dim();
     const std::size_t heads = c.ssm_v_heads, dim = c.ssm_state, taps = c.ssm_conv;
     const std::size_t k_off = std::size_t{c.ssm_k_heads} * dim, v_off = 2 * k_off;
     std::vector<float>& state = ssm_state_[l];
     std::vector<float>& ring = ssm_ring_[l];
-    auto rows = [](std::vector<float>& v, std::size_t t, std::size_t width) {
-        return std::span<float>(v.data() + t * width, width);
-    };
 
-    {
-        const Timed timed(profile_.norm_rope);
-        pool_.run(n, [&](std::size_t t) {
-            rms_norm(rows(hidden_, t, embd), layer.attention_norm, c.rms_epsilon, rows(normed_, t, embd));
-        });
-    }
     const Target targets[4] = {{&layer.ssm_qkv, ssm_qkv_.data()}, {&layer.ssm_gate, ssm_z_.data()},
                                {&layer.ssm_alpha, ssm_ab_.data()}, {&layer.ssm_beta, ssm_ab_.data() + kMaxBatch * heads}};
     multiply(targets, normed_.data(), n);
@@ -820,8 +812,9 @@ void Session::forward_recurrent(std::size_t l, std::size_t n) {
                 const float inv = extra / std::sqrt(sum + c.rms_epsilon);
                 for (std::size_t i = 0; i < dim; ++i) dst[i] = src[i] * inv;
             };
-            l2(row + h * dim, q, q_scale);
-            l2(row + k_off + h * dim, k, 1.0f);
+            const std::size_t kh = h % c.ssm_k_heads;  // fewer key heads than value heads: tiled (Qwen4)
+            l2(row + kh * dim, q, q_scale);
+            l2(row + k_off + kh * dim, k, 1.0f);
             const float* v = row + v_off + h * dim;
             const float alpha = ssm_ab_[t * heads + h] + layer.ssm_dt_bias[h];
             const float softplus = alpha > 20.0f ? alpha : std::log1p(std::exp(alpha));
@@ -847,11 +840,15 @@ void Session::forward_recurrent(std::size_t l, std::size_t n) {
                 }
                 o[j] = oj;
             }
-            // Gated norm: RMS over the head, the shared weight, times SiLU of the gate.
+            // Gated norm: RMS over the head, the shared weight, times SiLU (Qwen4: sigmoid) of the gate.
             const std::span<float> head(o, dim);
             rms_norm(head, layer.ssm_norm, c.rms_epsilon, head);
             const float* z = ssm_z_.data() + t * c.ssm_inner + h * dim;
-            for (std::size_t j = 0; j < dim; ++j) o[j] *= z[j] / (1.0f + std::exp(-z[j]));
+            if (c.ssm_sigmoid_gate) {
+                for (std::size_t j = 0; j < dim; ++j) o[j] *= 1.0f / (1.0f + std::exp(-z[j]));
+            } else {
+                for (std::size_t j = 0; j < dim; ++j) o[j] *= z[j] / (1.0f + std::exp(-z[j]));
+            }
         });
     }
     // The ring: the last taps - 1 inputs seen.
@@ -864,8 +861,176 @@ void Session::forward_recurrent(std::size_t l, std::size_t n) {
     multiply(layer.ssm_out, attended_.data(), n, projected_.data());
 }
 
+// A full-attention layer for the batch's n tokens: Q/K/V from normed_, the
+// cache updated, causal attention (sliding, gated or sparse as the model has
+// it), the output projection into projected_.
+void Session::forward_attention(std::size_t l, std::size_t n) {
+    const ModelConfig& c = model_.config();
+    const Model::Layer& layer = model_.layers()[l];
+    const std::size_t length = position_ + n;  // positions visible to the last token of the batch
+    // Qwen4's sparse attention: the indexer picks each token's blocks (or finds the attention dense).
+    const bool qsa = c.architecture == Architecture::Qwen4 && layer.index_q.rows != 0;
+    qsa_sparse_ = false;
+    if (qsa) qsa_select(l, n);
+    const std::size_t head_dim = c.head_dim_of(l);
+    const std::size_t query_dim = static_cast<std::size_t>(c.head_count) * head_dim;
+    const std::size_t kv_head_count = c.kv_head_count_of(l);
+    const std::size_t heads_per_kv = c.head_count / kv_head_count;
+    const std::size_t kv_dim = kv_head_count * head_dim;
+    const float attention_scale = c.attention_scale != 0.0f ? c.attention_scale : 1.0f / std::sqrt(static_cast<float>(head_dim));
+    // A layer without its own K/V reads the cache of an earlier layer of its kind (Gemma 4).
+    const std::size_t kv_layer = c.kv_layer_of(l);
+    const bool own_kv = kv_layer == l;
+    std::vector<std::uint16_t>& keys = key_cache_[kv_layer];
+    std::vector<std::uint16_t>& values = value_cache_[kv_layer];
+    if (keys.empty()) {
+        keys.resize(kv_head_count * max_context_ * head_dim);
+        values.resize(keys.size());
+    }
+    // Row p of key/value head kv in this layer's cache.
+    auto cache_row = [&](std::vector<std::uint16_t>& cache, std::size_t kv, std::size_t p) {
+        return cache.data() + (kv * max_context_ + p) * head_dim;
+    };
+    // New keys and values are produced as [token][kv_dim] rows, then copied into the head-major cache.
+    float* new_keys = kv_staging_.data();
+    float* new_values = projected_.data();  // free until the attention output projection
+
+    if (c.attention_gate) {
+        // Qwen3.5: each head's query is followed by its gate in the projection's output.
+        const Target qkv[3] = {{&layer.query, query_gate_.data()}, {&layer.key, new_keys}, {&layer.value, new_values}};
+        multiply(qkv, normed_.data(), n);
+        pool_.run(n, [&](std::size_t t) {
+            for (std::size_t h = 0; h < c.head_count; ++h) {
+                const float* src = query_gate_.data() + t * 2 * query_dim + h * 2 * head_dim;
+                std::copy_n(src, head_dim, query_.data() + t * query_dim + h * head_dim);
+                std::copy_n(src + head_dim, head_dim, attention_gate_.data() + t * query_dim + h * head_dim);
+            }
+        });
+    } else if (own_kv) {
+        const Target qkv[3] = {{&layer.query, query_.data()}, {&layer.key, new_keys}, {&layer.value, new_values}};
+        multiply(qkv, normed_.data(), n);
+    } else {
+        multiply(layer.query, normed_.data(), n, query_.data());
+    }
+
+    Timed* phase = new Timed(profile_.norm_rope);
+    const bool slides = c.layer_slides(l);
+    pool_.run(n, [&](std::size_t t) {
+        // The rotated width: the layer's head size, or the model's partial rotary dimension.
+        const std::size_t rope_dim = !c.layer_has_rope(l) ? 0 : slides ? head_dim : std::min<std::size_t>(c.rope_dim_of(), head_dim);
+        const std::span<const float> rope((slides ? rope_local_ : rope_).data() + t * rope_dim, rope_dim);
+        if (!layer.query_bias.empty()) {
+            add_bias({query_.data() + t * query_dim, query_dim}, layer.query_bias);
+            add_bias({new_keys + t * kv_dim, kv_dim}, layer.key_bias);
+            add_bias({new_values + t * kv_dim, kv_dim}, layer.value_bias);
+        }
+        for (std::size_t h = 0; h < c.head_count; ++h) {
+            const std::span<float> q(query_.data() + t * query_dim + h * head_dim, head_dim);
+            if (!layer.query_norm.empty()) rms_norm(q, layer.query_norm, c.rms_epsilon, q);
+            apply_rope(q, rope, c.rope_neox);
+        }
+        if (!own_kv) return;
+        for (std::size_t h = 0; h < kv_head_count; ++h) {
+            const std::span<float> k(new_keys + t * kv_dim + h * head_dim, head_dim);
+            const std::span<float> v(new_values + t * kv_dim + h * head_dim, head_dim);
+            if (!layer.key_norm.empty()) rms_norm(k, layer.key_norm, c.rms_epsilon, k);
+            if (c.value_norm) rms_norm(v, {}, c.rms_epsilon, v);  // Gemma 4: V normalised, no weight
+            apply_rope(k, rope, c.rope_neox);
+            kernels::store_f16(k.data(), cache_row(keys, h, position_ + t), head_dim);
+            kernels::store_f16(v.data(), cache_row(values, h, position_ + t), head_dim);
+        }
+    });
+
+    delete phase;
+    phase = new Timed(profile_.attention);
+    // Causal attention: token t of the batch sees positions 0 to position_ + t.
+    // One task covers a key/value head and up to kTokenTile consecutive
+    // tokens, so each cached row is read once for all their query heads.
+    constexpr std::size_t kTokenTile = 16;  // wide, so the cache is streamed once per 16 tokens, not per 4
+    const std::size_t token_tiles = (n + kTokenTile - 1) / kTokenTile;
+    pool_.run(token_tiles * kv_head_count, [&](std::size_t task) {
+        const std::size_t tile = task / kv_head_count;
+        const std::size_t kv = task % kv_head_count;
+        const std::size_t t0 = tile * kTokenTile;
+        const std::size_t t1 = std::min(n, t0 + kTokenTile);
+        const std::size_t visible_last = position_ + t1;  // positions seen by the tile's last token
+        // Scores: one row per (token, query head) of the tile.
+        float* scores = scores_.data() + (t0 * c.head_count + kv * heads_per_kv) * length;
+        auto score_row = [&](std::size_t t, std::size_t g) {
+            return scores + ((t - t0) * c.head_count + g) * length;
+        };
+
+        // All the tile's queries (each token's heads for this key/value
+        // head) against every position the last token sees; positions a
+        // token cannot see are computed too but ignored by its softmax.
+        const float* queries[kTokenTile * kMaxHeadsPerKv];
+        float* rows_out[kTokenTile * kMaxHeadsPerKv];
+        std::size_t nq = 0;
+        for (std::size_t t = t0; t < t1; ++t) {
+            for (std::size_t g = 0; g < heads_per_kv; ++g) {
+                queries[nq] = query_.data() + t * query_dim + (kv * heads_per_kv + g) * head_dim;
+                rows_out[nq] = score_row(t, g);
+                ++nq;
+            }
+        }
+        kernels::scores_f32(queries, nq, cache_row(keys, kv, 0), head_dim, visible_last, head_dim, attention_scale,
+                            rows_out);
+        for (std::size_t t = t0; t < t1; ++t) {
+            const std::size_t visible = position_ + t + 1;
+            // A sliding-window layer sees only the last `sliding_window` positions.
+            const std::size_t start = slides && visible > c.sliding_window ? visible - c.sliding_window : 0;
+            // Sparse (Qwen4): only the token's chosen complete blocks and its incomplete one.
+            const std::size_t visible_blocks = qsa ? visible / c.qsa_block : 0;
+            if (qsa_sparse_ && visible_blocks > c.qsa_budget / c.qsa_block) {
+                const std::uint8_t* keep = qsa_keep_.data() + t * (length / c.qsa_block);
+                for (std::size_t g = 0; g < heads_per_kv; ++g) {
+                    float* row = score_row(t, g);
+                    float max = -INFINITY;
+                    for (std::size_t p = 0; p < visible; ++p) {
+                        if (p < visible_blocks * c.qsa_block && keep[p / c.qsa_block] == 0) row[p] = -INFINITY;
+                        max = std::max(max, row[p]);
+                    }
+                    double sum = 0.0;
+                    for (std::size_t p = 0; p < visible; ++p) {
+                        row[p] = std::exp(row[p] - max);  // exp(-inf) = 0
+                        sum += row[p];
+                    }
+                    for (std::size_t p = 0; p < visible; ++p) row[p] = static_cast<float>(row[p] / sum);
+                }
+            } else {
+                for (std::size_t g = 0; g < heads_per_kv; ++g) {
+                    kernels::softmax_f32(std::span<float>(score_row(t, g) + start, visible - start));
+                }
+            }
+            kernels::weighted_sum_f32(cache_row(values, kv, start), head_dim, visible - start,
+                                      score_row(t, 0) + start, length, heads_per_kv, head_dim,
+                                      attended_.data() + t * query_dim + kv * heads_per_kv * head_dim);
+        }
+    });
+    delete phase;
+    if (!layer.attention_sub_norm.empty()) {
+        const Timed timed(profile_.norm_rope);
+        pool_.run(n, [&](std::size_t t) {
+            const std::span<float> a(attended_.data() + t * query_dim, query_dim);
+            rms_norm(a, layer.attention_sub_norm, c.rms_epsilon, a);
+        });
+    }
+    if (c.attention_gate) {
+        pool_.run(n, [&](std::size_t t) {
+            float* a = attended_.data() + t * query_dim;
+            const float* g = attention_gate_.data() + t * query_dim;
+            for (std::size_t i = 0; i < query_dim; ++i) a[i] *= 1.0f / (1.0f + std::exp(-g[i]));
+        });
+    }
+    multiply(layer.attention_output, attended_.data(), n, projected_.data());
+}
+
 void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
     const ModelConfig& c = model_.config();
+    if (c.architecture == Architecture::Qwen4) {
+        eval_batch_qwen4(tokens, all_logits);
+        return;
+    }
     const std::size_t n = tokens.size();
     const std::size_t embd = c.embedding_dim;
 
@@ -931,6 +1096,12 @@ void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
     for (std::size_t l = 0; l < model_.layers().size(); ++l) {
         const Model::Layer& layer = model_.layers()[l];
         if (c.layer_is_recurrent(l)) {
+            {
+                const Timed timed(profile_.norm_rope);
+                pool_.run(n, [&](std::size_t t) {
+                    rms_norm(rows(hidden_, t, embd), layer.attention_norm, c.rms_epsilon, rows(normed_, t, embd));
+                });
+            }
             forward_recurrent(l, n);
         } else if (c.layer_is_conv(l)) {
             // LFM2 short convolution: [b | c | x] = in_proj(norm(h)); bx = b * x is the
@@ -970,143 +1141,13 @@ void Session::eval_batch(std::span<const Token> tokens, bool all_logits) {
             }
             multiply(layer.conv_out, attended_.data(), n, projected_.data());
         } else {
-            const std::size_t head_dim = c.head_dim_of(l);
-            const std::size_t query_dim = static_cast<std::size_t>(c.head_count) * head_dim;
-            const std::size_t kv_head_count = c.kv_head_count_of(l);
-            const std::size_t heads_per_kv = c.head_count / kv_head_count;
-            const std::size_t kv_dim = kv_head_count * head_dim;
-            const float attention_scale = c.attention_scale != 0.0f ? c.attention_scale : 1.0f / std::sqrt(static_cast<float>(head_dim));
-            // A layer without its own K/V reads the cache of an earlier layer of its kind (Gemma 4).
-            const std::size_t kv_layer = c.kv_layer_of(l);
-            const bool own_kv = kv_layer == l;
-            std::vector<std::uint16_t>& keys = key_cache_[kv_layer];
-            std::vector<std::uint16_t>& values = value_cache_[kv_layer];
-            if (keys.empty()) {
-                keys.resize(kv_head_count * max_context_ * head_dim);
-                values.resize(keys.size());
-            }
-            // Row p of key/value head kv in this layer's cache.
-            auto cache_row = [&](std::vector<std::uint16_t>& cache, std::size_t kv, std::size_t p) {
-                return cache.data() + (kv * max_context_ + p) * head_dim;
-            };
-            // New keys and values are produced as [token][kv_dim] rows, then copied into the head-major cache.
-            float* new_keys = kv_staging_.data();
-            float* new_values = projected_.data();  // free until the attention output projection
-
             {
                 const Timed timed(profile_.norm_rope);
                 pool_.run(n, [&](std::size_t t) {
                     rms_norm(rows(hidden_, t, embd), layer.attention_norm, c.rms_epsilon, rows(normed_, t, embd));
                 });
             }
-            if (c.attention_gate) {
-                // Qwen3.5: each head's query is followed by its gate in the projection's output.
-                const Target qkv[3] = {{&layer.query, query_gate_.data()}, {&layer.key, new_keys}, {&layer.value, new_values}};
-                multiply(qkv, normed_.data(), n);
-                pool_.run(n, [&](std::size_t t) {
-                    for (std::size_t h = 0; h < c.head_count; ++h) {
-                        const float* src = query_gate_.data() + t * 2 * query_dim + h * 2 * head_dim;
-                        std::copy_n(src, head_dim, query_.data() + t * query_dim + h * head_dim);
-                        std::copy_n(src + head_dim, head_dim, attention_gate_.data() + t * query_dim + h * head_dim);
-                    }
-                });
-            } else if (own_kv) {
-                const Target qkv[3] = {{&layer.query, query_.data()}, {&layer.key, new_keys}, {&layer.value, new_values}};
-                multiply(qkv, normed_.data(), n);
-            } else {
-                multiply(layer.query, normed_.data(), n, query_.data());
-            }
-
-            Timed* phase = new Timed(profile_.norm_rope);
-            const bool slides = c.layer_slides(l);
-            pool_.run(n, [&](std::size_t t) {
-                // The rotated width: the layer's head size, or the model's partial rotary dimension.
-                const std::size_t rope_dim = !c.layer_has_rope(l) ? 0 : slides ? head_dim : std::min<std::size_t>(c.rope_dim_of(), head_dim);
-                const std::span<const float> rope((slides ? rope_local_ : rope_).data() + t * rope_dim, rope_dim);
-                if (!layer.query_bias.empty()) {
-                    add_bias({query_.data() + t * query_dim, query_dim}, layer.query_bias);
-                    add_bias({new_keys + t * kv_dim, kv_dim}, layer.key_bias);
-                    add_bias({new_values + t * kv_dim, kv_dim}, layer.value_bias);
-                }
-                for (std::size_t h = 0; h < c.head_count; ++h) {
-                    const std::span<float> q(query_.data() + t * query_dim + h * head_dim, head_dim);
-                    if (!layer.query_norm.empty()) rms_norm(q, layer.query_norm, c.rms_epsilon, q);
-                    apply_rope(q, rope, c.rope_neox);
-                }
-                if (!own_kv) return;
-                for (std::size_t h = 0; h < kv_head_count; ++h) {
-                    const std::span<float> k(new_keys + t * kv_dim + h * head_dim, head_dim);
-                    const std::span<float> v(new_values + t * kv_dim + h * head_dim, head_dim);
-                    if (!layer.key_norm.empty()) rms_norm(k, layer.key_norm, c.rms_epsilon, k);
-                    if (c.value_norm) rms_norm(v, {}, c.rms_epsilon, v);  // Gemma 4: V normalised, no weight
-                    apply_rope(k, rope, c.rope_neox);
-                    kernels::store_f16(k.data(), cache_row(keys, h, position_ + t), head_dim);
-                    kernels::store_f16(v.data(), cache_row(values, h, position_ + t), head_dim);
-                }
-            });
-
-            delete phase;
-            phase = new Timed(profile_.attention);
-            // Causal attention: token t of the batch sees positions 0 to position_ + t.
-            // One task covers a key/value head and up to kTokenTile consecutive
-            // tokens, so each cached row is read once for all their query heads.
-            constexpr std::size_t kTokenTile = 16;  // wide, so the cache is streamed once per 16 tokens, not per 4
-            const std::size_t token_tiles = (n + kTokenTile - 1) / kTokenTile;
-            pool_.run(token_tiles * kv_head_count, [&](std::size_t task) {
-                const std::size_t tile = task / kv_head_count;
-                const std::size_t kv = task % kv_head_count;
-                const std::size_t t0 = tile * kTokenTile;
-                const std::size_t t1 = std::min(n, t0 + kTokenTile);
-                const std::size_t visible_last = position_ + t1;  // positions seen by the tile's last token
-                // Scores: one row per (token, query head) of the tile.
-                float* scores = scores_.data() + (t0 * c.head_count + kv * heads_per_kv) * length;
-                auto score_row = [&](std::size_t t, std::size_t g) {
-                    return scores + ((t - t0) * c.head_count + g) * length;
-                };
-
-                // All the tile's queries (each token's heads for this key/value
-                // head) against every position the last token sees; positions a
-                // token cannot see are computed too but ignored by its softmax.
-                const float* queries[kTokenTile * kMaxHeadsPerKv];
-                float* rows_out[kTokenTile * kMaxHeadsPerKv];
-                std::size_t nq = 0;
-                for (std::size_t t = t0; t < t1; ++t) {
-                    for (std::size_t g = 0; g < heads_per_kv; ++g) {
-                        queries[nq] = query_.data() + t * query_dim + (kv * heads_per_kv + g) * head_dim;
-                        rows_out[nq] = score_row(t, g);
-                        ++nq;
-                    }
-                }
-                kernels::scores_f32(queries, nq, cache_row(keys, kv, 0), head_dim, visible_last, head_dim, attention_scale,
-                                    rows_out);
-                for (std::size_t t = t0; t < t1; ++t) {
-                    const std::size_t visible = position_ + t + 1;
-                    // A sliding-window layer sees only the last `sliding_window` positions.
-                    const std::size_t start = slides && visible > c.sliding_window ? visible - c.sliding_window : 0;
-                    for (std::size_t g = 0; g < heads_per_kv; ++g) {
-                        kernels::softmax_f32(std::span<float>(score_row(t, g) + start, visible - start));
-                    }
-                    kernels::weighted_sum_f32(cache_row(values, kv, start), head_dim, visible - start,
-                                              score_row(t, 0) + start, length, heads_per_kv, head_dim,
-                                              attended_.data() + t * query_dim + kv * heads_per_kv * head_dim);
-                }
-            });
-            delete phase;
-            if (!layer.attention_sub_norm.empty()) {
-                const Timed timed(profile_.norm_rope);
-                pool_.run(n, [&](std::size_t t) {
-                    const std::span<float> a(attended_.data() + t * query_dim, query_dim);
-                    rms_norm(a, layer.attention_sub_norm, c.rms_epsilon, a);
-                });
-            }
-            if (c.attention_gate) {
-                pool_.run(n, [&](std::size_t t) {
-                    float* a = attended_.data() + t * query_dim;
-                    const float* g = attention_gate_.data() + t * query_dim;
-                    for (std::size_t i = 0; i < query_dim; ++i) a[i] *= 1.0f / (1.0f + std::exp(-g[i]));
-                });
-            }
-            multiply(layer.attention_output, attended_.data(), n, projected_.data());
+            forward_attention(l, n);
         }
         {
             const Timed timed(profile_.norm_rope);

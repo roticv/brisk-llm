@@ -29,7 +29,9 @@ add_library(brisk
     src/kernels.cpp
     src/kernels_f32.cpp
     src/mapped_file.cpp
+    src/model_files.cpp
     src/model.cpp
+    src/model_qwen4.cpp
     src/quant.cpp
     src/sampler.cpp
     src/chat.cpp

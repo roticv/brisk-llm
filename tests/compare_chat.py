@@ -6,10 +6,11 @@ models/.
 
 Known, deliberate differences: brisk refuses tools for a template that has no
 tool format (llama.cpp renders the conversation without them: SmolLM2, LFM2,
-Gemma 3, BitNet, Mistral v0.3, Phi-4-mini and DeepSeek-R1 files). Gemma 4
+Gemma 3, BitNet, Mistral v0.3, Phi-4-mini and DeepSeek-R1 files). Usage:
+compare_chat.py [name-filter]. Gemma 4
 thinks only when a request asks (its template's default; llama.cpp's engine
 defaults it on), so its requests carry enable_thinking explicitly; Qwen3.5 the same."""
-import json, subprocess, sys, tempfile
+import json, re, subprocess, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,6 +57,8 @@ REQUESTS = {
                                     {"role": "tool", "tool_call_id": "c0", "content": "14C"},
                                     {"role": "assistant", "content": "It is 14C."}, {"role": "user", "content": "Thanks"}],
                        "tools": TOOLS},
+    # Qwen4's reasoning effort (other templates ignore the variable).
+    "effort-low": {"messages": [{"role": "user", "content": "Hi there"}], "chat_template_kwargs": {"reasoning_effort": "low"}},
 }
 # Which of brisk's formats take tools, by a marker in the file's template.
 TOOL_TEMPLATES = ("<|im_start|>", "<|start_header_id|>")
@@ -72,7 +75,10 @@ def render(prog, mode, model, request):
 
 def main():
     ok = True
-    models = sorted(p for p in (ROOT / "models").glob("*.gguf") if "draft" not in p.name)
+    # Every model, or those whose name contains the argument; a split model by its first shard.
+    only = sys.argv[1] if len(sys.argv) > 1 else ""
+    models = sorted(p for p in (ROOT / "models").glob("*.gguf")
+                    if "draft" not in p.name and only in p.name and not re.search(r"-0000[2-9]-of-\d{5}\.gguf$", p.name))
     for model in models:
         gemma4 = "gemma-4" in model.name or "Qwen3.5" in model.name  # thinking off unless asked (llama.cpp's engine defaults it on)
         for name, request in REQUESTS.items():

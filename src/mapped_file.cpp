@@ -1,5 +1,6 @@
 #include "mapped_file.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <stdexcept>
@@ -49,20 +50,23 @@ MappedFile::MappedFile(const std::string& path) {
     size_ = size;
 }
 
-std::size_t MappedFile::prefetch(bool lock) const {
-    if (data_ == nullptr) return 0;
-    void* addr = const_cast<std::byte*>(data_);
-#if defined(MADV_WILLNEED)
-    ::madvise(addr, size_, MADV_WILLNEED);
-#endif
-    // One read per page: volatile so the loop is not optimised away.
+std::size_t MappedFile::prefetch(std::size_t begin, std::size_t end, bool lock) const {
+    end = std::min(end, size_);
+    if (data_ == nullptr || begin >= end) return 0;
     const long page = ::sysconf(_SC_PAGESIZE);
     const std::size_t step = page > 0 ? static_cast<std::size_t>(page) : 4096;
+    begin -= begin % step;  // madvise and mlock want a page-aligned start
+    void* addr = const_cast<std::byte*>(data_ + begin);
+    const std::size_t length = end - begin;
+#if defined(MADV_WILLNEED)
+    ::madvise(addr, length, MADV_WILLNEED);
+#endif
+    // One read per page: volatile so the loop is not optimised away.
     volatile std::byte sink{};
-    for (std::size_t i = 0; i < size_; i += step) sink = data_[i];
+    for (std::size_t i = begin; i < end; i += step) sink = data_[i];
     (void)sink;
-    if (lock) ::mlock(addr, size_);  // best effort
-    return size_;
+    if (lock) ::mlock(addr, length);  // best effort
+    return length;
 }
 
 MappedFile::~MappedFile() { reset(); }

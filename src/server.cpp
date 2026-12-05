@@ -22,6 +22,7 @@
 #include "engine.h"
 #include "gguf.h"
 #include "mapped_file.h"
+#include "model_files.h"
 #include "memory.h"
 #include "model.h"
 #include "sampler.h"
@@ -143,6 +144,24 @@ std::string render_chat_request(const GgufFile& file, const json& body, std::vec
         if (body.contains("reasoning") && body["reasoning"].is_object()) {
             co.think = body["reasoning"].value("effort", "medium") != "none";
         }
+        // Qwen4's reasoning effort: reasoning_effort at the top level or in chat_template_kwargs, or reasoning.effort.
+        auto qwen4_effort = [](std::string effort) {
+            if (effort == "none") return std::string("off");
+            if (effort == "minimal") return std::string("low");
+            if (effort == "medium") return std::string("high");
+            return effort;
+        };
+        if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object() &&
+            body["chat_template_kwargs"].contains("reasoning_effort") && body["chat_template_kwargs"]["reasoning_effort"].is_string()) {
+            co.reasoning_effort = qwen4_effort(body["chat_template_kwargs"]["reasoning_effort"]);
+        }
+        if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) co.reasoning_effort = qwen4_effort(body["reasoning_effort"]);
+        if (body.contains("reasoning") && body["reasoning"].is_object() && body["reasoning"].contains("effort")) {
+            co.reasoning_effort = qwen4_effort(body["reasoning"].value("effort", "high"));
+        }
+        if (!co.think && !co.reasoning_effort.empty() && co.reasoning_effort != "off") {
+            throw std::invalid_argument("thinking is disabled but a reasoning effort is set");
+        }
         // Gemma 4 thinks only when asked (its template's default), by any of the three forms.
         co.think_requested = body.value("enable_thinking", false) ||
                              (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object() &&
@@ -229,18 +248,19 @@ public:
     static const GgufFile& checked(const GgufFile& file, const ServeOptions& options) {
         const ModelConfig c = Model::parse_config(file);
         const std::size_t context = context_for(options, c);
+        if (options.gpu && c.architecture == Architecture::Qwen4) throw std::runtime_error("Qwen4 runs on the CPU only so far (no --gpu)");
         check_memory(estimate_memory(file, c, /*repack=*/!options.gpu, context), context, "serve");
         return file;
     }
 
     explicit Server(const ServeOptions& options)
-        : options_(options), queue_(options.max_queue), mapped_(options.model_path), file_(GgufFile::parse(mapped_.bytes())), tokenizer_(file_),
+        : options_(options), queue_(options.max_queue), files_(options.model_path), file_(files_.gguf()), tokenizer_(file_),
           model_(checked(file_, options), /*repack=*/!options.gpu) {
         const ModelConfig& c = model_.config();
         context_ = context_for(options, c);
         if (options.gpu) {
 #if BRISK_METAL
-            engine_ = std::make_unique<MetalSession>(model_, mapped_.bytes(), context_);
+            engine_ = std::make_unique<MetalSession>(model_, files_.bytes(), context_);
 #else
             throw std::runtime_error("this build has no GPU backend");
 #endif
@@ -252,7 +272,7 @@ public:
             // On a Pi the first request would otherwise spend 10+ seconds paging the
             // weights in from the SD card, which looks like a broken server.
             const auto start = std::chrono::steady_clock::now();
-            const std::size_t bytes = mapped_.prefetch(options.lock);
+            const std::size_t bytes = files_.prefetch(options.lock);
             std::fprintf(stderr, "brisk serve: %.2f GB of weights paged in%s in %.1f s\n",
                          static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0), options.lock ? " and locked" : "",
                          seconds_since(start));
@@ -328,7 +348,7 @@ private:
             ChatOptions co;
             std::vector<ChatMessage> messages;
             text = render_chat_request(file_, body, messages, co);
-            r.thinking_open = text.ends_with("<think>\n");
+            r.thinking_open = text.ends_with("<think>\n") || text.ends_with("<think>");  // Qwen3.5, Qwen4
             r.tools = !co.tools.empty();
             for (const std::string& t : co.tools) {
                 const json tj = json::parse(t);
@@ -696,8 +716,8 @@ private:
 
     ServeOptions options_;
     Queue queue_;  // one generation at a time: the session is shared, requests take turns
-    MappedFile mapped_;
-    GgufFile file_;
+    ModelFiles files_;
+    const GgufFile& file_;
     Tokenizer tokenizer_;
     Model model_;
     std::unique_ptr<Engine> engine_;

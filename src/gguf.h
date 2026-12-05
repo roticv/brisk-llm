@@ -21,7 +21,7 @@ enum class GgufType : std::uint32_t {
 // Tensor storage types, numbered as in ggml. Only the ones brisk can size are named.
 enum class TensorType : std::uint32_t {
     F32 = 0, F16 = 1, Q4_0 = 2, Q4_1 = 3, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q8_1 = 9,
-    Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, Q8_K = 15,
+    Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, Q8_K = 15, IQ4_NL = 20,
     I8 = 24, I16 = 25, I32 = 26, I64 = 27, F64 = 28, BF16 = 30,
     TQ1_0 = 34, TQ2_0 = 35,
 };
@@ -72,6 +72,11 @@ public:
 
     const GgufValue* find(std::string_view key) const;
     const TensorInfo* tensor(std::string_view name) const;
+
+    // Adds the tensors of another shard of a split model (its metadata is
+    // ignored: the first shard carries it). Its buffer must outlive this object
+    // too. Throws std::runtime_error on a tensor name both shards hold.
+    void add_split(const GgufFile& shard);
 
     // Returns the value if the key exists and holds exactly type T.
     template <typename T>

@@ -155,6 +155,7 @@ std::optional<BlockLayout> block_layout(TensorType type) {
         case TensorType::Q5_K: return BlockLayout{256, 176};
         case TensorType::Q6_K: return BlockLayout{256, 210};
         case TensorType::Q8_K: return BlockLayout{256, 292};
+        case TensorType::IQ4_NL: return BlockLayout{32, 18};
         case TensorType::TQ1_0: return BlockLayout{256, 54};
         case TensorType::TQ2_0: return BlockLayout{256, 66};
     }
@@ -221,6 +222,7 @@ std::string_view to_string(TensorType type) {
         case TensorType::Q8_K: return "Q8_K";
         case TensorType::TQ1_0: return "TQ1_0";
         case TensorType::TQ2_0: return "TQ2_0";
+        case TensorType::IQ4_NL: return "IQ4_NL";
     }
     return "unknown";
 }
@@ -267,6 +269,15 @@ const GgufValue* GgufFile::find(std::string_view key) const {
 const TensorInfo* GgufFile::tensor(std::string_view name) const {
     const auto it = tensor_index_.find(name);
     return it == tensor_index_.end() ? nullptr : &tensors_[it->second];
+}
+
+void GgufFile::add_split(const GgufFile& shard) {
+    for (const TensorInfo& info : shard.tensors_) {
+        if (!tensor_index_.emplace(info.name, tensors_.size()).second) {
+            fail("tensor '" + std::string(info.name) + "' is in more than one shard");
+        }
+        tensors_.push_back(info);
+    }
 }
 
 GgufFile GgufFile::parse(std::span<const std::byte> bytes) {

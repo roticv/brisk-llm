@@ -203,6 +203,39 @@ void test_keeps_unknown_tensor_types() {
     CHECK(t && t->data.empty() && to_string(t->type) == "unknown");
 }
 
+// One tensor `name` of 32 IQ4_NL weights (one 18-byte block), first byte `tag`.
+std::vector<std::byte> one_tensor_file(std::string_view name, std::uint8_t tag) {
+    Builder b = header(1, 0);
+    b.str(name).put<std::uint32_t>(1).put<std::uint64_t>(32);
+    b.put(static_cast<std::uint32_t>(TensorType::IQ4_NL)).put<std::uint64_t>(0);
+    b.pad_to(32);
+    b.put(tag);
+    for (int i = 1; i < 18; ++i) b.put<std::uint8_t>(0);
+    return b.bytes();
+}
+
+// A split model's shards merge into one tensor index; their data stays in each shard's buffer.
+void test_merges_split_shards() {
+    const std::vector<std::byte> first_bytes = one_tensor_file("a", 7);
+    const std::vector<std::byte> second_bytes = one_tensor_file("b", 9);
+    GgufFile file = GgufFile::parse(first_bytes);
+    const GgufFile second = GgufFile::parse(second_bytes);
+    file.add_split(second);
+    CHECK(file.tensors().size() == 2);
+    const brisk::TensorInfo* a = file.tensor("a");
+    const brisk::TensorInfo* b = file.tensor("b");
+    CHECK(a && b && a->type == TensorType::IQ4_NL && to_string(a->type) == "IQ4_NL");
+    CHECK(a->data.size() == 18 && b->data.size() == 18);  // IQ4_NL: 32 weights per 18-byte block
+    CHECK(a->data.front() == std::byte{7} && b->data.front() == std::byte{9});
+    bool duplicate_thrown = false;
+    try {
+        file.add_split(second);  // "b" again
+    } catch (const std::runtime_error&) {
+        duplicate_thrown = true;
+    }
+    CHECK(duplicate_thrown);
+}
+
 }  // namespace
 
 int main() {
@@ -210,6 +243,7 @@ int main() {
     test_rejects_every_truncation();
     test_rejects_malformed_input();
     test_keeps_unknown_tensor_types();
+    test_merges_split_shards();
     std::printf("gguf_test: ok\n");
     return 0;
 }

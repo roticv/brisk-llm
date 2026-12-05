@@ -24,7 +24,9 @@ public:
     // read ahead), so the first use does not pay for it; `lock` also pins the
     // pages (mlock), which fails quietly where the limit forbids it. Returns
     // the bytes touched.
-    std::size_t prefetch(bool lock = false) const;
+    std::size_t prefetch(bool lock = false) const { return prefetch(0, size_, lock); }
+    // The same for bytes [begin, end) only.
+    std::size_t prefetch(std::size_t begin, std::size_t end, bool lock) const;
 
 private:
     void reset() noexcept;

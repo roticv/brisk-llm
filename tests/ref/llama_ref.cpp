@@ -32,8 +32,10 @@
 
 namespace {
 
-constexpr int kThreads = 4;
-constexpr std::uint32_t kContext = 2048;
+// LLAMA_REF_THREADS overrides (fewer when the cores are busy with something else).
+const int kThreads = std::getenv("LLAMA_REF_THREADS") != nullptr ? std::atoi(std::getenv("LLAMA_REF_THREADS")) : 4;
+// LLAMA_REF_CTX overrides (Qwen4's sparse attention needs more than 2048 positions to engage).
+const std::uint32_t kContext = std::getenv("LLAMA_REF_CTX") != nullptr ? static_cast<std::uint32_t>(std::atoi(std::getenv("LLAMA_REF_CTX"))) : 2048;
 
 std::string read_file(const char* path) {
     std::ifstream in(path, std::ios::binary);
@@ -108,7 +110,8 @@ int main(int argc, char** argv) {
         }
         inputs.add_bos = false;
         const common_chat_params params = common_chat_templates_apply(tmpls.get(), inputs);
-        std::fwrite(params.prompt.data(), 1, params.prompt.size(), stdout);
+        const std::string prompt_text = params.prompt.str();
+        std::fwrite(prompt_text.data(), 1, prompt_text.size(), stdout);
         llama_model_free(model);
         return 0;
     }

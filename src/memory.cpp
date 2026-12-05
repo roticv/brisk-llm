@@ -7,6 +7,7 @@
 #include <string>
 
 #include "kernels.h"
+#include "model_files.h"
 #include "quant.h"
 
 #if defined(__APPLE__)
@@ -46,7 +47,9 @@ std::string MemoryEstimate::describe() const {
 MemoryEstimate estimate_memory(const GgufFile& file, const ModelConfig& c, bool repack, std::size_t max_context) {
     MemoryEstimate e;
     const bool grouped = repack && kernels::prefers_q4_0x4();
+    const std::string_view lazy = lazy_tensor_name(file);  // read a few rows per token: left to the page cache
     for (const TensorInfo& t : file.tensors()) {
+        if (t.name == lazy) continue;
         e.weights += t.data.size();
         // Matrices (2-D, a multiple of 4 rows) of the repacked formats get a same-size copy;
         // the token embedding is read by rows and the per-layer table too, so neither does.
@@ -61,10 +64,14 @@ MemoryEstimate estimate_memory(const GgufFile& file, const ModelConfig& c, bool 
         // The caches hold halves.
         if (c.layer_is_recurrent(l)) {  // the delta-rule state and the conv ring, plus the snapshot of both
             e.cache += 2 * (std::size_t{c.ssm_v_heads} * c.ssm_state * c.ssm_state + (c.ssm_conv - 1) * c.ssm_qkv_dim()) * sizeof(float);
+            if (c.has_ngram() && l == c.ngram_layer) e.cache += 2 * (c.ngram_conv - 1) * std::size_t{c.ngram_size} * c.residual_dim() * sizeof(float);
         } else if (c.layer_is_conv(l)) {
             e.cache += context * c.embedding_dim * 2;
         } else if (c.kv_layer_of(l) == l) {
             e.cache += 2 * std::size_t{c.kv_head_count_of(l)} * c.head_dim_of(l) * context * 2;
+        }
+        if (c.architecture == Architecture::Qwen4 && !c.layer_is_recurrent(l)) {  // the indexer's raw and pooled keys
+            e.cache += (context + context / c.qsa_block) * c.indexer_dim * sizeof(float);
         }
     }
     // Scratch, following each backend's allocations (Session and MetalSession).
@@ -78,7 +85,13 @@ MemoryEstimate estimate_memory(const GgufFile& file, const ModelConfig& c, bool 
         e.scratch += 64 * c.vocab_size * sizeof(float);              // logits for scored tokens
         if (c.ple_dim != 0) e.scratch += batch * std::size_t{c.ple_dim} * c.layer_count * sizeof(float) * 2;
         if (c.conv_taps != 0) e.scratch += batch * 3 * c.embedding_dim * sizeof(float);
-        if (c.architecture == Architecture::Qwen35) e.scratch += batch * (2 * c.ssm_qkv_dim() + c.ssm_inner + 4 * std::size_t{c.head_count} * c.head_dim) * sizeof(float);
+        if (c.has_recurrent()) e.scratch += batch * (2 * c.ssm_qkv_dim() + c.ssm_inner + 4 * std::size_t{c.head_count} * c.head_dim) * sizeof(float);
+        if (c.architecture == Architecture::Qwen4) {
+            // The hyper-connection streams and mixers, the n-gram embedding, the experts' rows.
+            const std::size_t assignments = batch * c.expert_used;
+            e.scratch += batch * (8 * c.residual_dim() + 2 * c.embedding_dim + c.expert_count) * sizeof(float);
+            e.scratch += assignments * (2 * c.embedding_dim + 2 * c.expert_ff) * sizeof(float);
+        }
     } else {
         // MetalSession: a batch of 512 tokens with float and half copies of the activations,
         // the batched attention's scores (float) and probabilities (half) for the batch over

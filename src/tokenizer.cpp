@@ -413,6 +413,9 @@ Tokenizer::Tokenizer(const GgufFile& file) {
         pre_ = PreTokenizer::SmolLM;
     } else if (pre == "qwen35") {
         pre_ = PreTokenizer::Qwen35;
+    } else if (pre == "qwen4") {  // Qwen3.5's pattern; a piece that is itself a token is not merged (llama.cpp's ignore_merges)
+        pre_ = PreTokenizer::Qwen35;
+        ignore_merges_ = true;
     } else if (pre == "gpt-2") {
         pre_ = PreTokenizer::Gpt2;
     } else if (pre == "gpt-4o") {
@@ -565,6 +568,12 @@ bool Tokenizer::is_end_of_generation(Token id) const {
 }
 
 void Tokenizer::encode_word(std::string_view word, std::vector<Token>& out) const {
+    if (ignore_merges_) {
+        if (const auto it = symbol_ids_.find(std::string(word)); it != symbol_ids_.end() && it->second < pieces_.size()) {
+            out.push_back(static_cast<Token>(it->second));
+            return;
+        }
+    }
     std::vector<std::uint32_t> symbols;
     symbols.reserve(word.size());
     for (const char c : word) symbols.push_back(byte_symbols_[static_cast<unsigned char>(c)]);

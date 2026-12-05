@@ -343,8 +343,22 @@ void test_kernels_match_dequantised_reference() {
 
 }  // namespace
 
+// IQ4_NL: each nibble indexes ggml's kvalues_iq4nl table, scaled by the block's d;
+// low nibbles are the first 16 weights, high nibbles the next 16.
+void test_dequantize_iq4_nl() {
+    BlockQ4_0 block{};
+    block.d = 0x4000;  // 2.0 as a half
+    block.qs[0] = 0x0F;  // weight 0: index 15 (113), weight 16: index 0 (-127)
+    block.qs[1] = 0x78;  // weight 1: index 8 (1), weight 17: index 7 (-10)
+    std::vector<float> out(32);
+    brisk::dequantize_iq4_nl(&block, out.data(), 32);
+    CHECK(out[0] == 226.0f && out[16] == -254.0f && out[1] == 2.0f && out[17] == -20.0f);
+    CHECK(out[2] == -254.0f && out[18] == -254.0f);  // zero bytes: index 0 twice
+}
+
 int main() {
     test_half_conversion_round_trips();
+    test_dequantize_iq4_nl();
     test_quantize_q8_0();
     test_kernels_match_dequantised_reference();
     std::printf("kernels_test: ok (selected: %.*s)\n", static_cast<int>(brisk::kernels::kernel_set_name().size()),
