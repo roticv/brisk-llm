@@ -11,6 +11,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 #include "metal_session.h"
@@ -55,6 +56,11 @@ struct AttentionParams {
     uint32_t n, position0, head_count, kv_head_count, head_dim, max_context;
     float scale;
     uint32_t write_half, splits, chunk, block_tokens, window, head_blocks, heads;
+    uint32_t qsa_blocks, qsa_block, mask_stride;
+};
+struct QsaParams {
+    uint32_t n, position0, dim, heads, block, budget, rope_dim, mask_stride;
+    float eps, rope_base, scale;
 };
 struct PleParams {
     uint32_t n, layers, dim;
@@ -189,7 +195,8 @@ struct MetalSession::Impl {
     struct Qwen4Kernels {
         id<MTLComputePipelineState> hc_norm = nil, hc_low = nil, hc_merge = nil, hc_combine = nil, hc_spread = nil,
                                     moe_route = nil, moe_group = nil, moe_gather = nil, moe_combine = nil,
-                                    ngram_gate = nil, ngram_conv = nil;
+                                    ngram_gate = nil, ngram_conv = nil, qsa_store = nil, qsa_pool = nil,
+                                    qsa_select = nil;
     } k4;
     // Qwen4 scratch: the residual's streams, the mixers' intermediates, the MoE's
     // routing and per-assignment rows, the n-gram embedding's rows, the token
@@ -199,6 +206,10 @@ struct MetalSession::Impl {
     id<MTLBuffer> router_out = nil, moe_choice = nil, moe_weight = nil, moe_shared = nil, moe_slot = nil,
                   moe_token = nil, moe_aweight = nil, moe_expert = nil, moe_tiles = nil, moe_tile_count = nil,
                   moe_x = nil, moe_x_h = nil, moe_gate = nil, moe_gate_h = nil, moe_out = nil;
+    // Sparse attention: the indexer's keys and queries for the batch, each token's block
+    // scores and its mask row (a byte per block: kept or not).
+    id<MTLBuffer> idx_k = nil, idx_q = nil, qsa_scores = nil, qsa_mask = nil;
+    std::size_t mask_stride = 0;  // blocks per mask row: the most a token can see
     id<MTLBuffer> ng_emb = nil, ng_emb_h = nil, ng_key = nil, ng_value = nil, ng_gated = nil, ng_conv_in = nil,
                   ng_ring = nil, ng_ring_next = nil, ng_ring_snap = nil;
     id<MTLBuffer> ple_proj_out = nil, ple_table_out = nil, ple_in = nil, ple_gate_out = nil, ple_gate_h = nil,
@@ -247,6 +258,10 @@ struct MetalSession::Impl {
         Buf router, shared_w, gate_exps, up_exps, down_exps;
         uint32_t gate_stride = 0, up_stride = 0, down_stride = 0;
         Buf ngram_key, ngram_value, ngram_norm_key, ngram_norm_query, ngram_norm_conv, ngram_conv;
+        // Qwen4's sparse attention: the indexer's projections and norms, the raw key of every
+        // position and the pooled key of every complete block.
+        Buf index_q, index_k, index_q_norm, index_k_norm;
+        id<MTLBuffer> index_raw = nil, index_pooled = nil;
         float out_scale = 1.0f;
         std::size_t cache_offset = 0;  // byte offset of this layer's (or its shared source's) K/V cache
         bool own_kv = true;
@@ -268,19 +283,6 @@ struct MetalSession::Impl {
         : model(m), files(std::move(f)) {
         const ModelConfig& c = model.config();
         max_context = max_ctx == 0 ? c.context_length : std::min<std::size_t>(max_ctx, c.context_length);
-        if (c.architecture == Architecture::Qwen4) {
-            // Sparse attention is not on the GPU yet: attention is dense, which is exact while
-            // a token sees no more complete blocks than the budget (up to budget + block - 1
-            // positions; the budget, a multiple of 8, keeps the cache's 8-position rounding inside).
-            const std::size_t dense = c.qsa_budget;
-            if (max_ctx == 0) {
-                max_context = std::min(max_context, dense);
-            } else if (max_context > dense) {
-                fail("Qwen4 on the GPU takes at most " + std::to_string(dense) +
-                     " positions so far (sparse attention runs on the CPU only); asked for " +
-                     std::to_string(max_context));
-            }
-        }
         max_context = (max_context + 7) / 8 * 8;  // the attention kernel reads keys in blocks of 8 positions
 
         device = MTLCreateSystemDefaultDevice();
@@ -421,6 +423,9 @@ struct MetalSession::Impl {
             k4.moe_gather = pipeline("moe_gather");
             k4.moe_combine = pipeline("moe_combine");
             k4.ngram_gate = pipeline("ngram_gate");
+            k4.qsa_store = pipeline("qsa_store");
+            k4.qsa_pool = pipeline("qsa_pool");
+            k4.qsa_select = pipeline("qsa_select");
             k4.ngram_conv = pipeline("ngram_conv");
         }
     }
@@ -753,6 +758,10 @@ struct MetalSession::Impl {
                 g.o = readable(l.attention_output, block + "attn_output");
                 g.q_norm = floats(l.query_norm);
                 g.k_norm = floats(l.key_norm);
+                g.index_q = readable(l.index_q, block + "indexer.q_proj");
+                g.index_k = readable(l.index_k, block + "indexer.k_proj");
+                g.index_q_norm = floats(l.index_q_norm);
+                g.index_k_norm = floats(l.index_k_norm);
             }
             if (c.has_ngram() && li == c.ngram_layer) {
                 g.ngram_key = readable(l.ngram_key, block + "ple_key");
@@ -815,6 +824,21 @@ struct MetalSession::Impl {
             moe_gate = make(assignments * c.expert_ff * 4);
             moe_gate_h = make(assignments * c.expert_ff * 2);
             moe_out = make(assignments * embd * 4);
+            if (std::size_t{c.indexer_heads} * c.indexer_dim > 8 * 256 || c.indexer_dim > 256 ||
+                c.indexer_dim % 32 != 0) {
+                fail("the Metal backend takes an indexer of at most 8 heads of at most 256");
+            }
+            mask_stride = max_context / c.qsa_block + 1;
+            idx_k = make(kMaxBatch * c.indexer_dim * 4);
+            idx_q = make(kMaxBatch * c.indexer_heads * c.indexer_dim * 4);
+            qsa_scores = make(kMaxBatch * mask_stride * 4);
+            qsa_mask = make(kMaxBatch * mask_stride);
+            for (std::size_t l = 0; l < layers.size(); ++l) {
+                if (layers[l].index_k.buffer != nil) {
+                    layers[l].index_raw = make(max_context * c.indexer_dim * 4);
+                    layers[l].index_pooled = make(mask_stride * c.indexer_dim * 4);
+                }
+            }
             if (c.has_ngram()) {
                 const std::size_t ring = std::size_t{c.ngram_conv - 1} * c.ngram_size * residual * 4;
                 ng_emb = make(kMaxBatch * embd * 4);
@@ -1279,6 +1303,63 @@ struct MetalSession::Impl {
         checkpoint("attention");
     }
 
+    // Qwen4's sparse attention indexer for attention layer l's batch (from
+    // normed): the raw keys into the layer's cache, the pooled keys of the
+    // blocks the batch completes, and, when a token of the batch sees more
+    // complete blocks than the budget, each such token's mask row. Returns the
+    // budget in blocks for the attention kernels, or 0 when the batch's
+    // attention is dense.
+    uint32_t encode_indexer(std::size_t l, std::size_t n) {
+        const ModelConfig& c = model.config();
+        const Layer& g = layers[l];
+        if (g.index_k.buffer == nil) {
+            return 0;
+        }
+        const Act normed_a{normed, normed_h};
+        const std::size_t dim = c.indexer_dim, block = c.qsa_block, budget = c.qsa_budget / c.qsa_block;
+        const QsaParams qp{static_cast<uint32_t>(n),
+                           static_cast<uint32_t>(position),
+                           c.indexer_dim,
+                           c.indexer_heads,
+                           c.qsa_block,
+                           static_cast<uint32_t>(budget),
+                           static_cast<uint32_t>(std::min<std::size_t>(c.rope_dim_of(), dim)),
+                           static_cast<uint32_t>(mask_stride),
+                           c.rms_epsilon,
+                           c.rope_base,
+                           1.0f / std::sqrt(static_cast<float>(dim))};
+        encode_matmul(enc, {Target{&g.index_k, dim, Act{idx_k, nil}}}, c.embedding_dim, normed_a, n);
+        [enc setComputePipelineState:k4.qsa_store];
+        set(enc, idx_k, 0);
+        set(enc, g.index_raw, 1);
+        bytes(enc, qp, 2);
+        dispatch(n * dim);
+        const std::size_t first_block = position / block, end_block = (position + n) / block;
+        if (end_block > first_block) {
+            [enc setComputePipelineState:k4.qsa_pool];
+            set(enc, g.index_raw, 0);
+            set(enc, g.index_pooled, 1);
+            set(enc, g.index_k_norm, 2);
+            bytes(enc, qp, 3);
+            groups(enc, end_block - first_block, dim);
+        }
+        if (end_block <= budget) {
+            return 0;  // no token of the batch sees more complete blocks than the budget
+        }
+        encode_matmul(enc, {Target{&g.index_q, std::size_t{c.indexer_heads} * dim, Act{idx_q, nil}}}, c.embedding_dim,
+                      normed_a, n);
+        [enc setComputePipelineState:k4.qsa_select];
+        set(enc, idx_q, 0);
+        set(enc, g.index_pooled, 1);
+        set(enc, g.index_q_norm, 2);
+        set(enc, qsa_scores, 3);
+        set(enc, qsa_mask, 4);
+        bytes(enc, qp, 5);
+        groups(enc, n, 256);
+        checkpoint("indexer");
+        return static_cast<uint32_t>(budget);
+    }
+
     // An attention layer's token mixer for the batch, from normed (float, and
     // half in a batch) to attended (float, and half in a batch): the q, k, v
     // projections, per-head norms, RoPE and the cache write, the attention, and
@@ -1370,6 +1451,7 @@ struct MetalSession::Impl {
                                            : head_dim > 128 ? 2
                                                             : 1);  // heads per small-kernel threadgroup
         const std::size_t head_blocks = small ? (group + max_group - 1) / max_group : batched_head_blocks;
+        const uint32_t qsa_blocks = encode_indexer(l, n);
         const AttentionParams ap{
                 static_cast<uint32_t>(n),
                 static_cast<uint32_t>(position),
@@ -1384,7 +1466,10 @@ struct MetalSession::Impl {
                 static_cast<uint32_t>(block_tokens_l),
                 slides ? c.sliding_window : 0u,
                 static_cast<uint32_t>(head_blocks),
-                static_cast<uint32_t>(batched_heads)};
+                static_cast<uint32_t>(batched_heads),
+                qsa_blocks,
+                c.qsa_block,
+                static_cast<uint32_t>(mask_stride)};
         if (small) {
             [enc setComputePipelineState:attention_small_by_kind[kind]];
             set(enc, q, 0);
@@ -1392,6 +1477,7 @@ struct MetalSession::Impl {
             [enc setBuffer:v_cache offset:cache_layer atIndex:2];
             set(enc, partial, 3);
             bytes(enc, ap, 4);
+            set(enc, qsa_mask != nil ? qsa_mask : partial, 5);
             groups(enc, n * kv_head_count * head_blocks * splits, 128);
         } else {
             // Token chunks of at most kAttentionGroups threadgroups, each reusing the scores buffer.
@@ -1410,6 +1496,11 @@ struct MetalSession::Impl {
                 set(enc, scores, 4);
                 bytes(enc, cp, 5);
                 [enc setBuffer:attended_h offset:t0 * qdim * 2 atIndex:6];
+                if (qsa_mask != nil) {
+                    [enc setBuffer:qsa_mask offset:t0 * mask_stride atIndex:7];
+                } else {
+                    set(enc, scores, 7);
+                }
                 groups(enc, ((tokens + block_tokens_l - 1) / block_tokens_l) * per_block, 128);
             }
         }
@@ -1632,7 +1723,9 @@ struct MetalSession::Impl {
         const auto eos = static_cast<std::uint64_t>(c.ngram_eos);
         auto* out = static_cast<float*>(ng_emb.contents);
         auto* out_h = static_cast<std::uint16_t*>(ng_emb_h.contents);
-        for (std::size_t t = 0; t < n; ++t) {
+        // Row h of token t (task t * heads + h).
+        auto lookup = [&](std::size_t task) {
+            const std::size_t t = task / c.ngram_heads, head = task % c.ngram_heads;
             const std::size_t pos = position + t;
             std::uint64_t context[8];
             context[0] = static_cast<std::uint64_t>(token_history[pos]);
@@ -1649,6 +1742,9 @@ struct MetalSession::Impl {
                 }
                 for (std::size_t q = 0; q < per_gram; ++q) {
                     const std::size_t h = (g - 2) * per_gram + q;
+                    if (h != head) {
+                        continue;
+                    }
                     const std::size_t row = static_cast<std::size_t>(mixed % c.ngram_vocab[h] + c.ngram_offsets[h]);
                     float* o = out + t * embd + h * dim;
                     dequantize_iq4_nl(reinterpret_cast<const BlockQ4_0*>(model.ngram_row(row)), o, dim);
@@ -1657,6 +1753,23 @@ struct MetalSession::Impl {
                     }
                 }
             }
+        };
+        // The rows are scattered over a table larger than the page cache holds, so most
+        // reads fault from disk: many threads keep many reads in flight (one thread waited
+        // about 0.2 ms a row, 1.6 s for a 512-token batch). A task is one row of one token.
+        constexpr std::size_t kThreads = 32;
+        const std::size_t tasks = n * c.ngram_heads, workers = std::min(kThreads, tasks);
+        std::vector<std::thread> threads;
+        threads.reserve(workers);
+        for (std::size_t w = 0; w < workers; ++w) {
+            threads.emplace_back([&, w] {
+                for (std::size_t task = w; task < tasks; task += workers) {
+                    lookup(task);
+                }
+            });
+        }
+        for (std::thread& thread : threads) {
+            thread.join();
         }
     }
 
@@ -1743,7 +1856,12 @@ struct MetalSession::Impl {
             for (std::size_t t = 0; t < n; ++t) {
                 token_history[position + t] = toks[t];
             }
+            const auto lookup_start = std::chrono::steady_clock::now();
             ngram_rows(n);
+            if (timing) {
+                std::fprintf(stderr, "gpu batch of %zu: n-gram rows on the CPU %.4f s\n", n,
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - lookup_start).count());
+            }
         }
         const Act normed_a{normed, normed_h}, attended_a{attended, attended_h}, gate_a{gate, gate_h};
         const Act x_a{x, nil}, q_a{q, nil}, k_a{k_stage, nil}, v_a{v_stage, nil}, logits_a{logits, nil};

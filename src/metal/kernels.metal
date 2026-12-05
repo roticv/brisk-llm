@@ -118,7 +118,24 @@ struct AttentionParams {
     uint head_blocks;   // threadgroups per (token or token block, kv head, split): the kv head's query heads are
                         // taken kMaxGroup (small kernel) or `heads` (batched) at a time
     uint heads;         // batched kernel: query heads per threadgroup (the group, capped at kMaxQueries)
+    // Sparse attention (Qwen4): a token that sees more than qsa_blocks complete
+    // blocks of qsa_block positions sees only those its mask row keeps (one byte
+    // per block, rows mask_stride apart, by the batch's token), plus its
+    // incomplete block. qsa_blocks 0: dense.
+    uint qsa_blocks;
+    uint qsa_block;
+    uint mask_stride;
 };
+
+// Whether sparse attention hides position `pos` from token t of the batch
+// (`own` positions seen).
+inline bool qsa_hidden(constant AttentionParams& p, device const uchar* mask, uint t, uint own, uint pos) {
+    if (p.qsa_blocks == 0) {
+        return false;
+    }
+    const uint blocks = own / p.qsa_block;
+    return blocks > p.qsa_blocks && pos < blocks * p.qsa_block && mask[t * p.mask_stride + pos / p.qsa_block] == 0;
+}
 
 // ---- embedding ---------------------------------------------------------------
 
@@ -1470,9 +1487,9 @@ constant uint kMaxQueries = kAttnDim == 512 ? 8 : 16;
 kernel void attention(device const float* q [[buffer(0)]], device const half* k_cache [[buffer(1)]],
                       device const half* v_cache [[buffer(2)]], device float* out [[buffer(3)]],
                       device float* scores [[buffer(4)]], constant AttentionParams& p [[buffer(5)]],
-                      device half* out_half [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
-                      uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                      uint sg [[simdgroup_index_in_threadgroup]]) {
+                      device half* out_half [[buffer(6)]], device const uchar* mask [[buffer(7)]],
+                      uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half qs[16 * 256];  // kMaxQueries rows of kAttnDim, in half for the matrix unit
     threadgroup float inv_sum[16];
     threadgroup float row_max[16];
@@ -1543,16 +1560,19 @@ kernel void attention(device const float* q [[buffer(0)]], device const half* k_
         const uint start = (p.window != 0 && own > p.window) ? own - p.window : 0;  // sliding window
         device float* row = sc + qi * row_stride;
         device half* rowh = sch + qi * row_stride;
+        const uint tq = t0 + qi / group;  // the query's token in the dispatch
         float m = -INFINITY;
         for (uint pos = pos0 + lane; pos < visible; pos += 32) {
-            if (pos >= start) {
+            if (pos >= start && !qsa_hidden(p, mask, tq, own, pos)) {
                 m = max(m, row[pos]);
             }
         }
         m = simd_max(m) * p.scale;  // the row's maximum in scaled units (-inf when it sees nothing here)
         float sum = 0.0f;
         for (uint pos = pos0 + lane; pos < padded; pos += 32) {
-            const float e = (pos < visible && pos >= start) ? exp(row[pos] * p.scale - m) : 0.0f;
+            const float e = (pos < visible && pos >= start && !qsa_hidden(p, mask, tq, own, pos))
+                                    ? exp(row[pos] * p.scale - m)
+                                    : 0.0f;
             rowh[pos] = half(e);
             sum += e;
         }
@@ -1644,9 +1664,9 @@ constant uint kMaxGroup = 8 / kD4;   // query heads per threadgroup: 8, 4 or 2
 
 kernel void attention_small(device const float* q [[buffer(0)]], device const half* k_cache [[buffer(1)]],
                             device const half* v_cache [[buffer(2)]], device float* partial [[buffer(3)]],
-                            constant AttentionParams& p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
-                            uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                            uint sg [[simdgroup_index_in_threadgroup]]) {
+                            constant AttentionParams& p [[buffer(4)]], device const uchar* mask [[buffer(5)]],
+                            uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sc[8 * kSmallChunk];
     // Per-simdgroup value sums: slot g * kD4 + j holds query g's float4 j of each lane (16 KB either way).
     threadgroup float4 part[4][8][32];
@@ -1693,7 +1713,7 @@ kernel void attention_small(device const float* q [[buffer(0)]], device const ha
             }
             const float s = simd_sum(dotp) * p.scale;
             if (lane == 0) {
-                sc[g * kSmallChunk + pos - pos0] = s;
+                sc[g * kSmallChunk + pos - pos0] = qsa_hidden(p, mask, t, visible, pos) ? -INFINITY : s;
             }
         }
     }
@@ -1709,7 +1729,7 @@ kernel void attention_small(device const float* q [[buffer(0)]], device const ha
         m = simd_max(m);
         float sum = 0.0f;
         for (uint i = lo + lane; i < count; i += 32) {
-            const float e = exp(sc[g * kSmallChunk + i] - m);
+            const float e = m == -INFINITY ? 0.0f : exp(sc[g * kSmallChunk + i] - m);  // all hidden: no weight
             sc[g * kSmallChunk + i] = e;
             sum += e;
         }
@@ -2143,4 +2163,152 @@ kernel void ngram_conv(device float* h [[buffer(0)]], device const float* gated 
         sum += w[ch * p.taps + k] * in;
     }
     h[i] += gated[i] + sum / (1.0f + exp(-sum));
+}
+
+// ---- Qwen4 sparse attention: the indexer -------------------------------------
+//
+// Per attention layer the raw indexer key of every position is kept
+// (qsa_store), and each block of `block` positions, once complete, gets a
+// pooled key: the mean of its raw keys, RMS-normalised with k_norm and rotated
+// to the block's first position (qsa_pool). A token that sees more than
+// `budget` complete blocks keeps the `budget` best by sum over the indexer
+// heads of ReLU(q_h . pooled) (qsa_select, its query heads normalised and
+// rotated to its position; ties to the lower block), as a mask row.
+struct QsaParams {
+    uint n, position0, dim, heads, block, budget, rope_dim, mask_stride;
+    float eps, rope_base, scale;
+};
+
+kernel void qsa_store(device const float* k [[buffer(0)]], device float* raw [[buffer(1)]],
+                      constant QsaParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < p.n * p.dim) {
+        raw[(ulong)p.position0 * p.dim + i] = k[i];
+    }
+}
+
+// RoPE (NeoX pairs i, i + rope_dim / 2) of a dim-vector in threadgroup memory at `position`; thread i < rope_dim / 2.
+inline void qsa_rope(threadgroup float* v, uint i, uint position, constant QsaParams& p) {
+    const uint half_dim = p.rope_dim / 2;
+    if (i < half_dim) {
+        const float theta = float(position) * pow(p.rope_base, -2.0f * float(i) / float(p.rope_dim));
+        const float c = cos(theta), s = sin(theta);
+        const float x0 = v[i], x1 = v[i + half_dim];
+        v[i] = x0 * c - x1 * s;
+        v[i + half_dim] = x0 * s + x1 * c;
+    }
+}
+
+// One threadgroup of dim (128) threads per block completed by the batch, from block first_block = position0 / block on.
+kernel void qsa_pool(device const float* raw [[buffer(0)]], device float* pooled [[buffer(1)]],
+                     device const float* k_norm [[buffer(2)]], constant QsaParams& p [[buffer(3)]],
+                     uint tg [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float v[256];
+    threadgroup float red[8];
+    const uint b = p.position0 / p.block + tg;
+    float mean = 0.0f;
+    for (uint m = 0; m < p.block; ++m) {
+        mean += raw[((ulong)b * p.block + m) * p.dim + d];
+    }
+    mean *= 1.0f / float(p.block);
+    const float sum = simd_sum(mean * mean);
+    if (lane == 0) {
+        red[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint g = 0; g < p.dim / 32; ++g) {
+        total += red[g];
+    }
+    v[d] = mean * rsqrt(total / float(p.dim) + p.eps) * k_norm[d];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    qsa_rope(v, d, b * p.block, p);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    pooled[(ulong)b * p.dim + d] = v[d];
+}
+
+// One threadgroup of 256 threads per token of the batch; tokens that see no
+// more than `budget` complete blocks are left alone (their attention is dense).
+kernel void qsa_select(device const float* q [[buffer(0)]], device const float* pooled [[buffer(1)]],
+                       device const float* q_norm [[buffer(2)]], device float* scores [[buffer(3)]],
+                       device uchar* mask [[buffer(4)]], constant QsaParams& p [[buffer(5)]],
+                       uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float qn[8 * 256];
+    threadgroup float scratch[8];
+    threadgroup uint count_scratch[8];
+    const uint position = p.position0 + t;
+    const uint blocks = (position + 1) / p.block;
+    if (blocks <= p.budget) {
+        return;
+    }
+    // The query heads, normalised and rotated.
+    for (uint h = 0; h < p.heads; ++h) {
+        const float x = tid < p.dim ? q[((ulong)t * p.heads + h) * p.dim + tid] : 0.0f;
+        const float ss = group_sum(x * x, scratch, lane, sg);
+        if (tid < p.dim) {
+            qn[h * p.dim + tid] = x * rsqrt(ss / float(p.dim) + p.eps) * q_norm[tid];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = 0; h < p.heads; ++h) {
+        if (tid < p.rope_dim / 2) {
+            qsa_rope(qn + h * p.dim, tid, position, p);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float* sc = scores + (ulong)t * p.mask_stride;
+    for (uint b = tid; b < blocks; b += 256) {
+        device const float* k = pooled + (ulong)b * p.dim;
+        float s = 0.0f;
+        for (uint h = 0; h < p.heads; ++h) {
+            float dotp = 0.0f;
+            for (uint i = 0; i < p.dim; ++i) {
+                dotp += qn[h * p.dim + i] * k[i];
+            }
+            s += max(dotp, 0.0f);
+        }
+        sc[b] = s * p.scale;  // >= 0, so its bits order as unsigned integers
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    // The budget-th largest score's bits, a bit at a time from the top.
+    auto count_at_least = [&](uint bits) -> uint {
+        uint c = 0;
+        for (uint b = tid; b < blocks; b += 256) {
+            c += as_type<uint>(sc[b]) >= bits ? 1 : 0;
+        }
+        c = simd_sum(c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) {
+            count_scratch[sg] = c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint total = 0;
+        for (uint g = 0; g < 8; ++g) {
+            total += count_scratch[g];
+        }
+        return total;
+    };
+    uint threshold = 0;
+    for (int bit = 30; bit >= 0; --bit) {
+        const uint candidate = threshold | (1u << bit);
+        if (count_at_least(candidate) >= p.budget) {
+            threshold = candidate;
+        }
+    }
+    const uint above = count_at_least(threshold + 1);  // strictly greater than the threshold
+    device uchar* row = mask + (ulong)t * p.mask_stride;
+    for (uint b = tid; b < blocks; b += 256) {
+        row[b] = as_type<uint>(sc[b]) > threshold ? 1 : 0;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid == 0) {  // ties at the threshold: the lowest blocks, up to the budget
+        uint left = p.budget - above;
+        for (uint b = 0; b < blocks && left > 0; ++b) {
+            if (as_type<uint>(sc[b]) == threshold) {
+                row[b] = 1;
+                --left;
+            }
+        }
+    }
 }

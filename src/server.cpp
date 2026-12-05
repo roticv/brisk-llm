@@ -277,14 +277,10 @@ struct Request {
 
 class Server {
 public:
-    // The context a session holds: the request, or the model's, capped at 8192
-    // (Qwen4 on the GPU: at its dense-attention limit, the sparse-attention budget).
+    // The context a session holds: the request, or the model's, capped at 8192.
     static std::size_t context_for(const ServeOptions& options, const ModelConfig& c) {
-        if (options.max_context != 0) {
-            return std::min<std::size_t>(options.max_context, c.context_length);
-        }
-        const std::size_t cap = options.gpu && c.architecture == Architecture::Qwen4 ? c.qsa_budget : 8192;
-        return std::min<std::size_t>(c.context_length, cap);
+        return options.max_context != 0 ? std::min<std::size_t>(options.max_context, c.context_length)
+                                        : std::min<std::size_t>(c.context_length, 8192);
     }
     // Refuses before the weights load when the model would not fit (the check throws).
     static const GgufFile& checked(const GgufFile& file, const ServeOptions& options) {
