@@ -221,9 +221,6 @@ int cmd_generate(const GenerateOptions& options) {
 
     // Room for the prompt, the answer, and a round of speculative guesses.
     const std::size_t max_context = prompt.size() + options.max_tokens + options.draft_tokens + 1;
-    if (options.gpu && config.architecture == brisk::Architecture::Qwen4) {
-        throw std::runtime_error("Qwen4 runs on the CPU only so far (no --gpu)");
-    }
     brisk::check_memory(brisk::estimate_memory(file, config, /*repack=*/!options.gpu, max_context), max_context,
                         "generate");
     const brisk::Model model(file, /*repack=*/!options.gpu);
@@ -231,7 +228,8 @@ int cmd_generate(const GenerateOptions& options) {
     std::unique_ptr<brisk::Engine> engine;
     if (options.gpu) {
 #if BRISK_METAL
-        engine = std::make_unique<brisk::MetalSession>(model, files.bytes(), max_context);
+        files.prefetch();  // the GPU pins the weights: read them in at the disk's speed first
+        engine = std::make_unique<brisk::MetalSession>(model, files.shards(), max_context);
 #else
         throw std::runtime_error("this build has no GPU backend");
 #endif
@@ -378,9 +376,6 @@ int cmd_perplexity(const std::string& model_path, const std::string& text, std::
     if (tokens.size() > config.context_length) {
         throw std::runtime_error("the text exceeds the context length");
     }
-    if (gpu && config.architecture == brisk::Architecture::Qwen4) {
-        throw std::runtime_error("Qwen4 runs on the CPU only so far (no --gpu)");
-    }
     brisk::check_memory(brisk::estimate_memory(file, config, /*repack=*/!gpu, tokens.size()), tokens.size(),
                         "perplexity");
     const brisk::Model model(file, /*repack=*/!gpu);
@@ -388,7 +383,8 @@ int cmd_perplexity(const std::string& model_path, const std::string& text, std::
     std::unique_ptr<brisk::Engine> engine;
     if (gpu) {
 #if BRISK_METAL
-        engine = std::make_unique<brisk::MetalSession>(model, files.bytes(), tokens.size());
+        files.prefetch();  // the GPU pins the weights: read them in at the disk's speed first
+        engine = std::make_unique<brisk::MetalSession>(model, files.shards(), tokens.size());
 #else
         throw std::runtime_error("this build has no GPU backend");
 #endif

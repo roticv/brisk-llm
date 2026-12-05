@@ -24,9 +24,8 @@ public:
     const GgufFile& gguf() const { return file_; }
     std::size_t shard_count() const { return maps_.size(); }
 
-    // The whole file's bytes, for the GPU backend, which maps one buffer.
-    // Throws std::runtime_error for a split model.
-    std::span<const std::byte> bytes() const;
+    // Each shard's bytes, in order, for the GPU backend, which wraps them in buffers.
+    std::vector<std::span<const std::byte>> shards() const;
 
     // Pages the weights in now (MappedFile::prefetch), each shard in turn. A
     // table read a few rows per token (Qwen4's n-gram embedding,

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -41,12 +42,13 @@ MappedFile::MappedFile(const std::string& path) {
 
     const auto size = static_cast<std::size_t>(st.st_size);
     void* addr = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    const int saved = errno;
-    ::close(fd);
     if (addr == MAP_FAILED) {
+        const int saved = errno;
+        ::close(fd);
         errno = saved;
         fail("cannot mmap", path);
     }
+    fd_ = fd;
 
     data_ = static_cast<const std::byte*>(addr);
     size_ = size;
@@ -62,15 +64,16 @@ std::size_t MappedFile::prefetch(std::size_t begin, std::size_t end, bool lock) 
     begin -= begin % step;  // madvise and mlock want a page-aligned start
     void* addr = const_cast<std::byte*>(data_ + begin);
     const std::size_t length = end - begin;
-#if defined(MADV_WILLNEED)
-    ::madvise(addr, length, MADV_WILLNEED);
-#endif
-    // One read per page: volatile so the loop is not optimised away.
-    volatile std::byte sink{};
-    for (std::size_t i = begin; i < end; i += step) {
-        sink = data_[i];
+    // Sequential reads of 8 MB: the page cache the mapping shares fills at the disk's speed.
+    constexpr std::size_t kChunk = std::size_t{8} << 20;
+    std::vector<std::byte> buffer(std::min(kChunk, length));
+    for (std::size_t at = begin; at < end;) {
+        const ssize_t got = ::pread(fd_, buffer.data(), std::min(kChunk, end - at), static_cast<off_t>(at));
+        if (got <= 0) {
+            break;
+        }
+        at += static_cast<std::size_t>(got);
     }
-    (void)sink;
     if (lock) {
         ::mlock(addr, length);  // best effort
     }
@@ -80,13 +83,16 @@ std::size_t MappedFile::prefetch(std::size_t begin, std::size_t end, bool lock) 
 MappedFile::~MappedFile() { reset(); }
 
 MappedFile::MappedFile(MappedFile&& other) noexcept
-    : data_(std::exchange(other.data_, nullptr)), size_(std::exchange(other.size_, 0)) {}
+    : data_(std::exchange(other.data_, nullptr)),
+      size_(std::exchange(other.size_, 0)),
+      fd_(std::exchange(other.fd_, -1)) {}
 
 MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
     if (this != &other) {
         reset();
         data_ = std::exchange(other.data_, nullptr);
         size_ = std::exchange(other.size_, 0);
+        fd_ = std::exchange(other.fd_, -1);
     }
     return *this;
 }
@@ -96,6 +102,10 @@ void MappedFile::reset() noexcept {
         ::munmap(const_cast<std::byte*>(data_), size_);
         data_ = nullptr;
         size_ = 0;
+    }
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
     }
 }
 

@@ -15,12 +15,12 @@ namespace brisk {
 // in place from the memory-mapped file (unified memory), the K/V cache lives
 // on the GPU, and each batch of tokens is one command buffer.
 //
-// Supports Qwen3 and BitNet models whose matrices are Q4_0 in the file;
-// throws std::runtime_error otherwise. `file` is the mapping the model was
-// parsed from and must outlive the session.
+// Throws std::runtime_error for a model or weight format it does not
+// support. `files` are the mappings the model was parsed from (every shard of
+// a split model, in order) and must outlive the session.
 class MetalSession : public Engine {
 public:
-    MetalSession(const Model& model, std::span<const std::byte> file, std::size_t max_context = 0);
+    MetalSession(const Model& model, std::vector<std::span<const std::byte>> files, std::size_t max_context = 0);
     ~MetalSession() override;
 
     using Engine::eval;

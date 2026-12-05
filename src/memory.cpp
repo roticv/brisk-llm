@@ -127,6 +127,14 @@ MemoryEstimate estimate_memory(const GgufFile& file, const ModelConfig& c, bool 
         if (c.conv_taps != 0) {
             e.scratch += batch * 3 * c.embedding_dim * sizeof(float);
         }
+        if (c.architecture == Architecture::Qwen4) {
+            // The streams, the mixers' and the n-gram embedding's rows (float and half), and per
+            // assignment the expert inputs (float and half), the gated rows and the outputs.
+            const std::size_t assignments = batch * c.expert_used;
+            e.scratch += batch * (26 * c.residual_dim() + 6 * std::size_t{c.hc_rank} + 10 * c.embedding_dim +
+                                  4 * std::size_t{c.expert_count});
+            e.scratch += assignments * (10 * std::size_t{c.embedding_dim} + 6 * std::size_t{c.expert_ff});
+        }
     }
     return e;
 }

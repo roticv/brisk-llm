@@ -60,11 +60,12 @@ ModelFiles::ModelFiles(const std::string& path) {
     }
 }
 
-std::span<const std::byte> ModelFiles::bytes() const {
-    if (maps_.size() != 1) {
-        fail("a split model cannot be given as one buffer (the GPU backend takes single-file models)");
+std::vector<std::span<const std::byte>> ModelFiles::shards() const {
+    std::vector<std::span<const std::byte>> out;
+    for (const MappedFile& map : maps_) {
+        out.push_back(map.bytes());
     }
-    return maps_.front().bytes();
+    return out;
 }
 
 std::size_t ModelFiles::prefetch(bool lock) const {

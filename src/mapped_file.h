@@ -20,8 +20,9 @@ public:
 
     std::span<const std::byte> bytes() const { return {data_, size_}; }
 
-    // Pages the whole file in now (reading it once, after telling the OS to
-    // read ahead), so the first use does not pay for it; `lock` also pins the
+    // Pages the whole file in now (large sequential reads of the file into the
+    // page cache the mapping shares: faulting the mapping a page at a time runs
+    // at a few tens of MB/s on macOS), so the first use does not pay for it; `lock` also pins the
     // pages (mlock), which fails quietly where the limit forbids it. Returns
     // the bytes touched.
     std::size_t prefetch(bool lock = false) const { return prefetch(0, size_, lock); }
@@ -33,6 +34,7 @@ private:
 
     const std::byte* data_ = nullptr;
     std::size_t size_ = 0;
+    int fd_ = -1;  // kept open for prefetch's reads
 };
 
 }  // namespace brisk

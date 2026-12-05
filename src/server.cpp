@@ -277,18 +277,19 @@ struct Request {
 
 class Server {
 public:
-    // The context a session holds: the request, or the model's, capped at 8192.
+    // The context a session holds: the request, or the model's, capped at 8192
+    // (Qwen4 on the GPU: at its dense-attention limit, the sparse-attention budget).
     static std::size_t context_for(const ServeOptions& options, const ModelConfig& c) {
-        return options.max_context != 0 ? std::min<std::size_t>(options.max_context, c.context_length)
-                                        : std::min<std::size_t>(c.context_length, 8192);
+        if (options.max_context != 0) {
+            return std::min<std::size_t>(options.max_context, c.context_length);
+        }
+        const std::size_t cap = options.gpu && c.architecture == Architecture::Qwen4 ? c.qsa_budget : 8192;
+        return std::min<std::size_t>(c.context_length, cap);
     }
     // Refuses before the weights load when the model would not fit (the check throws).
     static const GgufFile& checked(const GgufFile& file, const ServeOptions& options) {
         const ModelConfig c = Model::parse_config(file);
         const std::size_t context = context_for(options, c);
-        if (options.gpu && c.architecture == Architecture::Qwen4) {
-            throw std::runtime_error("Qwen4 runs on the CPU only so far (no --gpu)");
-        }
         check_memory(estimate_memory(file, c, /*repack=*/!options.gpu, context), context, "serve");
         return file;
     }
@@ -304,7 +305,7 @@ public:
         context_ = context_for(options, c);
         if (options.gpu) {
 #if BRISK_METAL
-            engine_ = std::make_unique<MetalSession>(model_, files_.bytes(), context_);
+            engine_ = std::make_unique<MetalSession>(model_, files_.shards(), context_);
 #else
             throw std::runtime_error("this build has no GPU backend");
 #endif

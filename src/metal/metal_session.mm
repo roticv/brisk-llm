@@ -29,13 +29,14 @@ const char* const kShaderSource =
 // Mirrors of the parameter structs in kernels.metal.
 enum Mode : uint32_t { kStore = 0, kResidual = 1, kSiluMul = 2, kReluSqrMul = 3, kGeluMul = 4, kMulGelu = 5 };
 struct MatmulParams {
-    uint32_t rows, cols, n, mode, write_half;
+    uint32_t rows, cols, n, mode, write_half, expert_bytes;
 };
 struct GemvParams {
     uint32_t rows[3];
     uint32_t cols, n, mode, paired;
     uint32_t formats[3];
     uint32_t interleave;
+    uint32_t expert_bytes;
 };
 struct NormParams {
     uint32_t dim;
@@ -65,12 +66,23 @@ struct GdnConvParams {
 struct GdnStepParams {
     uint32_t n, qkv_dim, inner, heads, dim, k_off, v_off;
     float eps, q_scale;
+    uint32_t k_heads, sigmoid_gate;
 };
 struct GateParams {
     uint32_t n, heads, head_dim;
 };
 struct ConvParams {
     uint32_t n, dim, taps, position0, write_half;
+};
+struct HcParams {
+    uint32_t n, dim, streams, first;
+    float eps, inv;
+};
+struct MoeParams {
+    uint32_t n, experts, used, dim;
+};
+struct NgramConvParams {
+    uint32_t n, dim, taps, spacing;
 };
 constexpr std::size_t kSmallChunk = 128;  // positions per split of a small batch's attention (as in the kernel)
 constexpr std::size_t kSmallBatch = 8;    // rows that take the gemv and the split attention
@@ -144,7 +156,7 @@ constexpr std::size_t kMaxBatch = 512;
 
 struct MetalSession::Impl {
     const Model& model;
-    std::span<const std::byte> file;
+    std::vector<std::span<const std::byte>> files;
     std::size_t max_context = 0;
     std::size_t position = 0;
 
@@ -168,6 +180,23 @@ struct MetalSession::Impl {
         const std::size_t heads = std::min(group, rows);
         return {std::max<std::size_t>(1, rows / heads), (group + heads - 1) / heads, heads};
     }
+    id<MTLLibrary> library = nil;
+    std::map<uint32_t, id<MTLComputePipelineState>> grouped_tiles;
+    struct Qwen4Kernels {
+        id<MTLComputePipelineState> hc_norm = nil, hc_low = nil, hc_merge = nil, hc_combine = nil, hc_spread = nil,
+                                    moe_route = nil, moe_group = nil, moe_gather = nil, moe_combine = nil,
+                                    ngram_gate = nil, ngram_conv = nil;
+    } k4;
+    // Qwen4 scratch: the residual's streams, the mixers' intermediates, the MoE's
+    // routing and per-assignment rows, the n-gram embedding's rows, the token
+    // history it hashes, and its conv ring (with the next one and the snapshot).
+    id<MTLBuffer> hidden = nil, hc_xn = nil, hc_xn_h = nil, hc_low = nil, hc_low_h = nil, hc_gate = nil,
+                  hc_inject = nil;
+    id<MTLBuffer> router_out = nil, moe_choice = nil, moe_weight = nil, moe_shared = nil, moe_slot = nil,
+                  moe_token = nil, moe_aweight = nil, moe_expert = nil, moe_tiles = nil, moe_tile_count = nil,
+                  moe_x = nil, moe_x_h = nil, moe_gate = nil, moe_gate_h = nil, moe_out = nil;
+    id<MTLBuffer> ng_emb = nil, ng_emb_h = nil, ng_key = nil, ng_value = nil, ng_gated = nil, ng_conv_in = nil,
+                  ng_ring = nil, ng_ring_next = nil, ng_ring_snap = nil;
     id<MTLBuffer> ple_proj_out = nil, ple_table_out = nil, ple_in = nil, ple_gate_out = nil, ple_gate_h = nil,
                   x_h = nil;       // Gemma 4
     id<MTLBuffer> conv_buf = nil;  // LFM2: [token][3 * embd] from in_proj
@@ -177,9 +206,25 @@ struct MetalSession::Impl {
     bool snap_valid = false;
     bool tiles_fit = false;  // every matrix has rows and columns in multiples of 64, as the tiled kernel needs
 
-    id<MTLBuffer> weights = nil;       // the whole mapped file, no copy
-    std::vector<id<MTLBuffer>> owned;  // tensors that had to be copied (widened norms)
+    // The mapped files, wrapped without copying in windows of at most the
+    // device's largest buffer (a shard can be larger), each tensor in one.
+    struct Window {
+        const std::byte* begin = nullptr;
+        std::size_t length = 0;
+        id<MTLBuffer> buffer = nil;
+    };
+    std::vector<Window> windows;
+    // Qwen4's n-gram table: read on the CPU a few rows per token (it is larger
+    // than the rest of the model, so the GPU must not pin it), never wrapped.
+    std::span<const std::byte> cpu_table;
+    std::vector<int32_t> token_history;  // the n-gram embedding hashes the tokens before each one
+    std::vector<id<MTLBuffer>> owned;    // tensors that had to be copied (widened norms, quantised float matrices)
 
+    // A Qwen4 hyper-connection mixer: per-stream norm weights, the low-rank
+    // projection, the per-stream inject rows (none for the output mixer), the up projection.
+    struct Mixer {
+        Buf norm, down, inject, up;
+    };
     struct Layer {
         Buf attn_norm, q, k, v, q_norm, k_norm, q_bias, k_bias, v_bias, attn_sub_norm, attn_post_norm, o, ffn_norm,
                 gate, up, ffn_sub_norm, ffn_post_norm, down;
@@ -191,11 +236,19 @@ struct MetalSession::Impl {
         // the snapshots of both from before the latest batch's last token.
         Buf ssm_qkv, ssm_gate, ssm_alpha, ssm_beta, ssm_out, ssm_a, ssm_dt, ssm_conv_w, ssm_norm;
         id<MTLBuffer> ssm_state = nil, ssm_ring = nil, ssm_ring_next = nil, ssm_state_snap = nil, ssm_ring_snap = nil;
+        // Qwen4: the hyper-connection mixers, the router, the shared expert's gate
+        // vector (gate, up and down hold the shared expert), the experts (stacks
+        // of expert matrices, each `*_stride` bytes) and the n-gram embedding's weights.
+        Mixer hc_attn, hc_ffn;
+        Buf router, shared_w, gate_exps, up_exps, down_exps;
+        uint32_t gate_stride = 0, up_stride = 0, down_stride = 0;
+        Buf ngram_key, ngram_value, ngram_norm_key, ngram_norm_query, ngram_norm_conv, ngram_conv;
         float out_scale = 1.0f;
         std::size_t cache_offset = 0;  // byte offset of this layer's (or its shared source's) K/V cache
         bool own_kv = true;
     };
     std::vector<Layer> layers;
+    Mixer output_hc;                               // Qwen4's output norm
     Buf ple_table, ple_model_proj, ple_proj_norm;  // Gemma 4's per-layer embeddings (the projection quantised to Q8_0)
     std::vector<std::byte> ple_proj_q8;
     Buf token_embd, output, output_norm, rope_factors;
@@ -207,12 +260,23 @@ struct MetalSession::Impl {
                   gate = nil, proj = nil, scores = nil, partial = nil, logits = nil, k_cache = nil, v_cache = nil;
     std::vector<float> logits_out;
 
-    Impl(const Model& m, std::span<const std::byte> f, std::size_t max_ctx) : model(m), file(f) {
+    Impl(const Model& m, std::vector<std::span<const std::byte>> f, std::size_t max_ctx)
+        : model(m), files(std::move(f)) {
         const ModelConfig& c = model.config();
-        if (c.architecture == Architecture::Qwen4) {
-            fail("Qwen4 runs on the CPU only so far (no --gpu)");
-        }
         max_context = max_ctx == 0 ? c.context_length : std::min<std::size_t>(max_ctx, c.context_length);
+        if (c.architecture == Architecture::Qwen4) {
+            // Sparse attention is not on the GPU yet: attention is dense, which is exact while
+            // a token sees no more complete blocks than the budget (up to budget + block - 1
+            // positions; the budget, a multiple of 8, keeps the cache's 8-position rounding inside).
+            const std::size_t dense = c.qsa_budget;
+            if (max_ctx == 0) {
+                max_context = std::min(max_context, dense);
+            } else if (max_context > dense) {
+                fail("Qwen4 on the GPU takes at most " + std::to_string(dense) +
+                     " positions so far (sparse attention runs on the CPU only); asked for " +
+                     std::to_string(max_context));
+            }
+        }
         max_context = (max_context + 7) / 8 * 8;  // the attention kernel reads keys in blocks of 8 positions
 
         device = MTLCreateSystemDefaultDevice();
@@ -220,17 +284,58 @@ struct MetalSession::Impl {
             fail("no Metal device");
         }
         queue = [device newCommandQueue];
+        if (c.has_ngram()) {
+            cpu_table = {model.ngram_row(0), model.ngram_rows() * (c.ngram_dim / 32 * 18)};
+        }
         compile();
         map_weights();
         allocate_scratch();
+        keep_resident();
+    }
+
+    ~Impl() {
+        if (@available(macOS 15.0, *)) {
+            if (residency != nil) {
+                [queue removeResidencySet:residency];
+                [residency endResidency];
+            }
+        }
+    }
+
+    // Keeps the weights and the session's buffers resident for the queue's
+    // lifetime (macOS 15 and later). Without it the driver pins what each
+    // command buffer uses as it is submitted and may unpin it in between:
+    // with large models under memory pressure, pages are read back in and
+    // pinned again on every command buffer.
+    id residency = nil;
+    void keep_resident() {
+        if (@available(macOS 15.0, *)) {
+            MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+            d.initialCapacity = windows.size() + owned.size();
+            NSError* error = nil;
+            id<MTLResidencySet> set = [device newResidencySetWithDescriptor:d error:&error];
+            if (set == nil) {
+                return;  // best effort: command buffers still pin what they use
+            }
+            for (const Window& w : windows) {
+                [set addAllocation:w.buffer];
+            }
+            for (id<MTLBuffer> b : owned) {
+                [set addAllocation:b];
+            }
+            [set commit];
+            [set requestResidency];
+            [queue addResidencySet:set];
+            residency = set;
+        }
     }
 
     void compile() {
         NSError* error = nil;
         MTLCompileOptions* options = [MTLCompileOptions new];
-        id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:kShaderSource]
-                                                      options:options
-                                                        error:&error];
+        library = [device newLibraryWithSource:[NSString stringWithUTF8String:kShaderSource]
+                                       options:options
+                                         error:&error];
         if (library == nil) {
             fail(std::string("shader compilation failed: ") + error.localizedDescription.UTF8String);
         }
@@ -298,23 +403,54 @@ struct MetalSession::Impl {
         sigmoid_mul = pipeline("sigmoid_mul");
         softcap = pipeline("softcap");
         attention_combine = pipeline("attention_combine");
+        if (model.config().architecture == Architecture::Qwen4) {
+            k4.hc_norm = pipeline("hc_norm");
+            k4.hc_low = pipeline("hc_low");
+            k4.hc_merge = pipeline("hc_merge");
+            k4.hc_combine = pipeline("hc_combine");
+            k4.hc_spread = pipeline("hc_spread");
+            k4.moe_route = pipeline("moe_route");
+            k4.moe_group = pipeline("moe_group");
+            k4.moe_gather = pipeline("moe_gather");
+            k4.moe_combine = pipeline("moe_combine");
+            k4.ngram_gate = pipeline("ngram_gate");
+            k4.ngram_conv = pipeline("ngram_conv");
+        }
+    }
+
+    // The tile kernel for a stack of expert matrices (kGrouped), per weight format.
+    id<MTLComputePipelineState> grouped_tile(WeightFormat f) {
+        const uint32_t format = kquant_format_id(f);
+        auto found = grouped_tiles.find(format);
+        if (found != grouped_tiles.end()) {
+            return found->second;
+        }
+        MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
+        [constants setConstantValue:&format type:MTLDataTypeUInt atIndex:0];
+        const bool grouped = true;
+        [constants setConstantValue:&grouped type:MTLDataTypeBool atIndex:6];
+        NSError* error = nil;
+        id<MTLFunction> fn = [library newFunctionWithName:@"matmul_q4_0_mm" constantValues:constants error:&error];
+        if (fn == nil) {
+            fail(std::string("grouped tile specialisation: ") + error.localizedDescription.UTF8String);
+        }
+        id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&error];
+        if (pso == nil) {
+            fail(std::string("grouped tile pipeline: ") + error.localizedDescription.UTF8String);
+        }
+        grouped_tiles[format] = pso;
+        return pso;
     }
 
     // Wraps the mapped file in a buffer without copying: the mapping is
     // page-aligned and the pages past the end of the file read as zeros.
     void map_weights() {
-        const auto page = static_cast<std::size_t>(getpagesize());
-        const std::size_t length = (file.size() + page - 1) / page * page;
-        weights = [device newBufferWithBytesNoCopy:const_cast<std::byte*>(file.data())
-                                            length:length
-                                           options:MTLResourceStorageModeShared
-                                       deallocator:nil];
-        if (weights == nil) {
-            fail("cannot wrap the model file in a GPU buffer");
-        }
-
         const ModelConfig& c = model.config();
         token_embd = matrix(model.token_embedding(), "token_embd.weight");
+        if (c.architecture == Architecture::Qwen4) {
+            map_qwen4();
+            return;
+        }
         if (c.ple_dim != 0) {
             ple_table = matrix(model.ple_token_embedding(), "per_layer_token_embd.weight");
             ple_proj_norm = floats(model.ple_proj_norm());
@@ -429,9 +565,58 @@ struct MetalSession::Impl {
         }
     }
 
-    bool in_file(const void* p, std::size_t bytes) const {
+    // Bytes [p, p + bytes) of a mapped file as a buffer and offset, wrapping a
+    // new window of the file when no window holds them; false if they are not
+    // in a mapped file.
+    bool locate(const void* p, std::size_t bytes, Buf& out) {
         const auto* b = static_cast<const std::byte*>(p);
-        return b >= file.data() && b + bytes <= file.data() + file.size();
+        for (const Window& w : windows) {
+            if (b >= w.begin && b + bytes <= w.begin + w.length) {
+                out = {w.buffer, static_cast<NSUInteger>(b - w.begin)};
+                return true;
+            }
+        }
+        for (const std::span<const std::byte> f : files) {
+            if (b < f.data() || b + bytes > f.data() + f.size()) {
+                continue;
+            }
+            // Mappings are page-aligned and the pages past the end of a file read as zeros.
+            const auto page = static_cast<std::size_t>(getpagesize());
+            const std::size_t end = (f.size() + page - 1) / page * page;
+            const std::size_t limit = static_cast<std::size_t>(device.maxBufferLength) / page * page;
+            const std::size_t at = static_cast<std::size_t>(b - f.data()) / page * page;
+            // As much of the file as fits, from the tensor's page or earlier (the whole file when it
+            // fits), but none of the table the CPU reads (the GPU pins what a command buffer uses).
+            std::size_t start = end <= limit ? 0 : std::min(at, end - limit);
+            std::size_t stop = std::min(end, start + limit);
+            if (!cpu_table.empty() && cpu_table.data() >= f.data() && cpu_table.data() < f.data() + f.size()) {
+                const auto offset = [&](const std::byte* q) { return static_cast<std::size_t>(q - f.data()); };
+                const std::size_t t0 = offset(cpu_table.data()) / page * page;
+                const std::size_t t1 = (offset(cpu_table.data() + cpu_table.size()) + page - 1) / page * page;
+                const std::size_t tensor_end = (offset(b + bytes) + page - 1) / page * page;
+                if (offset(b) < offset(cpu_table.data())) {  // before the table: stop at it
+                    stop = std::max(std::min(stop, t0), tensor_end);
+                } else {  // after it: start past it
+                    start = std::min(std::max(start, t1), at);
+                    stop = std::min(end, start + limit);
+                }
+            }
+            const std::size_t length = stop - start;
+            if (b + bytes > f.data() + start + length) {
+                fail("a tensor is larger than the largest GPU buffer");
+            }
+            id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:const_cast<std::byte*>(f.data() + start)
+                                                             length:length
+                                                            options:MTLResourceStorageModeShared
+                                                        deallocator:nil];
+            if (buffer == nil) {
+                fail("cannot wrap the model file in a GPU buffer");
+            }
+            windows.push_back({f.data() + start, length, buffer});
+            out = {buffer, static_cast<NSUInteger>(b - (f.data() + start))};
+            return true;
+        }
+        return false;
     }
 
     Buf matrix(const Matrix& m, const char* name) {
@@ -439,7 +624,8 @@ struct MetalSession::Impl {
                                m.format == WeightFormat::Q5_0 || m.format == WeightFormat::Q8_0 ||
                                m.format == WeightFormat::TQ2_0 || m.format == WeightFormat::Q4_K ||
                                m.format == WeightFormat::Q5_K || m.format == WeightFormat::Q6_K;
-        if (!supported || !in_file(m.bytes.data(), m.bytes.size())) {
+        Buf out;
+        if (!supported || !locate(m.bytes.data(), m.bytes.size(), out)) {
             fail(std::string("the Metal backend needs ") + name +
                  " as Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K or TQ2_0 in the file (load the model without "
                  "repacking)");
@@ -449,18 +635,135 @@ struct MetalSession::Impl {
         if (super_blocks && m.cols % 256 != 0) {
             fail(std::string("columns not a multiple of 256: ") + name);
         }
-        return {weights, static_cast<NSUInteger>(m.bytes.data() - file.data()), m.format};
+        out.format = m.format;
+        return out;
     }
 
     Buf floats(std::span<const float> v) {
-        if (in_file(v.data(), v.size_bytes())) {
-            return {weights, static_cast<NSUInteger>(reinterpret_cast<const std::byte*>(v.data()) - file.data())};
+        if (v.empty()) {
+            return {};
+        }
+        Buf out;
+        if (locate(v.data(), v.size_bytes(), out)) {
+            return out;
         }
         id<MTLBuffer> copy = [device newBufferWithBytes:v.data()
                                                  length:v.size_bytes()
                                                 options:MTLResourceStorageModeShared];
         owned.push_back(copy);
         return {copy, 0};
+    }
+
+    // A matrix the kernels can read: in place from the file, or, for a float
+    // one (F32 in the file, or BF16 the model widened), quantised to Q8_0 into a
+    // buffer of its own (the GPU has no float multiply).
+    Buf readable(const Matrix& m, const std::string& name) {
+        if (m.format != WeightFormat::F32) {
+            return matrix(m, name.c_str());
+        }
+        if (m.cols % 32 != 0) {
+            fail("columns not a multiple of 32: " + name);
+        }
+        const std::size_t blocks = m.cols / 32;
+        std::vector<BlockQ8_0> q(m.rows * blocks);
+        for (std::size_t r = 0; r < m.rows; ++r) {
+            quantize_q8_0(m.f32_row(r).data(), q.data() + r * blocks, m.cols);
+        }
+        id<MTLBuffer> b = [device newBufferWithBytes:q.data()
+                                              length:q.size() * sizeof(BlockQ8_0)
+                                             options:MTLResourceStorageModeShared];
+        if (b == nil) {
+            fail("cannot allocate a GPU buffer for " + name);
+        }
+        owned.push_back(b);
+        return {b, 0, WeightFormat::Q8_0};
+    }
+
+    // A stack of expert matrices, used in place: one buffer and offset for all
+    // of them, and the bytes from one expert's matrix to the next.
+    Buf experts(const std::vector<Matrix>& e, const std::string& name, uint32_t& stride) {
+        const Matrix& first = e.front();
+        const std::size_t bytes = first.bytes.size();
+        for (std::size_t i = 1; i < e.size(); ++i) {
+            if (e[i].format != first.format || e[i].bytes.data() != first.bytes.data() + i * bytes) {
+                fail("the experts of " + name + " are not one stack");
+            }
+        }
+        if (kquant_format_id(first.format) == 0 || first.cols % 256 != 0 || bytes > 0xFFFFFFFFu) {
+            fail("the Metal backend needs " + name +
+                 " as Q4_K, Q5_K, Q6_K, Q4_1, Q5_0 or Q8_0 with columns in "
+                 "multiples of 256");
+        }
+        Buf out;
+        if (!locate(first.bytes.data(), e.size() * bytes, out)) {
+            fail(name + " is not in the model file");
+        }
+        out.format = first.format;
+        stride = static_cast<uint32_t>(bytes);
+        return out;
+    }
+
+    Mixer mixer(const Model::Layer::HcMixer& m, const std::string& name) {
+        Mixer x;
+        x.norm = floats(m.norm);
+        x.down = readable(m.down, name + "down");
+        if (m.inject.rows != 0) {
+            x.inject = readable(m.inject, name + "inject");
+        }
+        x.up = readable(m.up, name + "up");
+        return x;
+    }
+
+    void map_qwen4() {
+        const ModelConfig& c = model.config();
+        output = readable(model.output_projection(), "output.weight");
+        output_hc = mixer(model.output_hc(), "output_hc_");
+        if (c.has_ngram()) {
+            token_history.assign(max_context, 0);
+        }
+        for (std::size_t li = 0; li < model.layers().size(); ++li) {
+            const Model::Layer& l = model.layers()[li];
+            const std::string block = "blk." + std::to_string(li) + ".";
+            Layer g;
+            g.hc_attn = mixer(l.hc_attn, block + "hc_attn_");
+            g.hc_ffn = mixer(l.hc_ffn, block + "hc_ffn_");
+            if (c.layer_is_recurrent(li)) {
+                g.ssm_qkv = readable(l.ssm_qkv, block + "attn_qkv");
+                g.ssm_gate = readable(l.ssm_gate, block + "attn_gate");
+                g.ssm_alpha = readable(l.ssm_alpha, block + "ssm_alpha");
+                g.ssm_beta = readable(l.ssm_beta, block + "ssm_beta");
+                g.ssm_out = readable(l.ssm_out, block + "ssm_out");
+                g.ssm_a = floats(l.ssm_a);
+                g.ssm_dt = floats(l.ssm_dt_bias);
+                g.ssm_conv_w = floats(l.ssm_conv_weight);
+                g.ssm_norm = floats(l.ssm_norm);
+                g.own_kv = false;
+            } else {
+                g.q = readable(l.query, block + "attn_q");
+                g.k = readable(l.key, block + "attn_k");
+                g.v = readable(l.value, block + "attn_v");
+                g.o = readable(l.attention_output, block + "attn_output");
+                g.q_norm = floats(l.query_norm);
+                g.k_norm = floats(l.key_norm);
+            }
+            if (c.has_ngram() && li == c.ngram_layer) {
+                g.ngram_key = readable(l.ngram_key, block + "ple_key");
+                g.ngram_value = readable(l.ngram_value, block + "ple_value");
+                g.ngram_norm_key = floats(l.ngram_norm_key);
+                g.ngram_norm_query = floats(l.ngram_norm_query);
+                g.ngram_norm_conv = floats(l.ngram_norm_conv);
+                g.ngram_conv = floats(l.ngram_conv);
+            }
+            g.router = readable(l.router, block + "ffn_gate_inp");
+            g.shared_w = floats(l.shared_gate);
+            g.gate_exps = experts(l.gate_exps, block + "ffn_gate_exps", g.gate_stride);
+            g.up_exps = experts(l.up_exps, block + "ffn_up_exps", g.up_stride);
+            g.down_exps = experts(l.down_exps, block + "ffn_down_exps", g.down_stride);
+            g.gate = readable(l.gate, block + "ffn_gate_shexp");
+            g.up = readable(l.up, block + "ffn_up_shexp");
+            g.down = readable(l.down, block + "ffn_down_shexp");
+            layers.push_back(g);
+        }
     }
 
     id<MTLBuffer> make(std::size_t bytes) {
@@ -477,7 +780,48 @@ struct MetalSession::Impl {
         const std::size_t embd = c.embedding_dim, qdim = std::size_t{c.head_count} * c.head_dim,
                           kvdim = std::size_t{c.kv_head_count} * c.head_dim, ff = c.feed_forward_dim;
         tokens = make(kMaxBatch * sizeof(int32_t));
-        if (c.architecture == Architecture::Qwen35) {
+        if (c.architecture == Architecture::Qwen4) {
+            if (c.expert_count > 1024 || c.expert_used > 32 || c.hc_count > 16) {
+                fail("the Metal backend takes at most 1024 experts, 32 per token and 16 residual streams");
+            }
+            const std::size_t residual = c.residual_dim(), assignments = kMaxBatch * c.expert_used;
+            hidden = make(kMaxBatch * residual * 4);
+            hc_xn = make(kMaxBatch * residual * 4);
+            hc_xn_h = make(kMaxBatch * residual * 2);
+            hc_low = make(kMaxBatch * c.hc_rank * 4);
+            hc_low_h = make(kMaxBatch * c.hc_rank * 2);
+            hc_gate = make(kMaxBatch * residual * 4);
+            hc_inject = make(kMaxBatch * c.hc_count * 4);
+            router_out = make(kMaxBatch * c.expert_count * 4);
+            moe_choice = make(assignments * 4);
+            moe_weight = make(assignments * 4);
+            moe_shared = make(kMaxBatch * 4);
+            moe_slot = make(assignments * 4);
+            moe_token = make(assignments * 4);
+            moe_aweight = make(assignments * 4);
+            moe_expert = make(assignments * 4);
+            moe_tiles = make((assignments / 64 + c.expert_count + 1) * 16);
+            moe_tile_count = make(4);
+            moe_x = make(assignments * embd * 4);
+            moe_x_h = make(assignments * embd * 2);
+            moe_gate = make(assignments * c.expert_ff * 4);
+            moe_gate_h = make(assignments * c.expert_ff * 2);
+            moe_out = make(assignments * embd * 4);
+            if (c.has_ngram()) {
+                const std::size_t ring = std::size_t{c.ngram_conv - 1} * c.ngram_size * residual * 4;
+                ng_emb = make(kMaxBatch * embd * 4);
+                ng_emb_h = make(kMaxBatch * embd * 2);
+                ng_key = make(kMaxBatch * residual * 4);
+                ng_value = make(kMaxBatch * embd * 4);
+                ng_gated = make(kMaxBatch * residual * 4);
+                ng_conv_in = make(kMaxBatch * residual * 4);
+                ng_ring = make(ring);
+                ng_ring_next = make(ring);
+                ng_ring_snap = make(ring);
+                std::memset(ng_ring.contents, 0, ng_ring.length);
+            }
+        }
+        if (c.has_recurrent()) {
             const std::size_t qkv_dim = c.ssm_qkv_dim();
             qkv_buf = make(kMaxBatch * qkv_dim * 4);
             qkv_conv = make(kMaxBatch * qkv_dim * 4);
@@ -532,7 +876,10 @@ struct MetalSession::Impl {
         attended_h = make(kMaxBatch * attended_width * 2);
         gate_h = make(kMaxBatch * ff * 2);
         tiles_fit = embd % 64 == 0 && qdim % 64 == 0 && kvdim % 64 == 0 && ff % 64 == 0 && c.vocab_size % 64 == 0 &&
-                    (c.architecture != Architecture::Qwen35 || (c.ssm_qkv_dim() % 64 == 0 && c.ssm_inner % 64 == 0));
+                    (!c.has_recurrent() || (c.ssm_qkv_dim() % 64 == 0 && c.ssm_inner % 64 == 0)) &&
+                    (c.architecture != Architecture::Qwen4 ||
+                     (c.residual_dim() % 64 == 0 && c.hc_rank % 64 == 0 && c.expert_count % 64 == 0 &&
+                      c.expert_ff % 64 == 0 && 2 * qdim % 64 == 0));
         if (c.head_dim > 512 || c.head_dim % 8 != 0) {
             fail("attention kernel supports head_dim <= 512, a multiple of 8");
         }
@@ -816,6 +1163,533 @@ struct MetalSession::Impl {
     const bool timing = std::getenv("BRISK_GPU_TIME") != nullptr;  // GPU vs wall time per batch
     std::map<std::string, double> profile;
 
+    // The batch's command buffer and encoder.
+    id<MTLCommandBuffer> cb = nil;
+    id<MTLComputeCommandEncoder> enc = nil;
+
+    // In profile mode, ends the current command buffer, waits, and charges its time to `name`.
+    void checkpoint(const char* name) {
+        if (!profiling) {
+            return;
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        profile[name] += cb.GPUEndTime - cb.GPUStartTime;
+        cb = [queue commandBuffer];
+        enc = [cb computeCommandEncoder];
+    }
+
+    // A Gated DeltaNet layer's token mixer (Qwen3.5, Qwen4) for the batch, from
+    // normed (float, and half in a batch) to attended (float and half): the
+    // q|k|v, gate, alpha and beta projections; the conv (and the ring for the
+    // next batch); the per-head recurrence with its gated norm.
+    void encode_deltanet(std::size_t l, std::size_t n) {
+        const ModelConfig& c = model.config();
+        const Layer& g = layers[l];
+        const std::size_t embd = c.embedding_dim, qkv_dim = c.ssm_qkv_dim();
+        const std::size_t heads = c.ssm_v_heads, dim = c.ssm_state;
+        const Act normed_a{normed, normed_h};
+        encode_matmul(
+                enc,
+                {Target{&g.ssm_qkv, qkv_dim, Act{qkv_buf, nil}}, Target{&g.ssm_gate, c.ssm_inner, Act{z_buf, nil}}},
+                embd, normed_a, n);
+        encode_matmul(
+                enc, {Target{&g.ssm_alpha, heads, Act{alpha_buf, nil}}, Target{&g.ssm_beta, heads, Act{beta_buf, nil}}},
+                embd, normed_a, n, kStore, nil, 0, true);  // 16 rows: no tile
+        checkpoint("matmul");
+        const GdnConvParams cp{static_cast<uint32_t>(n), static_cast<uint32_t>(qkv_dim), c.ssm_conv};
+        [enc setComputePipelineState:gdn_conv];
+        set(enc, qkv_buf, 0);
+        set(enc, g.ssm_conv_w, 1);
+        set(enc, g.ssm_ring, 2);
+        set(enc, qkv_conv, 3);
+        bytes(enc, cp, 4);
+        [enc dispatchThreads:MTLSizeMake(n * qkv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc setComputePipelineState:gdn_ring];
+        set(enc, qkv_buf, 0);
+        set(enc, g.ssm_ring, 1);
+        set(enc, g.ssm_ring_next, 2);
+        set(enc, g.ssm_ring_snap, 3);
+        bytes(enc, cp, 4);
+        [enc dispatchThreads:MTLSizeMake((c.ssm_conv - 1) * qkv_dim, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        const GdnStepParams sp{static_cast<uint32_t>(n),
+                               static_cast<uint32_t>(qkv_dim),
+                               c.ssm_inner,
+                               static_cast<uint32_t>(heads),
+                               static_cast<uint32_t>(dim),
+                               static_cast<uint32_t>(std::size_t{c.ssm_k_heads} * dim),
+                               static_cast<uint32_t>(2 * std::size_t{c.ssm_k_heads} * dim),
+                               c.rms_epsilon,
+                               1.0f / std::sqrt(static_cast<float>(dim)),
+                               c.ssm_k_heads,
+                               c.ssm_sigmoid_gate ? 1u : 0u};
+        [enc setComputePipelineState:gdn_step];
+        set(enc, qkv_conv, 0);
+        set(enc, z_buf, 1);
+        set(enc, alpha_buf, 2);
+        set(enc, beta_buf, 3);
+        set(enc, g.ssm_a, 4);
+        set(enc, g.ssm_dt, 5);
+        set(enc, g.ssm_norm, 6);
+        set(enc, g.ssm_state, 7);
+        set(enc, g.ssm_state_snap, 8);
+        set(enc, attended, 9);
+        set(enc, attended_h, 10);
+        bytes(enc, sp, 11);
+        [enc dispatchThreadgroups:MTLSizeMake(heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(dim, 1, 1)];
+        checkpoint("attention");
+    }
+
+    // An attention layer's token mixer for the batch, from normed (float, and
+    // half in a batch) to attended (float, and half in a batch): the q, k, v
+    // projections, per-head norms, RoPE and the cache write, the attention, and
+    // BitNet's sub-norm or Qwen3.5's output gate.
+    void encode_attention(std::size_t l, std::size_t n) {
+        const ModelConfig& c = model.config();
+        const Layer& g = layers[l];
+        const bool bitnet = c.architecture == Architecture::BitNet;
+        const std::size_t embd = c.embedding_dim;
+        const Act normed_a{normed, normed_h}, attended_a{attended, attended_h};
+        const Act q_a{q, nil}, k_a{k_stage, nil}, v_a{v_stage, nil};
+        const std::size_t head_dim = c.head_dim_of(l);
+        const std::size_t kv_head_count = c.kv_head_count_of(l);
+        const std::size_t qdim = std::size_t{c.head_count} * head_dim, kvdim = kv_head_count * head_dim;
+        const std::size_t cache_layer = g.cache_offset;
+        const int kind = c.head_dim_of(l) == c.head_dim ? 0 : 1;  // attention pipelines by head size
+        const auto [block_tokens_l, batched_head_blocks, batched_heads] = batched_shape(l);
+        if (c.attention_gate) {
+            // Qwen3.5: the query projection's rows alternate a head's query and its gate.
+            encode_matmul(enc,
+                          {Target{&g.q, 2 * qdim, Act{qgate, nil}}, Target{&g.k, kvdim, k_a}, Target{&g.v, kvdim, v_a}},
+                          embd, normed_a, n);
+            const GateParams gp{static_cast<uint32_t>(n), c.head_count, static_cast<uint32_t>(head_dim)};
+            [enc setComputePipelineState:split_qgate];
+            set(enc, qgate, 0);
+            set(enc, q, 1);
+            set(enc, agate, 2);
+            bytes(enc, gp, 3);
+            [enc dispatchThreads:MTLSizeMake(n * qdim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (g.own_kv) {
+            encode_matmul(enc, {Target{&g.q, qdim, q_a}, Target{&g.k, kvdim, k_a}, Target{&g.v, kvdim, v_a}}, embd,
+                          normed_a, n);
+        } else {
+            encode_matmul(enc, {Target{&g.q, qdim, q_a}}, embd, normed_a, n);
+        }
+        checkpoint("matmul");
+
+        [enc setComputePipelineState:rope];
+        set(enc, q, 0);
+        set(enc, k_stage, 1);
+        set(enc, v_stage, 2);
+        set(enc, g.q_norm.buffer != nil ? g.q_norm : g.attn_norm, 3);  // unused when has_qk_norm is 0
+        set(enc, g.k_norm.buffer != nil ? g.k_norm : g.attn_norm, 4);
+        [enc setBuffer:k_cache offset:cache_layer atIndex:5];
+        [enc setBuffer:v_cache offset:cache_layer atIndex:6];
+        const bool slides = c.layer_slides(l);
+        // The per-frequency factors apply to the global layers only.
+        const RopeParams rp{static_cast<uint32_t>(n),
+                            static_cast<uint32_t>(position),
+                            c.head_count,
+                            static_cast<uint32_t>(kv_head_count),
+                            static_cast<uint32_t>(head_dim),
+                            static_cast<uint32_t>(max_context),
+                            c.rms_epsilon,
+                            slides ? c.rope_base_local : c.rope_base,
+                            slides ? 1.0f : c.rope_scale,
+                            g.q_norm.buffer != nil ? 1u : 0u,
+                            c.rope_neox ? 1u : 0u,
+                            g.q_bias.buffer != nil ? 1u : 0u,
+                            rope_factors.buffer != nil && !slides ? 1u : 0u,
+                            g.own_kv ? 1u : 0u,
+                            c.value_norm ? 1u : 0u,
+                            static_cast<uint32_t>(!c.layer_has_rope(l) ? 0
+                                                  : slides ? head_dim
+                                                           : std::min<std::size_t>(c.rope_dim_of(), head_dim)),
+                            c.rope_attn_factor};
+        bytes(enc, rp, 7);
+        set(enc, g.q_bias.buffer != nil ? g.q_bias : g.attn_norm, 8);  // unused when has_bias is 0
+        set(enc, g.k_bias.buffer != nil ? g.k_bias : g.attn_norm, 9);
+        set(enc, g.v_bias.buffer != nil ? g.v_bias : g.attn_norm, 10);
+        set(enc, rope_factors.buffer != nil ? rope_factors : g.attn_norm, 11);
+        set(enc, v_stage, 12);
+        groups(enc, (n * (c.head_count + (g.own_kv ? kv_head_count : 0)) + 3) / 4, 128);
+        checkpoint("rope");
+
+        // A small batch has too few (token, head) items to fill the GPU, so
+        // the small kernel spreads each one's positions over splits of
+        // kSmallChunk that a second kernel merges. Batches use the tiled kernel.
+        const std::size_t visible = position + n;
+        const bool small = n <= kSmallBatch;
+        uint32_t splits = 1, chunk = static_cast<uint32_t>((max_context + 7) / 8 * 8);
+        if (small) {
+            splits = static_cast<uint32_t>((visible + kSmallChunk - 1) / kSmallChunk);
+            chunk = static_cast<uint32_t>(kSmallChunk);
+        }
+        // BitNet normalises the attention output first, which rewrites the half copy.
+        const std::size_t group = c.head_count / kv_head_count;
+        const std::size_t max_group = 8 / (head_dim > 256   ? 4
+                                           : head_dim > 128 ? 2
+                                                            : 1);  // heads per small-kernel threadgroup
+        const std::size_t head_blocks = small ? (group + max_group - 1) / max_group : batched_head_blocks;
+        const AttentionParams ap{
+                static_cast<uint32_t>(n),
+                static_cast<uint32_t>(position),
+                c.head_count,
+                static_cast<uint32_t>(kv_head_count),
+                static_cast<uint32_t>(head_dim),
+                static_cast<uint32_t>(max_context),
+                c.attention_scale != 0.0f ? c.attention_scale : 1.0f / std::sqrt(static_cast<float>(head_dim)),
+                tiled(n) && !bitnet ? 1u : 0u,
+                splits,
+                chunk,
+                static_cast<uint32_t>(block_tokens_l),
+                slides ? c.sliding_window : 0u,
+                static_cast<uint32_t>(head_blocks),
+                static_cast<uint32_t>(batched_heads)};
+        if (small) {
+            [enc setComputePipelineState:attention_small_by_kind[kind]];
+            set(enc, q, 0);
+            [enc setBuffer:k_cache offset:cache_layer atIndex:1];
+            [enc setBuffer:v_cache offset:cache_layer atIndex:2];
+            set(enc, partial, 3);
+            bytes(enc, ap, 4);
+            groups(enc, n * kv_head_count * head_blocks * splits, 128);
+        } else {
+            // Token chunks of at most kAttentionGroups threadgroups, each reusing the scores buffer.
+            const std::size_t per_block = kv_head_count * head_blocks;
+            const std::size_t chunk_tokens = std::max<std::size_t>(1, kAttentionGroups / per_block) * block_tokens_l;
+            for (std::size_t t0 = 0; t0 < n; t0 += chunk_tokens) {
+                const std::size_t tokens = std::min(chunk_tokens, n - t0);
+                AttentionParams cp = ap;
+                cp.n = static_cast<uint32_t>(tokens);
+                cp.position0 = static_cast<uint32_t>(position + t0);
+                [enc setComputePipelineState:attention_by_kind[kind]];
+                [enc setBuffer:q offset:t0 * qdim * 4 atIndex:0];
+                [enc setBuffer:k_cache offset:cache_layer atIndex:1];
+                [enc setBuffer:v_cache offset:cache_layer atIndex:2];
+                [enc setBuffer:attended offset:t0 * qdim * 4 atIndex:3];
+                set(enc, scores, 4);
+                bytes(enc, cp, 5);
+                [enc setBuffer:attended_h offset:t0 * qdim * 2 atIndex:6];
+                groups(enc, ((tokens + block_tokens_l - 1) / block_tokens_l) * per_block, 128);
+            }
+        }
+        if (small) {
+            [enc setComputePipelineState:attention_combine];
+            set(enc, partial, 0);
+            set(enc, attended, 1);
+            bytes(enc, ap, 2);
+            set(enc, attended_h, 3);
+            groups(enc, (n * c.head_count + 3) / 4, 128);
+        }
+        checkpoint("attention");
+
+        if (bitnet) {
+            encode_norm(enc, attended, g.attn_sub_norm, attended_a, n, qdim);
+        }
+        if (c.attention_gate) {
+            const uint32_t count = static_cast<uint32_t>(n * qdim);
+            [enc setComputePipelineState:sigmoid_mul];
+            set(enc, attended, 0);
+            set(enc, agate, 1);
+            set(enc, attended_h, 2);
+            bytes(enc, count, 3);
+            [enc dispatchThreads:MTLSizeMake(n * qdim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    }
+
+    // ---- Qwen4 ----
+
+    HcParams hc_params(std::size_t n) const {
+        const ModelConfig& c = model.config();
+        return {static_cast<uint32_t>(n),
+                c.embedding_dim,
+                c.hc_count,
+                0,
+                c.rms_epsilon,
+                1.0f / static_cast<float>(c.hc_count)};
+    }
+    void dispatch(std::size_t threads) {
+        [enc dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    // A hyper-connection mixer over the batch's streams (hidden) into normed,
+    // float and half; the inject values go to hc_inject when the mixer has
+    // them. With `last_only` the merged output is the last token's, in row 0.
+    void encode_mixer(const Mixer& m, std::size_t n, bool last_only = false) {
+        const ModelConfig& c = model.config();
+        const std::size_t streams = c.hc_count, residual = c.residual_dim(), rank = c.hc_rank;
+        const Act xn{hc_xn, hc_xn_h};
+        HcParams hp = hc_params(n);
+        [enc setComputePipelineState:k4.hc_norm];
+        set(enc, hidden, 0);
+        set(enc, m.norm, 1);
+        set(enc, hc_xn, 2);
+        set(enc, hc_xn_h, 3);
+        bytes(enc, hp, 4);
+        groups(enc, n * streams, 256);
+        encode_matmul(enc, {Target{&m.down, rank, Act{hc_low, nil}}}, residual, xn, n);
+        if (m.inject.buffer != nil) {  // a few rows: the gemv
+            encode_matmul(enc, {Target{&m.inject, streams, Act{hc_inject, nil}}}, residual, xn, n, kStore, nil, 0,
+                          true);
+        }
+        hp.dim = static_cast<uint32_t>(rank);
+        [enc setComputePipelineState:k4.hc_low];
+        set(enc, hc_low, 0);
+        set(enc, hc_low_h, 1);
+        bytes(enc, hp, 2);
+        dispatch(n * rank);
+        encode_matmul(enc, {Target{&m.up, residual, Act{hc_gate, nil}}}, rank, Act{hc_low, hc_low_h}, n);
+        hp = hc_params(last_only ? 1 : n);
+        hp.first = last_only ? static_cast<uint32_t>(n - 1) : 0;
+        [enc setComputePipelineState:k4.hc_merge];
+        set(enc, hc_xn, 0);
+        set(enc, hc_gate, 1);
+        set(enc, normed, 2);
+        set(enc, normed_h, 3);
+        bytes(enc, hp, 4);
+        dispatch((last_only ? 1 : n) * c.embedding_dim);
+    }
+
+    // Every stream of hidden += 2 sigmoid(inject / streams) * proj.
+    void encode_combine(std::size_t n) {
+        [enc setComputePipelineState:k4.hc_combine];
+        set(enc, hidden, 0);
+        set(enc, hc_inject, 1);
+        set(enc, proj, 2);
+        bytes(enc, hc_params(n), 3);
+        dispatch(n * model.config().residual_dim());
+    }
+
+    // A multiply by one matrix of each assignment's expert (a stack `stride`
+    // bytes apart), the n_assign rows of `in` sorted by expert (moe_group's
+    // order). With `up`, w is the gate stack and the result is silu(gate) *
+    // up. Few rows: the gemv, each row picking its expert; a batch: the
+    // grouped tile over moe_group's tiles.
+    void encode_experts(const Buf& w, uint32_t stride, const Buf* up, uint32_t up_stride, std::size_t rows,
+                        std::size_t cols, Act in, std::size_t n_tokens, Act out) {
+        const ModelConfig& c = model.config();
+        const std::size_t n_assign = n_tokens * c.expert_used;
+        if (tiled(n_tokens)) {
+            const std::size_t max_tiles = (n_assign + 63) / 64 + std::min<std::size_t>(c.expert_count, n_assign);
+            auto tile = [&](const Buf& m, uint32_t m_stride, Mode mode, Act o) {
+                [enc setComputePipelineState:grouped_tile(m.format)];
+                set(enc, m, 0);
+                set(enc, in.h, 1);
+                set(enc, o.f, 2);
+                const MatmulParams p{static_cast<uint32_t>(rows),
+                                     static_cast<uint32_t>(cols),
+                                     static_cast<uint32_t>(n_assign),
+                                     mode,
+                                     o.h != nil ? 1u : 0u,
+                                     m_stride};
+                bytes(enc, p, 3);
+                set(enc, out.f, 4);  // the epilogue's operand: the gate's result
+                set(enc, o.h != nil ? o.h : in.h, 5);
+                set(enc, moe_tiles, 6);
+                set(enc, moe_tile_count, 7);
+                [enc dispatchThreadgroups:MTLSizeMake(rows / 64, max_tiles, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            };
+            if (up != nullptr) {
+                tile(w, stride, kStore, Act{out.f, nil});
+                tile(*up, up_stride, kSiluMul, out);
+            } else {
+                tile(w, stride, kStore, out);
+            }
+            return;
+        }
+        [enc setComputePipelineState:matmul_kq];
+        set(enc, w, 0);
+        set(enc, up != nullptr ? *up : w, 1);
+        set(enc, w, 2);
+        set(enc, in.f, 3);
+        for (NSUInteger i = 4; i < 7; ++i) {
+            set(enc, out.f, i);
+        }
+        const uint32_t fid = kquant_format_id(w.format);
+        if (up != nullptr && (up->format != w.format || up_stride != stride)) {
+            fail("the gate and up experts differ in format");
+        }
+        const GemvParams p{{static_cast<uint32_t>(rows), 0, 0},
+                           static_cast<uint32_t>(cols),
+                           static_cast<uint32_t>(n_assign),
+                           up != nullptr ? kSiluMul : kStore,
+                           up != nullptr ? 1u : 0u,
+                           {fid, fid, fid},
+                           0,
+                           stride};
+        bytes(enc, p, 7);
+        set(enc, in.f, 8);
+        set(enc, moe_expert, 9);
+        const std::size_t pairs = up != nullptr ? rows : (rows + 1) / 2;
+        groups(enc, (pairs * n_assign + 3) / 4, 128);
+    }
+
+    // The MoE for the batch, normed to proj: routing, the assignments grouped
+    // by expert, the experts' SwiGLUs, the shared expert, the weighted sum.
+    void encode_moe(const Layer& g, std::size_t n) {
+        const ModelConfig& c = model.config();
+        const std::size_t embd = c.embedding_dim, n_assign = n * c.expert_used;
+        const Act normed_a{normed, normed_h}, gate_a{gate, gate_h};
+        const MoeParams mp{static_cast<uint32_t>(n), c.expert_count, c.expert_used, c.embedding_dim};
+        encode_matmul(enc, {Target{&g.router, c.expert_count, Act{router_out, nil}}}, embd, normed_a, n);
+        [enc setComputePipelineState:k4.moe_route];
+        set(enc, router_out, 0);
+        set(enc, normed, 1);
+        set(enc, g.shared_w, 2);
+        set(enc, moe_choice, 3);
+        set(enc, moe_weight, 4);
+        set(enc, moe_shared, 5);
+        bytes(enc, mp, 6);
+        groups(enc, n, 256);
+        [enc setComputePipelineState:k4.moe_group];
+        set(enc, moe_choice, 0);
+        set(enc, moe_weight, 1);
+        set(enc, moe_token, 2);
+        set(enc, moe_aweight, 3);
+        set(enc, moe_slot, 4);
+        set(enc, moe_expert, 5);
+        set(enc, moe_tiles, 6);
+        set(enc, moe_tile_count, 7);
+        bytes(enc, mp, 8);
+        groups(enc, 1, 256);
+        [enc setComputePipelineState:k4.moe_gather];
+        set(enc, normed, 0);
+        set(enc, moe_token, 1);
+        set(enc, moe_x, 2);
+        set(enc, moe_x_h, 3);
+        bytes(enc, mp, 4);
+        dispatch(n_assign * embd);
+        checkpoint("moe_route");
+        encode_experts(g.gate_exps, g.gate_stride, &g.up_exps, g.up_stride, c.expert_ff, embd, Act{moe_x, moe_x_h}, n,
+                       Act{moe_gate, moe_gate_h});
+        encode_experts(g.down_exps, g.down_stride, nullptr, 0, embd, c.expert_ff, Act{moe_gate, moe_gate_h}, n,
+                       Act{moe_out, nil});
+        checkpoint("moe_experts");
+        encode_gated(enc, g.gate, g.up, c.shared_ff, embd, normed_a, n, kSiluMul, gate_a);
+        encode_matmul(enc, {Target{&g.down, embd, Act{proj, nil}}}, c.shared_ff, gate_a, n);
+        [enc setComputePipelineState:k4.moe_combine];
+        set(enc, proj, 0);
+        set(enc, moe_shared, 1);
+        set(enc, moe_slot, 2);
+        set(enc, moe_aweight, 3);
+        set(enc, moe_out, 4);
+        bytes(enc, mp, 5);
+        dispatch(n * embd);
+        checkpoint("moe_shared");
+    }
+
+    // The n-gram embedding's rows for the batch, looked up on the CPU into
+    // ng_emb (float and half): per token, each n-gram of the token and the ones
+    // before it (cut at an EOS or the sequence start, which read as EOS) hashes
+    // to one table row per head of its order, as Session::forward_ngram does.
+    void ngram_rows(std::size_t n) {
+        const ModelConfig& c = model.config();
+        const std::size_t embd = c.embedding_dim, dim = c.ngram_dim, size = c.ngram_size;
+        const std::size_t per_gram = c.ngram_heads / (size - 1);
+        const auto eos = static_cast<std::uint64_t>(c.ngram_eos);
+        auto* out = static_cast<float*>(ng_emb.contents);
+        auto* out_h = static_cast<std::uint16_t*>(ng_emb_h.contents);
+        for (std::size_t t = 0; t < n; ++t) {
+            const std::size_t pos = position + t;
+            std::uint64_t context[8];
+            context[0] = static_cast<std::uint64_t>(token_history[pos]);
+            bool cut = false;
+            for (std::size_t s = 1; s < size; ++s) {
+                const bool missing = cut || pos < s || token_history[pos - s] < 0;
+                cut = missing || static_cast<std::uint64_t>(token_history[pos - s]) == eos;
+                context[s] = cut ? eos : static_cast<std::uint64_t>(token_history[pos - s]);
+            }
+            for (std::size_t g = 2; g <= size; ++g) {
+                std::uint64_t mixed = context[0] * c.ngram_multipliers[0];
+                for (std::size_t j = 1; j < g; ++j) {
+                    mixed ^= context[j] * c.ngram_multipliers[j];
+                }
+                for (std::size_t q = 0; q < per_gram; ++q) {
+                    const std::size_t h = (g - 2) * per_gram + q;
+                    const std::size_t row = static_cast<std::size_t>(mixed % c.ngram_vocab[h] + c.ngram_offsets[h]);
+                    float* o = out + t * embd + h * dim;
+                    dequantize_iq4_nl(reinterpret_cast<const BlockQ4_0*>(model.ngram_row(row)), o, dim);
+                    for (std::size_t i = 0; i < dim; ++i) {
+                        out_h[t * embd + h * dim + i] = float_to_half(o[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    // The n-gram hash embedding (its rows already in ng_emb), added to every stream of hidden.
+    void encode_ngram(const Layer& g, std::size_t n) {
+        const ModelConfig& c = model.config();
+        const std::size_t embd = c.embedding_dim, residual = c.residual_dim(), streams = c.hc_count;
+        encode_matmul(
+                enc,
+                {Target{&g.ngram_key, residual, Act{ng_key, nil}}, Target{&g.ngram_value, embd, Act{ng_value, nil}}},
+                embd, Act{ng_emb, ng_emb_h}, n);
+        HcParams hp = hc_params(n);
+        hp.inv = 1.0f / std::sqrt(static_cast<float>(embd));
+        [enc setComputePipelineState:k4.ngram_gate];
+        set(enc, ng_key, 0);
+        set(enc, hidden, 1);
+        set(enc, ng_value, 2);
+        set(enc, g.ngram_norm_key, 3);
+        set(enc, g.ngram_norm_query, 4);
+        set(enc, g.ngram_norm_conv, 5);
+        set(enc, ng_gated, 6);
+        set(enc, ng_conv_in, 7);
+        bytes(enc, hp, 8);
+        groups(enc, n * streams, 256);
+        const NgramConvParams cp{static_cast<uint32_t>(n), static_cast<uint32_t>(residual), c.ngram_conv, c.ngram_size};
+        [enc setComputePipelineState:k4.ngram_conv];
+        set(enc, hidden, 0);
+        set(enc, ng_gated, 1);
+        set(enc, ng_conv_in, 2);
+        set(enc, ng_ring, 3);
+        set(enc, g.ngram_conv, 4);
+        bytes(enc, cp, 5);
+        dispatch(n * residual);
+        // The ring for the next batch and the snapshot from before the last token.
+        const std::size_t keep = std::size_t{c.ngram_conv - 1} * c.ngram_size;
+        const GdnConvParams rp{static_cast<uint32_t>(n), static_cast<uint32_t>(residual),
+                               static_cast<uint32_t>(keep + 1)};
+        [enc setComputePipelineState:gdn_ring];
+        set(enc, ng_conv_in, 0);
+        set(enc, ng_ring, 1);
+        set(enc, ng_ring_next, 2);
+        set(enc, ng_ring_snap, 3);
+        bytes(enc, rp, 4);
+        dispatch(keep * residual);
+        checkpoint("ngram");
+    }
+
+    void encode_qwen4_layer(std::size_t l, std::size_t n) {
+        const ModelConfig& c = model.config();
+        const Layer& g = layers[l];
+        const std::size_t embd = c.embedding_dim;
+        if (c.has_ngram() && l == c.ngram_layer) {
+            encode_ngram(g, n);
+        }
+        encode_mixer(g.hc_attn, n);
+        checkpoint("mixer");
+        if (g.ssm_state != nil) {
+            encode_deltanet(l, n);
+            encode_matmul(enc, {Target{&g.ssm_out, embd, Act{proj, nil}}}, c.ssm_inner, Act{attended, attended_h}, n);
+        } else {
+            encode_attention(l, n);
+            encode_matmul(enc, {Target{&g.o, embd, Act{proj, nil}}}, std::size_t{c.head_count} * c.head_dim,
+                          Act{attended, attended_h}, n);
+        }
+        checkpoint("matmul_o");
+        encode_combine(n);
+        encode_mixer(g.hc_ffn, n);
+        checkpoint("mixer");
+        encode_moe(g, n);
+        encode_combine(n);
+    }
+
     void eval_batch(std::span<const Token> toks, bool all_logits) {
         const ModelConfig& c = model.config();
         const std::size_t n = toks.size();
@@ -826,25 +1700,19 @@ struct MetalSession::Impl {
         for (std::size_t t = 0; t < n; ++t) {
             ids[t] = toks[t];
         }
+        if (!token_history.empty()) {
+            for (std::size_t t = 0; t < n; ++t) {
+                token_history[position + t] = toks[t];
+            }
+            ngram_rows(n);
+        }
         const Act normed_a{normed, normed_h}, attended_a{attended, attended_h}, gate_a{gate, gate_h};
         const Act x_a{x, nil}, q_a{q, nil}, k_a{k_stage, nil}, v_a{v_stage, nil}, logits_a{logits, nil};
 
         @autoreleasepool {
             const auto encode_start = std::chrono::steady_clock::now();
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            // In profile mode, ends the current command buffer, waits, and charges its time to `name`.
-            auto checkpoint = [&](const char* name) {
-                if (!profiling) {
-                    return;
-                }
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-                profile[name] += cb.GPUEndTime - cb.GPUStartTime;
-                cb = [queue commandBuffer];
-                enc = [cb computeCommandEncoder];
-            };
+            cb = [queue commandBuffer];
+            enc = [cb computeCommandEncoder];
 
             [enc setComputePipelineState:embed_for(token_embd.format)];
             set(enc, token_embd, 0);
@@ -909,69 +1777,31 @@ struct MetalSession::Impl {
                 return env != nullptr ? static_cast<std::size_t>(std::atoi(env)) : std::size_t(-1);
             }();
             bool next_prenormed = false;  // the previous layer's fused post-norm already wrote this layer's pre-norm
+            if (c.architecture == Architecture::Qwen4) {
+                [enc setComputePipelineState:k4.hc_spread];
+                set(enc, x, 0);
+                set(enc, hidden, 1);
+                bytes(enc, hc_params(n), 2);
+                dispatch(n * c.residual_dim());
+            }
             for (std::size_t l = 0; l < std::min(layers.size(), layer_cap); ++l) {
                 const Layer& g = layers[l];
+                if (c.architecture == Architecture::Qwen4) {
+                    encode_qwen4_layer(l, n);
+                    continue;
+                }
                 if (g.ssm_state != nil) {
                     // Qwen3.5 Gated DeltaNet layer: norm; the q|k|v, gate, alpha and beta projections;
                     // the conv (and the ring for the next batch); the per-head recurrence with its
                     // gated norm; the output projection into the residual; then the FFN.
-                    const std::size_t ff_l = c.ff_dim_of(l), qkv_dim = c.ssm_qkv_dim();
-                    const std::size_t heads = c.ssm_v_heads, dim = c.ssm_state;
+                    const std::size_t ff_l = c.ff_dim_of(l);
                     // The 16-row alpha/beta projections take the gemv, which reads the float norm; the
                     // tiled projections read its half copy, so in a batch both are written.
                     encode_norm(enc, x, g.attn_norm, normed_a, n, embd);
                     if (tiled(n)) {
                         encode_norm(enc, x, g.attn_norm, normed_a, n, embd, 0, 0, true);
                     }
-                    encode_matmul(enc,
-                                  {Target{&g.ssm_qkv, qkv_dim, Act{qkv_buf, nil}},
-                                   Target{&g.ssm_gate, c.ssm_inner, Act{z_buf, nil}}},
-                                  embd, normed_a, n);
-                    encode_matmul(enc,
-                                  {Target{&g.ssm_alpha, heads, Act{alpha_buf, nil}},
-                                   Target{&g.ssm_beta, heads, Act{beta_buf, nil}}},
-                                  embd, normed_a, n, kStore, nil, 0, true);  // 16 rows: no tile
-                    checkpoint("matmul");
-                    const GdnConvParams cp{static_cast<uint32_t>(n), static_cast<uint32_t>(qkv_dim), c.ssm_conv};
-                    [enc setComputePipelineState:gdn_conv];
-                    set(enc, qkv_buf, 0);
-                    set(enc, g.ssm_conv_w, 1);
-                    set(enc, g.ssm_ring, 2);
-                    set(enc, qkv_conv, 3);
-                    bytes(enc, cp, 4);
-                    [enc dispatchThreads:MTLSizeMake(n * qkv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    [enc setComputePipelineState:gdn_ring];
-                    set(enc, qkv_buf, 0);
-                    set(enc, g.ssm_ring, 1);
-                    set(enc, g.ssm_ring_next, 2);
-                    set(enc, g.ssm_ring_snap, 3);
-                    bytes(enc, cp, 4);
-                    [enc dispatchThreads:MTLSizeMake((c.ssm_conv - 1) * qkv_dim, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    const GdnStepParams sp{static_cast<uint32_t>(n),
-                                           static_cast<uint32_t>(qkv_dim),
-                                           c.ssm_inner,
-                                           static_cast<uint32_t>(heads),
-                                           static_cast<uint32_t>(dim),
-                                           static_cast<uint32_t>(std::size_t{c.ssm_k_heads} * dim),
-                                           static_cast<uint32_t>(2 * std::size_t{c.ssm_k_heads} * dim),
-                                           c.rms_epsilon,
-                                           1.0f / std::sqrt(static_cast<float>(dim))};
-                    [enc setComputePipelineState:gdn_step];
-                    set(enc, qkv_conv, 0);
-                    set(enc, z_buf, 1);
-                    set(enc, alpha_buf, 2);
-                    set(enc, beta_buf, 3);
-                    set(enc, g.ssm_a, 4);
-                    set(enc, g.ssm_dt, 5);
-                    set(enc, g.ssm_norm, 6);
-                    set(enc, g.ssm_state, 7);
-                    set(enc, g.ssm_state_snap, 8);
-                    set(enc, attended, 9);
-                    set(enc, attended_h, 10);
-                    bytes(enc, sp, 11);
-                    [enc dispatchThreadgroups:MTLSizeMake(heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(dim, 1, 1)];
-                    checkpoint("attention");
+                    encode_deltanet(l, n);
                     encode_matmul(enc, {Target{&g.ssm_out, embd, x_a}}, c.ssm_inner, attended_a, n, kResidual, x);
                     encode_norm(enc, x, g.ffn_norm, normed_a, n, embd);
                     checkpoint("matmul_o");
@@ -1006,160 +1836,15 @@ struct MetalSession::Impl {
                     checkpoint("matmul_down");
                     continue;
                 }
-                const std::size_t head_dim = c.head_dim_of(l);
-                const std::size_t kv_head_count = c.kv_head_count_of(l);
-                const std::size_t qdim = std::size_t{c.head_count} * head_dim, kvdim = kv_head_count * head_dim;
+                const std::size_t qdim = std::size_t{c.head_count} * c.head_dim_of(l);
                 const std::size_t ff = c.ff_dim_of(l);
-                const std::size_t cache_layer = g.cache_offset;
-                const int kind = c.head_dim_of(l) == c.head_dim ? 0 : 1;  // attention pipelines by head size
-                const auto [block_tokens_l, batched_head_blocks, batched_heads] = batched_shape(l);
 
                 if (!next_prenormed) {
                     encode_norm(enc, x, g.attn_norm, normed_a, n, embd);
                 }
                 next_prenormed = false;
                 checkpoint("norm");
-                if (c.attention_gate) {
-                    // Qwen3.5: the query projection's rows alternate a head's query and its gate.
-                    encode_matmul(enc,
-                                  {Target{&g.q, 2 * qdim, Act{qgate, nil}}, Target{&g.k, kvdim, k_a},
-                                   Target{&g.v, kvdim, v_a}},
-                                  embd, normed_a, n);
-                    const GateParams gp{static_cast<uint32_t>(n), c.head_count, static_cast<uint32_t>(head_dim)};
-                    [enc setComputePipelineState:split_qgate];
-                    set(enc, qgate, 0);
-                    set(enc, q, 1);
-                    set(enc, agate, 2);
-                    bytes(enc, gp, 3);
-                    [enc dispatchThreads:MTLSizeMake(n * qdim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                } else if (g.own_kv) {
-                    encode_matmul(enc, {Target{&g.q, qdim, q_a}, Target{&g.k, kvdim, k_a}, Target{&g.v, kvdim, v_a}},
-                                  embd, normed_a, n);
-                } else {
-                    encode_matmul(enc, {Target{&g.q, qdim, q_a}}, embd, normed_a, n);
-                }
-                checkpoint("matmul");
-
-                [enc setComputePipelineState:rope];
-                set(enc, q, 0);
-                set(enc, k_stage, 1);
-                set(enc, v_stage, 2);
-                set(enc, g.q_norm.buffer != nil ? g.q_norm : g.attn_norm, 3);  // unused when has_qk_norm is 0
-                set(enc, g.k_norm.buffer != nil ? g.k_norm : g.attn_norm, 4);
-                [enc setBuffer:k_cache offset:cache_layer atIndex:5];
-                [enc setBuffer:v_cache offset:cache_layer atIndex:6];
-                const bool slides = c.layer_slides(l);
-                // The per-frequency factors apply to the global layers only.
-                const RopeParams rp{static_cast<uint32_t>(n),
-                                    static_cast<uint32_t>(position),
-                                    c.head_count,
-                                    static_cast<uint32_t>(kv_head_count),
-                                    static_cast<uint32_t>(head_dim),
-                                    static_cast<uint32_t>(max_context),
-                                    c.rms_epsilon,
-                                    slides ? c.rope_base_local : c.rope_base,
-                                    slides ? 1.0f : c.rope_scale,
-                                    g.q_norm.buffer != nil ? 1u : 0u,
-                                    c.rope_neox ? 1u : 0u,
-                                    g.q_bias.buffer != nil ? 1u : 0u,
-                                    rope_factors.buffer != nil && !slides ? 1u : 0u,
-                                    g.own_kv ? 1u : 0u,
-                                    c.value_norm ? 1u : 0u,
-                                    static_cast<uint32_t>(!c.layer_has_rope(l) ? 0
-                                                          : slides ? head_dim
-                                                                   : std::min<std::size_t>(c.rope_dim_of(), head_dim)),
-                                    c.rope_attn_factor};
-                bytes(enc, rp, 7);
-                set(enc, g.q_bias.buffer != nil ? g.q_bias : g.attn_norm, 8);  // unused when has_bias is 0
-                set(enc, g.k_bias.buffer != nil ? g.k_bias : g.attn_norm, 9);
-                set(enc, g.v_bias.buffer != nil ? g.v_bias : g.attn_norm, 10);
-                set(enc, rope_factors.buffer != nil ? rope_factors : g.attn_norm, 11);
-                set(enc, v_stage, 12);
-                groups(enc, (n * (c.head_count + (g.own_kv ? kv_head_count : 0)) + 3) / 4, 128);
-                checkpoint("rope");
-
-                // A small batch has too few (token, head) items to fill the GPU, so
-                // the small kernel spreads each one's positions over splits of
-                // kSmallChunk that a second kernel merges. Batches use the tiled kernel.
-                const std::size_t visible = position + n;
-                const bool small = n <= kSmallBatch;
-                uint32_t splits = 1, chunk = static_cast<uint32_t>((max_context + 7) / 8 * 8);
-                if (small) {
-                    splits = static_cast<uint32_t>((visible + kSmallChunk - 1) / kSmallChunk);
-                    chunk = static_cast<uint32_t>(kSmallChunk);
-                }
-                // BitNet normalises the attention output first, which rewrites the half copy.
-                const std::size_t group = c.head_count / kv_head_count;
-                const std::size_t max_group = 8 / (head_dim > 256   ? 4
-                                                   : head_dim > 128 ? 2
-                                                                    : 1);  // heads per small-kernel threadgroup
-                const std::size_t head_blocks = small ? (group + max_group - 1) / max_group : batched_head_blocks;
-                const AttentionParams ap{
-                        static_cast<uint32_t>(n),
-                        static_cast<uint32_t>(position),
-                        c.head_count,
-                        static_cast<uint32_t>(kv_head_count),
-                        static_cast<uint32_t>(head_dim),
-                        static_cast<uint32_t>(max_context),
-                        c.attention_scale != 0.0f ? c.attention_scale : 1.0f / std::sqrt(static_cast<float>(head_dim)),
-                        tiled(n) && !bitnet ? 1u : 0u,
-                        splits,
-                        chunk,
-                        static_cast<uint32_t>(block_tokens_l),
-                        slides ? c.sliding_window : 0u,
-                        static_cast<uint32_t>(head_blocks),
-                        static_cast<uint32_t>(batched_heads)};
-                if (small) {
-                    [enc setComputePipelineState:attention_small_by_kind[kind]];
-                    set(enc, q, 0);
-                    [enc setBuffer:k_cache offset:cache_layer atIndex:1];
-                    [enc setBuffer:v_cache offset:cache_layer atIndex:2];
-                    set(enc, partial, 3);
-                    bytes(enc, ap, 4);
-                    groups(enc, n * kv_head_count * head_blocks * splits, 128);
-                } else {
-                    // Token chunks of at most kAttentionGroups threadgroups, each reusing the scores buffer.
-                    const std::size_t per_block = kv_head_count * head_blocks;
-                    const std::size_t chunk_tokens =
-                            std::max<std::size_t>(1, kAttentionGroups / per_block) * block_tokens_l;
-                    for (std::size_t t0 = 0; t0 < n; t0 += chunk_tokens) {
-                        const std::size_t tokens = std::min(chunk_tokens, n - t0);
-                        AttentionParams cp = ap;
-                        cp.n = static_cast<uint32_t>(tokens);
-                        cp.position0 = static_cast<uint32_t>(position + t0);
-                        [enc setComputePipelineState:attention_by_kind[kind]];
-                        [enc setBuffer:q offset:t0 * qdim * 4 atIndex:0];
-                        [enc setBuffer:k_cache offset:cache_layer atIndex:1];
-                        [enc setBuffer:v_cache offset:cache_layer atIndex:2];
-                        [enc setBuffer:attended offset:t0 * qdim * 4 atIndex:3];
-                        set(enc, scores, 4);
-                        bytes(enc, cp, 5);
-                        [enc setBuffer:attended_h offset:t0 * qdim * 2 atIndex:6];
-                        groups(enc, ((tokens + block_tokens_l - 1) / block_tokens_l) * per_block, 128);
-                    }
-                }
-                if (small) {
-                    [enc setComputePipelineState:attention_combine];
-                    set(enc, partial, 0);
-                    set(enc, attended, 1);
-                    bytes(enc, ap, 2);
-                    set(enc, attended_h, 3);
-                    groups(enc, (n * c.head_count + 3) / 4, 128);
-                }
-                checkpoint("attention");
-
-                if (bitnet) {
-                    encode_norm(enc, attended, g.attn_sub_norm, attended_a, n, qdim);
-                }
-                if (c.attention_gate) {
-                    const uint32_t count = static_cast<uint32_t>(n * qdim);
-                    [enc setComputePipelineState:sigmoid_mul];
-                    set(enc, attended, 0);
-                    set(enc, agate, 1);
-                    set(enc, attended_h, 2);
-                    bytes(enc, count, 3);
-                    [enc dispatchThreads:MTLSizeMake(n * qdim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                }
+                encode_attention(l, n);
                 checkpoint("norm");
                 if (g.attn_post_norm.buffer != nil) {
                     // Gemma: x += post_norm(o(attended)), then the FFN's pre-norm in the same pass.
@@ -1213,7 +1898,11 @@ struct MetalSession::Impl {
                 checkpoint("matmul");
             }
 
-            if (all_logits) {
+            if (c.architecture == Architecture::Qwen4) {
+                // The final mixer is the output norm (of the last token alone unless every token's logits are wanted).
+                encode_mixer(output_hc, n, !all_logits);
+                encode_matmul(enc, {Target{&output, c.vocab_size, logits_a}}, embd, normed_a, all_logits ? n : 1);
+            } else if (all_logits) {
                 encode_norm(enc, x, output_norm, normed_a, n, embd);
                 encode_matmul(enc, {Target{&output, c.vocab_size, logits_a}}, embd, normed_a, n);
             } else {
@@ -1288,11 +1977,14 @@ struct MetalSession::Impl {
         const std::size_t count = (all_logits ? n : 1) * c.vocab_size;
         logits_out.resize(count);
         std::memcpy(logits_out.data(), logits.contents, count * sizeof(float));
-        if (c.architecture == Architecture::Qwen35) {
+        if (c.has_recurrent()) {
             for (Layer& g : layers) {
                 if (g.ssm_state != nil) {
                     std::swap(g.ssm_ring, g.ssm_ring_next);  // the ring the conv wrote for the next batch
                 }
+            }
+            if (ng_ring != nil) {
+                std::swap(ng_ring, ng_ring_next);
             }
             snap_position = position + n - 1;
             snap_valid = true;
@@ -1301,8 +1993,8 @@ struct MetalSession::Impl {
     }
 };
 
-MetalSession::MetalSession(const Model& model, std::span<const std::byte> file, std::size_t max_context)
-    : impl_(std::make_unique<Impl>(model, file, max_context)) {}
+MetalSession::MetalSession(const Model& model, std::vector<std::span<const std::byte>> files, std::size_t max_context)
+    : impl_(std::make_unique<Impl>(model, std::move(files), max_context)) {}
 
 MetalSession::~MetalSession() = default;
 
@@ -1347,7 +2039,7 @@ void MetalSession::rollback(std::size_t position) {
         fail("cannot roll forward");
     }
     const ModelConfig& c = impl_->model.config();
-    if (c.architecture == Architecture::Qwen35 && position != impl_->position) {
+    if (c.has_recurrent() && position != impl_->position) {
         // As on the CPU: step back one token from the snapshots, or start over.
         const bool restore = impl_->snap_valid && impl_->snap_position == position;
         for (auto& g : impl_->layers) {
@@ -1360,6 +2052,13 @@ void MetalSession::rollback(std::size_t position) {
             } else {
                 std::memset(g.ssm_state.contents, 0, g.ssm_state.length);
                 std::memset(g.ssm_ring.contents, 0, g.ssm_ring.length);
+            }
+        }
+        if (impl_->ng_ring != nil) {
+            if (restore) {
+                std::memcpy(impl_->ng_ring.contents, impl_->ng_ring_snap.contents, impl_->ng_ring.length);
+            } else {
+                std::memset(impl_->ng_ring.contents, 0, impl_->ng_ring.length);
             }
         }
         impl_->snap_valid = false;
