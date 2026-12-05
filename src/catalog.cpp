@@ -1,5 +1,6 @@
 #include "catalog.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
@@ -10,6 +11,10 @@ namespace brisk {
 namespace {
 
 constexpr std::string_view kHf = "https://huggingface.co/";
+
+// The shards of ggml-org's Qwen4-35B-A3B Q4_K_M (2026-12-04): metadata, then most of the
+// tensors (the 11.5 GB n-gram table among them), then the rest.
+constexpr std::uint64_t kQwen4Shards[] = {10948032, 27989660224, 4897230240};
 
 // Verified files: each tokenizes identically to llama.cpp on the test corpus,
 // matches its perplexity, renders the chat template it does, and is pinned in
@@ -60,6 +65,10 @@ constexpr CatalogEntry kCatalog[] = {
          507154688, "Qwen3.5 0.8B, Q4_0: Gated DeltaNet hybrid"},
         {"smollm3-3b", "SmolLM3-3B-Q4_K_M.gguf", "ggml-org/SmolLM3-3B-GGUF/resolve/main/SmolLM3-Q4_K_M.gguf",
          1915305312, "SmolLM3 3B, Q4_K_M: Hugging Face's reasoning model (every fourth layer without RoPE)"},
+        {"qwen4-35b-a3b", "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+         "ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+         10948032 + 27989660224 + 4897230240,
+         "Qwen4 35B-A3B MoE, Q4_K_M in 3 shards (32.9 GB; about 21 GB in memory: a 32 GB Mac)", kQwen4Shards},
 };
 
 }  // namespace
@@ -75,28 +84,64 @@ const CatalogEntry* catalog_find(std::string_view name) {
     return nullptr;
 }
 
-std::string pull(const CatalogEntry& entry, const std::string& dir, bool quiet) {
+std::string shard_name(std::string_view first, std::size_t index) {
+    // "-00001-of-" becomes "-0000<index>-of-" (gguf-split's five-digit numbering).
+    const std::size_t at = first.rfind("-00001-of-");
+    if (at == std::string_view::npos) {
+        throw std::runtime_error("'" + std::string(first) + "' is not the first shard of a split model");
+    }
+    char number[8];
+    std::snprintf(number, sizeof number, "%05zu", index);
+    return std::string(first.substr(0, at + 1)) + number + std::string(first.substr(at + 6));
+}
+
+namespace {
+
+// Downloads one file to dir/file (resuming its .part) and checks its size.
+void download(const std::string& url, const std::filesystem::path& target, std::uint64_t bytes, bool quiet) {
     namespace fs = std::filesystem;
-    fs::create_directories(dir);
-    const fs::path target = fs::path(dir) / std::string(entry.file);
-    if (fs::exists(target) && fs::file_size(target) == entry.bytes) {
-        return target.string();
+    if (fs::exists(target) && fs::file_size(target) == bytes) {
+        return;
     }
     const fs::path part = target.string() + ".part";
     // The system's curl: follows the redirect to the CDN and resumes a partial file.
     const std::string command = std::string("curl -fL ") + (quiet ? "-sS " : "--progress-bar ") + "-C - -o '" +
-                                part.string() + "' '" + std::string(kHf) + std::string(entry.url) + "'";
+                                part.string() + "' '" + std::string(kHf) + url + "'";
     const int status = std::system(command.c_str());
     if (status != 0) {
-        throw std::runtime_error("download failed (curl exit " + std::to_string(status) +
-                                 "); the partial file is kept for a retry");
+        throw std::runtime_error("download of " + target.filename().string() + " failed (curl exit " +
+                                 std::to_string(status) + "); the partial file is kept for a retry");
     }
-    if (!fs::exists(part) || fs::file_size(part) != entry.bytes) {
+    if (!fs::exists(part) || fs::file_size(part) != bytes) {
         throw std::runtime_error("downloaded " + std::to_string(fs::exists(part) ? fs::file_size(part) : 0) +
-                                 " bytes, expected " + std::to_string(entry.bytes) +
+                                 " bytes of " + target.filename().string() + ", expected " + std::to_string(bytes) +
                                  "; the published file may have changed");
     }
     fs::rename(part, target);
+}
+
+}  // namespace
+
+std::string pull(const CatalogEntry& entry, const std::string& dir, bool quiet) {
+    namespace fs = std::filesystem;
+    fs::create_directories(dir);
+    const fs::path target = fs::path(dir) / std::string(entry.file);
+    if (entry.shard_bytes.empty()) {
+        download(std::string(entry.url), target, entry.bytes, quiet);
+        return target.string();
+    }
+    // Each shard: the URL's file name and the local name both carry the shard number.
+    if (!entry.url.ends_with(entry.file)) {
+        throw std::runtime_error("catalog entry '" + std::string(entry.name) + "': its URL does not end in its file");
+    }
+    const std::string_view folder = entry.url.substr(0, entry.url.size() - entry.file.size());
+    for (std::size_t i = 0; i < entry.shard_bytes.size(); ++i) {
+        const std::string name = shard_name(entry.file, i + 1);
+        if (!quiet) {
+            std::fprintf(stderr, "shard %zu of %zu: %s\n", i + 1, entry.shard_bytes.size(), name.c_str());
+        }
+        download(std::string(folder) + name, fs::path(dir) / name, entry.shard_bytes[i], quiet);
+    }
     return target.string();
 }
 

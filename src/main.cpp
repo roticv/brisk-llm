@@ -513,7 +513,11 @@ int run(const std::vector<std::string>& args) {
         if (names.empty()) {
             std::printf("%-18s %9s  %-40s %s\n", "name", "size", "file", "notes");
             for (const brisk::CatalogEntry& e : brisk::catalog()) {
-                const bool present = std::filesystem::exists(std::filesystem::path(dir) / std::string(e.file));
+                bool present = std::filesystem::exists(std::filesystem::path(dir) / std::string(e.file));
+                for (std::size_t i = 1; i < e.shard_bytes.size(); ++i) {  // a split model: every shard
+                    present = present &&
+                              std::filesystem::exists(std::filesystem::path(dir) / brisk::shard_name(e.file, i + 1));
+                }
                 std::printf("%-18.*s %7.2f GB  %-40.*s %.*s%s\n", static_cast<int>(e.name.size()), e.name.data(),
                             static_cast<double>(e.bytes) / (1024.0 * 1024.0 * 1024.0), static_cast<int>(e.file.size()),
                             e.file.data(), static_cast<int>(e.note.size()), e.note.data(), present ? " [present]" : "");
