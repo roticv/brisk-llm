@@ -29,6 +29,21 @@ The first seven rows are one sweep (`bench/run_mac_sweep.sh`, single runs with `
 
 Reading: generation is at the memory-bandwidth ceiling for both engines on both backends, so the two are within a few percent either way (brisk ahead on the K-quant files on the GPU since the Q4_K gemv rewrite, on BitNet by 11% on the GPU and 2x on the CPU, behind by 10% on Qwen3-0.6B's GPU generation and on the Q4_K_M Gemma 3, whose Q5_0/Q8_0 tensors have no tuned GPU gemv). Prompt processing on the GPU is 3-9% behind llama.cpp's tile on the small models and level on the rest; on the CPU at 4 threads brisk is 10-30% ahead on the K-quant files, level on Llama and Phi, and 6-12% behind on the Q4_0 and LFM2 files.
 
+### Qwen4-35B-A3B Q4_K_M on the M4 (2026-12-05)
+
+brisk `54370a9` (`bench/run_brisk_bench.sh`, medians of 3) against llama.cpp `230c2d5d` (llama-bench, means of 3), 20 s cool-down between runs, plugged in, machine otherwise idle. brisk has no GPU path for this model yet.
+
+| Engine | Threads | Prompt (512) | Generation (128) |
+|---|---:|---:|---:|
+| brisk CPU | 4 | 53.2 | 14.3 |
+| llama.cpp CPU | 4 | 71.5 ± 3.7 | 11.5 ± 0.3 |
+| brisk CPU | 10 | 80.2 | 20.6 |
+| llama.cpp CPU | 10 | 86.3 ± 1.7 | 8.7 ± 1.9 |
+| llama.cpp Metal | 4 | 315.5 ± 1.3 | 24.3 ± 0.0 |
+| llama.cpp Metal | 10 | 306.5 ± 5.8 | 23.7 ± 0.2 |
+
+Reading: brisk generates 24% faster than llama.cpp's CPU path at 4 threads and leads by more at 10, where llama.cpp's run-to-run spread was wide and its rate fell below its own 4-thread figure; brisk at 10 threads reaches 85% of llama.cpp's Metal generation. Prompt processing is 26% behind at 4 threads and 7% at 10: each expert sees only the few batch tokens routed to it, so the grouped expert matmuls run in small tiles. The generation ceiling from 3.2 GB read per token is about 37 tokens/s.
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |
