@@ -38,7 +38,11 @@ struct GemvParams {
     uint32_t formats[3];
     uint32_t interleave;
     uint32_t expert_bytes;
+    uint32_t token_block;
 };
+// matmul_k's tokens per item: a small batch (a speculative round's verification) in one,
+// so each weight row is read once for all of its tokens.
+uint32_t kquant_token_block(std::size_t n) { return n >= 2 && n <= 8 ? static_cast<uint32_t>(n) : 1u; }
 struct NormParams {
     uint32_t dim;
     float eps;
@@ -1110,13 +1114,16 @@ struct MetalSession::Impl {
             set(enc, out.f, i);
         }
         const uint32_t fid = kquant_format_id(gate_w.format);
+        const uint32_t tb = kquant_token_block(n);
         const GemvParams p{{static_cast<uint32_t>(rows), 0, 0},
                            static_cast<uint32_t>(cols),
                            static_cast<uint32_t>(n),
                            mode,
                            1,
                            {fid, fid, fid},
-                           (cols / 32) % 32 != 0 ? 1u : 0u};
+                           (cols / 32) % 32 != 0 ? 1u : 0u,
+                           0,
+                           tb};
         bytes(enc, p, 7);
         set(enc, in.f, 8);
         // Ternary and Q4_0: groups of (rows per simdgroup / 2) rows of both matrices, 2 simdgroups per threadgroup.
@@ -1125,7 +1132,7 @@ struct MetalSession::Impl {
         } else if (gate_w.format == WeightFormat::Q4_0) {
             groups(enc, ((rows + 1) / 2 * n + 1) / 2, 64);
         } else {
-            groups(enc, (rows * n + 3) / 4, 128);
+            groups(enc, (rows * (n / tb) + 3) / 4, 128);
         }
     }
 
@@ -1183,8 +1190,16 @@ struct MetalSession::Impl {
         }
         const bool ternary = format == WeightFormat::TQ2_0;
         [enc setComputePipelineState:gemv_for(format)];
-        GemvParams p{{0, 0, 0}, static_cast<uint32_t>(cols),    static_cast<uint32_t>(n), mode, 0,
-                     {0, 0, 0}, (cols / 32) % 32 != 0 ? 1u : 0u};
+        const uint32_t tb = kquant_token_block(n);
+        GemvParams p{{0, 0, 0},
+                     static_cast<uint32_t>(cols),
+                     static_cast<uint32_t>(n),
+                     mode,
+                     0,
+                     {0, 0, 0},
+                     (cols / 32) % 32 != 0 ? 1u : 0u,
+                     0,
+                     tb};
         const bool q4 = format == WeightFormat::Q4_0;
         std::size_t pairs = 0, i = 0;  // row groups: kTernaryRows for TQ2_0, 4 for Q4_0, pairs for the K-quants
         for (const Target& t : targets) {
@@ -1205,7 +1220,7 @@ struct MetalSession::Impl {
         if (ternary || q4) {
             groups(enc, (pairs * n + 1) / 2, 64);
         } else {
-            groups(enc, (pairs * n + 3) / 4, 128);
+            groups(enc, (pairs * (n / tb) + 3) / 4, 128);
         }
     }
 
@@ -2417,13 +2432,16 @@ struct StandaloneMatmul {
             }
             [enc setBuffer:in offset:0 atIndex:3];
             // paired: gate and up are the same matrix, out = silu(w x) * (w x).
+            const uint32_t tb = format == 0 ? 1u : kquant_token_block(n);  // the K-quant kernel's token blocks
             const GemvParams p{{static_cast<uint32_t>(rows), 0, 0},
                                static_cast<uint32_t>(cols),
                                static_cast<uint32_t>(n),
                                paired ? kGeluMul : kStore,
                                paired ? 1u : 0u,
                                {format, format, format},
-                               0};
+                               0,
+                               0,
+                               tb};
             [enc setBytes:&p length:sizeof(p) atIndex:7];
             [enc setBuffer:in offset:0 atIndex:8];
             if (format == 0 && paired) {
@@ -2432,11 +2450,11 @@ struct StandaloneMatmul {
             } else if (format == 0) {  // Q4_0: groups of 4 rows, 2 simdgroups per threadgroup
                 [enc dispatchThreadgroups:MTLSizeMake(((rows + 3) / 4 * n + 1) / 2, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            } else if (paired) {  // K-quants: one item per row (of both matrices)
-                [enc dispatchThreadgroups:MTLSizeMake((rows * n + 3) / 4, 1, 1)
+            } else if (paired) {  // K-quants: one item per row (of both matrices) and token block
+                [enc dispatchThreadgroups:MTLSizeMake((rows * (n / tb) + 3) / 4, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
-                [enc dispatchThreadgroups:MTLSizeMake(((rows + 1) / 2 * n + 3) / 4, 1, 1)
+                [enc dispatchThreadgroups:MTLSizeMake(((rows + 1) / 2 * (n / tb) + 3) / 4, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         }

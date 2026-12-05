@@ -46,6 +46,8 @@ struct GemvParams {
     uint interleave;    // unused (kept for layout)
     uint expert_bytes;  // matmul_k: nonzero for a mixture of experts, w0 and w1 being stacks of expert
                         // matrices this many bytes apart; activation row t uses expert ids[t]
+    uint token_block;   // matmul_k: tokens per item (0 or 1: one; else up to 8, dividing n), each
+                        // weight row read once for all of them
 };
 
 struct NormParams {
@@ -950,12 +952,19 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
     const bool paired = p.paired != 0;
     const uint pairs0 = paired ? p.rows[0] : (p.rows[0] + 1) / 2;
     const uint pairs1 = paired ? 0 : (p.rows[1] + 1) / 2, pairs2 = paired ? 0 : (p.rows[2] + 1) / 2;
+    // An item is a row pair and a block of tb tokens (tb up to 8, dividing n): the
+    // pair's weights are read once for all of the block's tokens.
+    const uint tb = max(p.token_block, 1u), blocks_t = p.n / tb;
     const uint item = tg * 4 + sg;
-    if (item >= (pairs0 + pairs1 + pairs2) * p.n) {
+    if (item >= (pairs0 + pairs1 + pairs2) * blocks_t) {
         return;
     }
-    uint pair = item / p.n;
-    const uint t = item % p.n;
+    uint pair = item / blocks_t;
+    const uint t0 = (item % blocks_t) * tb;
+    // Experts: an item per assignment row (tb 1), each with its expert. (Grouping a
+    // verification's rows by expert, so a shared expert is read once, measured no faster:
+    // consecutive tokens share few of their experts.)
+    const ulong expert = p.expert_bytes != 0 ? (ulong)ids[t0] * p.expert_bytes : 0;
     device const uchar* w;
     device float* out;
     uint rows, format;
@@ -980,13 +989,16 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
     const ulong row_bytes = subblock_row_bytes(format, p.cols);
     const uint row0 = paired ? pair : pair * 2;
     const bool two = paired || row0 + 1 < rows;
-    const ulong expert = p.expert_bytes != 0 ? (ulong)ids[t] * p.expert_bytes : 0;
     device const uchar* wrow0 = w + expert + row0 * row_bytes;
     device const uchar* wrow1 = paired ? w1 + expert + row0 * row_bytes : wrow0 + (two ? row_bytes : 0);
-    device const float4* xrow = (device const float4*)(x + t * p.cols);
     const uint subs = p.cols / 32;
 
-    float acc0 = 0.0f, acc1 = 0.0f;
+    // Per token of the block (loops run to 8 and mask, so they unroll and the sums stay in registers).
+    float acc0[8], acc1[8];
+    for (uint j = 0; j < 8; ++j) {
+        acc0[j] = 0.0f;
+        acc1[j] = 0.0f;
+    }
     if (format == 2) {
         // Q4_K after llama.cpp's mul_mv_q4_K: four blocks in flight per simdgroup,
         // eight lanes per block. Lane (iq, ir) of a block takes 8-value slices at
@@ -996,18 +1008,11 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
         // sub-block scales/mins come from 16-bit words of the scale bytes.
         const uint ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
         const uint blocks = p.cols / 256;
-        device const float* y = x + t * p.cols + 64 * iq + 8 * ir;
         for (uint ib = ix; ib < blocks; ib += 4) {
-            device const float* y4 = y + ib * 256;
-            float yl[16], yh[16];
-            float4 sumy = 0.0f;
-            for (uint i = 0; i < 8; ++i) {
-                yl[i] = y4[i];
-                yl[i + 8] = y4[i + 32];
-                yh[i] = y4[i + 128];
-                yh[i + 8] = y4[i + 160];
-                sumy += float4(yl[i], yl[i + 8], yh[i], yh[i + 8]);
-            }
+            // Both rows' weights for this lane, read once.
+            ushort wq1[2][4], wq2[2][4];
+            ushort sc16[2][4];
+            float d[2], dmin[2];
             for (uint r = 0; r < 2; ++r) {
                 device const uchar* blk = (r == 0 ? wrow0 : wrow1) + ib * 144;
                 device const ushort* sc = (device const ushort*)(blk + 4) + iq;
@@ -1015,65 +1020,98 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
                 device const ushort* q2 = q1 + 32;
                 // Scales and minimums of sub-blocks 2iq, 2iq+1 (low nibbles) and 2iq+4, 2iq+5 (high):
                 // bytes 0,1 scales of 2iq..2iq+1, 2,3 their mins, 4,5 scales of 2iq+4.., 6,7 their mins.
-                ushort sc16[4];
-                sc16[0] = sc[0] & 0x3f3f;
-                sc16[1] = sc[2] & 0x3f3f;
-                sc16[2] = ((sc[4] >> 0) & 0x0f0f) | ((sc[0] & 0xc0c0) >> 2);
-                sc16[3] = ((sc[4] >> 4) & 0x0f0f) | ((sc[2] & 0xc0c0) >> 2);
-                thread const uchar* sc8 = (thread const uchar*)sc16;
-                float4 lo = 0.0f, hi = 0.0f;
+                sc16[r][0] = sc[0] & 0x3f3f;
+                sc16[r][1] = sc[2] & 0x3f3f;
+                sc16[r][2] = ((sc[4] >> 0) & 0x0f0f) | ((sc[0] & 0xc0c0) >> 2);
+                sc16[r][3] = ((sc[4] >> 4) & 0x0f0f) | ((sc[2] & 0xc0c0) >> 2);
                 for (uint i = 0; i < 4; ++i) {
-                    const uint w1 = q1[i], w2 = q2[i];
-                    lo[0] += yl[2 * i] * float(w1 & 0x000F);
-                    lo[1] += yl[2 * i + 1] * float(w1 & 0x0F00);
-                    lo[2] += yl[2 * i + 8] * float(w1 & 0x00F0);
-                    lo[3] += yl[2 * i + 9] * float(w1 & 0xF000);
-                    hi[0] += yh[2 * i] * float(w2 & 0x000F);
-                    hi[1] += yh[2 * i + 1] * float(w2 & 0x0F00);
-                    hi[2] += yh[2 * i + 8] * float(w2 & 0x00F0);
-                    hi[3] += yh[2 * i + 9] * float(w2 & 0xF000);
+                    wq1[r][i] = q1[i];
+                    wq2[r][i] = q2[i];
                 }
-                const float d = float(*(device const half*)blk), dmin = float(*(device const half*)(blk + 2));
-                const float v = d * ((lo[0] + lo[1] * (1.0f / 256.0f)) * float(sc8[0]) +
-                                     (lo[2] + lo[3] * (1.0f / 256.0f)) * float(sc8[1]) * (1.0f / 16.0f) +
-                                     (hi[0] + hi[1] * (1.0f / 256.0f)) * float(sc8[4]) +
-                                     (hi[2] + hi[3] * (1.0f / 256.0f)) * float(sc8[5]) * (1.0f / 16.0f)) -
-                                dmin * (sumy[0] * float(sc8[2]) + sumy[1] * float(sc8[3]) + sumy[2] * float(sc8[6]) +
-                                        sumy[3] * float(sc8[7]));
-                if (r == 0) {
-                    acc0 += v;
-                } else {
-                    acc1 += v;
+                d[r] = float(*(device const half*)blk);
+                dmin[r] = float(*(device const half*)(blk + 2));
+            }
+            for (uint j = 0; j < 8; ++j) {
+                if (j >= tb) {
+                    continue;
+                }
+                device const float* y4 = x + (t0 + j) * p.cols + 64 * iq + 8 * ir + ib * 256;
+                float yl[16], yh[16];
+                float4 sumy = 0.0f;
+                for (uint i = 0; i < 8; ++i) {
+                    yl[i] = y4[i];
+                    yl[i + 8] = y4[i + 32];
+                    yh[i] = y4[i + 128];
+                    yh[i + 8] = y4[i + 160];
+                    sumy += float4(yl[i], yl[i + 8], yh[i], yh[i + 8]);
+                }
+                for (uint r = 0; r < 2; ++r) {
+                    thread const uchar* sc8 = (thread const uchar*)sc16[r];
+                    float4 lo = 0.0f, hi = 0.0f;
+                    for (uint i = 0; i < 4; ++i) {
+                        const uint a = wq1[r][i], b = wq2[r][i];
+                        lo[0] += yl[2 * i] * float(a & 0x000F);
+                        lo[1] += yl[2 * i + 1] * float(a & 0x0F00);
+                        lo[2] += yl[2 * i + 8] * float(a & 0x00F0);
+                        lo[3] += yl[2 * i + 9] * float(a & 0xF000);
+                        hi[0] += yh[2 * i] * float(b & 0x000F);
+                        hi[1] += yh[2 * i + 1] * float(b & 0x0F00);
+                        hi[2] += yh[2 * i + 8] * float(b & 0x00F0);
+                        hi[3] += yh[2 * i + 9] * float(b & 0xF000);
+                    }
+                    const float v = d[r] * ((lo[0] + lo[1] * (1.0f / 256.0f)) * float(sc8[0]) +
+                                            (lo[2] + lo[3] * (1.0f / 256.0f)) * float(sc8[1]) * (1.0f / 16.0f) +
+                                            (hi[0] + hi[1] * (1.0f / 256.0f)) * float(sc8[4]) +
+                                            (hi[2] + hi[3] * (1.0f / 256.0f)) * float(sc8[5]) * (1.0f / 16.0f)) -
+                                    dmin[r] * (sumy[0] * float(sc8[2]) + sumy[1] * float(sc8[3]) +
+                                               sumy[2] * float(sc8[6]) + sumy[3] * float(sc8[7]));
+                    if (r == 0) {
+                        acc0[j] += v;
+                    } else {
+                        acc1[j] += v;
+                    }
                 }
             }
         }
     }
     // The other formats: a sub-block per lane, or with fewer sub-blocks than
-    // lanes (short rows), `parts` lanes per sub-block taking 8 / parts of its float4s each.
+    // lanes (short rows), `parts` lanes per sub-block taking 8 / parts of its
+    // float4s each; the dequantised sub-blocks serve every token of the block.
     const uint parts = subs >= 32 ? 1u : subs >= 16 ? 2u : subs >= 8 ? 4u : 8u, per = 8 / parts;
     for (uint sub = lane / parts; sub < (format == 2 ? 0u : subs); sub += 32 / parts) {
         float4 va[8], vb[8];
         subblock_dequant(format, wrow0, sub, va);
         subblock_dequant(format, wrow1, sub, vb);
-        float4 s0 = 0.0f, s1 = 0.0f;
         const uint part = lane % parts;
-        for (uint i = 0; i < 8; ++i) {  // unrolled; the float4s of other parts are masked out
-            const float4 xv = i / per == part ? xrow[sub * 8 + i] : float4(0.0f);
-            s0 += va[i] * xv;
-            s1 += vb[i] * xv;
+        for (uint j = 0; j < 8; ++j) {
+            if (j >= tb) {
+                continue;
+            }
+            device const float4* xrow = (device const float4*)(x + (t0 + j) * p.cols);
+            float4 s0 = 0.0f, s1 = 0.0f;
+            for (uint i = 0; i < 8; ++i) {  // unrolled; the float4s of other parts are masked out
+                const float4 xv = i / per == part ? xrow[sub * 8 + i] : float4(0.0f);
+                s0 += va[i] * xv;
+                s1 += vb[i] * xv;
+            }
+            acc0[j] += s0.x + s0.y + s0.z + s0.w;
+            acc1[j] += s1.x + s1.y + s1.z + s1.w;
         }
-        acc0 += s0.x + s0.y + s0.z + s0.w;
-        acc1 += s1.x + s1.y + s1.z + s1.w;
     }
-    acc0 = simd_sum(acc0);
-    acc1 = simd_sum(acc1);
-    if (lane == 0) {
-        if (paired) {
-            out[t * rows + row0] = epilogue(p.mode, acc1, acc0);
-        } else {
-            out[t * rows + row0] = epilogue(p.mode, acc0, aux[t * rows + row0]);
-            if (two) {
-                out[t * rows + row0 + 1] = epilogue(p.mode, acc1, aux[t * rows + row0 + 1]);
+    for (uint j = 0; j < 8; ++j) {
+        if (j >= tb) {
+            continue;
+        }
+        const float a0 = simd_sum(acc0[j]), a1 = simd_sum(acc1[j]);
+        const uint t = t0 + j;
+        if (lane == 0) {
+            if (paired) {
+                out[t * rows + row0] = epilogue(p.mode, a1, a0);
+            } else {
+                out[t * rows + row0] = epilogue(p.mode, a0, aux[t * rows + row0]);
+                if (two) {
+                    out[t * rows + row0 + 1] = epilogue(p.mode, a1, aux[t * rows + row0 + 1]);
+                }
             }
         }
     }

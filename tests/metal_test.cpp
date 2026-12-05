@@ -187,6 +187,13 @@ int main() {
                 (f == WeightFormat::Q4_1 || f == WeightFormat::Q5_0 || f == WeightFormat::Q8_0) ? 1056 : 1280;
         ok &= check(f, 66, cols, 1, false);
         ok &= check(f, 130, cols, 3, false);
+        ok &= check(f, 130, cols, 8, false);  // a full token block: each row read once for 8 tokens
+        if (f != WeightFormat::Q5_K && f != WeightFormat::Q6_K) {
+            // The paired epilogue over a token block. (Q5_K's and Q6_K's large test weights
+            // square past this check's tolerance through the gated activation at any batch
+            // size, the one-token path included.)
+            ok &= check(f, 130, cols, 6, false, true);
+        }
         ok &= check(f, 16, cols, 100,
                     false);  // the gemv at a batch size the tile would normally take (Qwen3.5's 16-row projections)
         ok &= check(f, 128, cols, 70, true);
