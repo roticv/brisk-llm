@@ -1888,6 +1888,37 @@ kernel void hc_spread(device const float* x [[buffer(0)]], device float* h [[buf
     h[i] = x[(i / (p.streams * p.dim)) * p.dim + i % p.dim];
 }
 
+// A prediction head's input rows, one threadgroup (256) per (token, stream):
+// [rms_norm(e_t) * enorm ; rms_norm(h_ts) * hnorm_s], 2 dim wide, float and
+// half, for the eh_proj multiply that makes the head's residual stream.
+kernel void head_concat(device const float* e [[buffer(0)]], device const float* h [[buffer(1)]],
+                        device const float* enorm [[buffer(2)]], device const float* hnorm [[buffer(3)]],
+                        device float* out [[buffer(4)]], device half* out_h [[buffer(5)]],
+                        constant HcParams& p [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    const uint t = row / p.streams, s = row % p.streams;
+    device const float* er = e + (ulong)t * p.dim;
+    device const float* hr = h + (ulong)row * p.dim;
+    float ee = 0.0f, hh = 0.0f;
+    for (uint i = tid; i < p.dim; i += 256) {
+        ee += er[i] * er[i];
+        hh += hr[i] * hr[i];
+    }
+    const float es = rsqrt(group_sum(ee, scratch, lane, sg) / float(p.dim) + p.eps);
+    const float hs = rsqrt(group_sum(hh, scratch, lane, sg) / float(p.dim) + p.eps);
+    device float* o = out + (ulong)row * 2 * p.dim;
+    device half* oh = out_h + (ulong)row * 2 * p.dim;
+    for (uint i = tid; i < p.dim; i += 256) {
+        const float a = er[i] * es * enorm[i], b = hr[i] * hs * hnorm[s * p.dim + i];
+        o[i] = a;
+        o[p.dim + i] = b;
+        oh[i] = half(a);
+        oh[p.dim + i] = half(b);
+    }
+}
+
 // low = silu(low * inv), n x dim values, float and half.
 kernel void hc_low(device float* low [[buffer(0)]], device half* low_h [[buffer(1)]],
                    constant HcParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {

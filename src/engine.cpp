@@ -7,6 +7,10 @@
 
 namespace brisk {
 
+std::span<const float> Engine::eval_head(std::span<const Token>, std::span<const float>, bool) {
+    throw std::runtime_error("this session is not a prediction head's");
+}
+
 double Engine::log_likelihood(std::span<const Token> tokens) {
     if (tokens.size() < 2) {
         throw std::runtime_error("need at least two tokens to score");

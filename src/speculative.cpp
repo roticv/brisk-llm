@@ -52,6 +52,95 @@ std::vector<Token> ModelDrafter::draft(std::size_t count) {
     return guesses;
 }
 
+// ---- HeadDrafter ------------------------------------------------------------
+
+HeadDrafter::HeadDrafter(Engine& target, Engine& head, std::size_t residual_dim)
+    : target_(target), head_(head), residual_(residual_dim), pending_(residual_dim, 0.0f) {
+    target_.set_hidden_sink([this](std::span<const Token> tokens, std::size_t position, std::span<const float> rows) {
+        follow(tokens, position, rows);
+    });
+    head_.set_hidden_sink([this](std::span<const Token> tokens, std::size_t, std::span<const float> rows) {
+        step_row_.assign(rows.end() - static_cast<std::ptrdiff_t>(residual_), rows.end());
+        (void)tokens;
+    });
+}
+
+HeadDrafter::~HeadDrafter() {
+    target_.set_hidden_sink(nullptr);
+    head_.set_hidden_sink(nullptr);
+}
+
+void HeadDrafter::follow(std::span<const Token> tokens, std::size_t position, std::span<const float> rows) {
+    const std::size_t n = tokens.size();
+    if (position < pending_at_) {
+        sync();  // the target stepped back before this batch
+    }
+    if (position != pending_at_ || head_.position() < position) {
+        throw std::runtime_error("the prediction head lost step with the target");
+    }
+    head_.rollback(position);
+    // Token i reads the target's residual from the position before it.
+    std::vector<float> input(n * residual_);
+    std::copy(pending_.begin(), pending_.end(), input.begin());
+    std::copy(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>((n - 1) * residual_),
+              input.begin() + static_cast<std::ptrdiff_t>(residual_));
+    head_.eval_head(tokens, input, false);
+    before_batch_ = pending_;
+    batch_first_ = position;
+    batch_rows_.assign(rows.begin(), rows.end());
+    pending_.assign(rows.end() - static_cast<std::ptrdiff_t>(residual_), rows.end());
+    pending_at_ = position + n;
+}
+
+void HeadDrafter::sync() {
+    const std::size_t at = target_.position();
+    if (at < pending_at_) {
+        // The residual at at - 1: from the latest batch, or the row before it.
+        if (at < batch_first_) {
+            if (at != 0) {
+                throw std::runtime_error("the target stepped back past the prediction head's latest batch");
+            }
+            std::fill(pending_.begin(), pending_.end(), 0.0f);
+        } else if (at == batch_first_) {
+            pending_ = before_batch_;
+        } else {
+            const std::size_t row = at - 1 - batch_first_;
+            pending_.assign(batch_rows_.begin() + static_cast<std::ptrdiff_t>(row * residual_),
+                            batch_rows_.begin() + static_cast<std::ptrdiff_t>((row + 1) * residual_));
+        }
+        pending_at_ = at;
+    }
+    if (head_.position() > at) {
+        head_.rollback(at);
+    }
+}
+
+void HeadDrafter::observe(std::span<const Token> tokens) {
+    if (!tokens.empty()) {
+        last_ = tokens.back();
+    }
+    sync();
+}
+
+std::vector<Token> HeadDrafter::draft(std::size_t count) {
+    sync();
+    const std::size_t base = target_.position();  // where the target evaluates last_
+    if (head_.position() != base || pending_at_ != base) {
+        throw std::runtime_error("the prediction head lost step with the target");
+    }
+    std::vector<Token> guesses;
+    std::vector<float> h = pending_;
+    Token token = last_;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::span<const float> logits = head_.eval_head(std::span<const Token>(&token, 1), h, true);
+        token = argmax(logits);
+        guesses.push_back(token);
+        h = step_row_;
+    }
+    head_.rollback(base);  // the head re-evaluates these positions with the target's rows
+    return guesses;
+}
+
 // ---- LookupDrafter ----------------------------------------------------------
 
 void LookupDrafter::observe(std::span<const Token> tokens) {
@@ -78,11 +167,12 @@ std::vector<Token> LookupDrafter::draft(std::size_t count) {
 
 // ---- Speculator -------------------------------------------------------------
 
-Speculator::Speculator(Engine& target, Drafter& drafter, Token carry, std::size_t draft_tokens)
+Speculator::Speculator(Engine& target, Drafter& drafter, Token carry, std::size_t draft_tokens, bool back_off)
     : target_(target),
       drafter_(drafter),
       carry_(carry),
-      draft_tokens_(std::min(draft_tokens, Session::kMaxScoredTokens - 1)) {}
+      draft_tokens_(std::min(draft_tokens, Session::kMaxScoredTokens - 1)),
+      back_off_(back_off) {}
 
 std::vector<Token> Speculator::step() {
     if (backoff_ > 0) {
@@ -128,7 +218,7 @@ std::vector<Token> Speculator::step() {
     stats_.accepted += accepted;
     if (accepted == 0 && !guesses.empty()) {
         last_backoff_ = std::min(kMaxBackoff, last_backoff_ == 0 ? 1 : last_backoff_ * 2);
-        backoff_ = last_backoff_;
+        backoff_ = back_off_ ? last_backoff_ : 0;
     } else {
         last_backoff_ /= 2;  // recover gradually: one lucky guess does not mean the drafter is back on track
     }

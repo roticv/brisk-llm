@@ -110,7 +110,10 @@ struct ModelConfig {
     // ssm_inner / ssm_v_heads values), gated by a SiLU of a second projection.
     // Its attention layers carry a sigmoid gate in the query projection.
     bool layer_is_recurrent(std::size_t layer) const { return has_recurrent() && kv_head_count_of(layer) == 0; }
-    bool has_recurrent() const { return architecture == Architecture::Qwen35 || architecture == Architecture::Qwen4; }
+    // A prediction head (mtp) is a single attention layer.
+    bool has_recurrent() const {
+        return (architecture == Architecture::Qwen35 || architecture == Architecture::Qwen4) && !mtp;
+    }
     bool attention_gate = false;
     std::uint32_t ssm_state = 0, ssm_k_heads = 0, ssm_v_heads = 0, ssm_inner = 0, ssm_conv = 0;
     std::size_t ssm_qkv_dim() const { return 2 * std::size_t{ssm_k_heads} * ssm_state + ssm_inner; }
@@ -144,6 +147,12 @@ struct ModelConfig {
     std::int32_t ngram_eos = -1;
     std::vector<std::uint64_t> ngram_multipliers, ngram_offsets, ngram_vocab;
     bool has_ngram() const { return ngram_heads != 0; }
+    // Qwen4's multi-token prediction head (a file of its own, mtp-*.gguf): one
+    // layer, block mtp_block in the file, whose input is the token's embedding
+    // and the trunk's residual from the position before (eh_proj), and whose
+    // output mixer is the head's own. Its hidden rows feed its next step.
+    bool mtp = false;
+    std::uint32_t mtp_block = 0;
     bool layer_has_rope(std::size_t layer) const { return no_rope_step == 0 || (layer + 1) % no_rope_step != 0; }
     std::uint32_t head_dim_of(std::size_t layer) const {
         return head_dim_local != 0 && layer_slides(layer) ? head_dim_local : head_dim;
@@ -248,6 +257,10 @@ public:
     // Qwen4: the final hyper-connection mixer, and the n-gram table's rows
     // (IQ4_NL, ngram_dim values each), read in place.
     const Layer::HcMixer& output_hc() const { return output_hc_; }
+    // A multi-token prediction head (config().mtp): [norm(embedding) ; norm(stream)] -> stream.
+    const Matrix& mtp_eh_proj() const { return mtp_eh_proj_; }
+    std::span<const float> mtp_enorm() const { return mtp_enorm_; }
+    std::span<const float> mtp_hnorm() const { return mtp_hnorm_; }
     const std::byte* ngram_row(std::size_t row) const { return ngram_table_.data() + row * ngram_row_bytes_; }
     std::size_t ngram_rows() const { return ngram_table_.size() / (ngram_row_bytes_ == 0 ? 1 : ngram_row_bytes_); }
     const std::vector<Layer>& layers() const { return layers_; }
@@ -271,6 +284,8 @@ private:
 
     ModelConfig config_;
     Layer::HcMixer output_hc_;
+    Matrix mtp_eh_proj_;
+    std::span<const float> mtp_enorm_, mtp_hnorm_;
     std::span<const std::byte> ngram_table_;
     std::size_t ngram_row_bytes_ = 0;
     Matrix token_embedding_;
@@ -303,6 +318,8 @@ public:
     using Engine::eval;
     std::span<const float> eval(std::span<const Token> tokens) override;
     std::span<const float> eval_all(std::span<const Token> tokens) override;
+    std::span<const float> eval_head(std::span<const Token> tokens, std::span<const float> hidden,
+                                     bool logits) override;
     void rollback(std::size_t position) override;
     std::size_t position() const override { return position_; }
 
@@ -329,6 +346,7 @@ private:
     void hc_combine(std::size_t n);                        // hidden_ += 2 sigmoid(hc_inject_) projected_, per stream
     void forward_moe(std::size_t layer, std::size_t n);    // normed_ -> projected_
     void forward_ngram(std::size_t layer, std::size_t n);  // hidden_ += the n-gram embedding's contribution
+    void head_input(std::span<const Token> tokens);        // a prediction head's hidden_ from head_hidden_
     void qsa_select(std::size_t layer, std::size_t n);     // fills qsa_keep_ for the batch, or leaves qsa_sparse_ false
     // Matrices each applied to their own activation rows, in one pool dispatch
     // (the experts). out has stride matrix->rows.
@@ -392,6 +410,11 @@ private:
     std::vector<std::vector<float>> index_raw_,
             index_pooled_;  // per QSA layer: raw indexer keys per position, pooled keys per block
     std::vector<float> index_query_;
+    // A prediction head's batch: the residual rows given with its tokens, whether
+    // logits are wanted, and the [norm(embedding) ; norm(stream)] rows of one stream.
+    const float* head_hidden_ = nullptr;
+    bool head_logits_ = true;
+    std::vector<float> head_x_, head_out_;
     std::vector<std::uint8_t> qsa_keep_;  // [token][block]: 1 where the token attends to the block
     bool qsa_sparse_ = false;             // some token of the batch attends sparsely
     std::vector<float> kv_staging_;       // this batch's new keys or values, [token][kv_dim], before copying in

@@ -183,7 +183,7 @@ struct GenerateOptions {
     bool gpu = false;              // run the model on the Metal GPU
     bool warmup = false;           // evaluate the prompt once untimed before the timed run
     std::string draft;             // "lookup", or a path to a smaller model with the same tokenizer
-    std::size_t draft_tokens = 5;  // guesses per round
+    std::size_t draft_tokens = 0;  // guesses per round; 0: the drafter's default (a prediction head 1, others 5)
     brisk::SamplerConfig sampler;
 };
 
@@ -220,7 +220,8 @@ int cmd_generate(const GenerateOptions& options) {
     }
 
     // Room for the prompt, the answer, and a round of speculative guesses.
-    const std::size_t max_context = prompt.size() + options.max_tokens + options.draft_tokens + 1;
+    const std::size_t max_context =
+            prompt.size() + options.max_tokens + (options.draft_tokens != 0 ? options.draft_tokens : 5) + 1;
     brisk::check_memory(brisk::estimate_memory(file, config, /*repack=*/!options.gpu, max_context), max_context,
                         "generate");
     const brisk::Model model(file, /*repack=*/!options.gpu);
@@ -237,6 +238,53 @@ int cmd_generate(const GenerateOptions& options) {
         engine = std::make_unique<brisk::Session>(model, options.threads, max_context);
     }
     brisk::Engine& session = *engine;
+
+    // The drafter is made before the prompt is evaluated: a prediction head follows every batch.
+    std::unique_ptr<brisk::ModelFiles> draft_files;
+    std::unique_ptr<brisk::Model> draft_model;
+    std::unique_ptr<brisk::Engine> head_session;
+    std::unique_ptr<brisk::Drafter> drafter;
+    std::size_t draft_tokens = options.draft_tokens != 0 ? options.draft_tokens : 5;
+    bool back_off = true;  // plain rounds after a round of rejected guesses
+    if (!options.draft.empty()) {
+        // Speculative decoding reproduces greedy output exactly, so it only applies there.
+        if (options.sampler.temperature > 0.0f) {
+            throw std::runtime_error("--draft requires greedy sampling (--temp 0)");
+        }
+        if (options.draft == "lookup") {
+            drafter = std::make_unique<brisk::LookupDrafter>();
+        } else {
+            draft_files = std::make_unique<brisk::ModelFiles>(options.draft);
+            draft_model = std::make_unique<brisk::Model>(draft_files->gguf(), /*repack=*/!options.gpu);
+            const brisk::ModelConfig& dc = draft_model->config();
+            if (dc.vocab_size != model.config().vocab_size) {
+                throw std::runtime_error("the draft model's vocabulary differs from the target's");
+            }
+            if (dc.mtp) {
+                // The target's own multi-token prediction head.
+                if (config.architecture != brisk::Architecture::Qwen4 || dc.residual_dim() != config.residual_dim()) {
+                    throw std::runtime_error("the prediction head does not belong to this model");
+                }
+                if (options.gpu) {
+#if BRISK_METAL
+                    draft_files->prefetch();
+                    head_session =
+                            std::make_unique<brisk::MetalSession>(*draft_model, draft_files->shards(), max_context);
+#endif
+                } else {
+                    head_session = std::make_unique<brisk::Session>(*draft_model, options.threads, max_context);
+                }
+                drafter = std::make_unique<brisk::HeadDrafter>(session, *head_session, config.residual_dim());
+                // Its first guess lands ~95% of the time, the ones chained after it ~45%: on both
+                // backends one guess per round was fastest (Qwen4: GPU 21.5 to 25.3 tokens/s).
+                draft_tokens = options.draft_tokens != 0 ? options.draft_tokens : 1;
+                back_off = false;  // a miss costs one more token in the verifying batch
+            } else {
+                drafter = std::make_unique<brisk::ModelDrafter>(*draft_model, options.threads, max_context);
+            }
+        }
+    }
+
     if (options.warmup) {
         // Like llama-bench: an untimed pass first, so the timed one sees warmed
         // clocks and resident weights.
@@ -259,29 +307,12 @@ int cmd_generate(const GenerateOptions& options) {
     std::vector<brisk::Token> generated;
     const auto generate_start = std::chrono::steady_clock::now();
 
-    if (!options.draft.empty()) {
-        // Speculative decoding reproduces greedy output exactly, so it only applies there.
-        if (options.sampler.temperature > 0.0f) {
-            throw std::runtime_error("--draft requires greedy sampling (--temp 0)");
-        }
-        std::unique_ptr<brisk::ModelFiles> draft_files;
-        std::unique_ptr<brisk::Model> draft_model;
-        std::unique_ptr<brisk::Drafter> drafter;
-        if (options.draft == "lookup") {
-            drafter = std::make_unique<brisk::LookupDrafter>();
-        } else {
-            draft_files = std::make_unique<brisk::ModelFiles>(options.draft);
-            draft_model = std::make_unique<brisk::Model>(draft_files->gguf());
-            if (draft_model->config().vocab_size != model.config().vocab_size) {
-                throw std::runtime_error("the draft model's vocabulary differs from the target's");
-            }
-            drafter = std::make_unique<brisk::ModelDrafter>(*draft_model, options.threads, max_context);
-        }
+    if (drafter) {
         drafter->observe(prompt);
         // The target has evaluated the whole prompt; step back one so the last
         // token can be re-evaluated together with the guesses.
         session.rollback(prompt.size() - 1);
-        brisk::Speculator speculator(session, *drafter, prompt.back(), options.draft_tokens);
+        brisk::Speculator speculator(session, *drafter, prompt.back(), draft_tokens, back_off);
 
         bool done = false;
         while (!done && generated.size() < options.max_tokens) {
@@ -428,9 +459,10 @@ int usage() {
             "  --ids                 print token ids (prompt line, then generated line) instead of text\n"
             "  --no-stop             keep generating past the end-of-turn token\n"
             "  --dump-logits <file>  write the float32 logits that follow the prompt\n"
-            "  --draft <model|lookup> speculative decoding: guess with a smaller model, or by\n"
-            "                        looking up repeats in the text (greedy sampling only)\n"
-            "  --draft-tokens <k>    guesses per round (default 5)\n");
+            "  --draft <model|lookup> speculative decoding: guess with a smaller model, the model's\n"
+            "                        own prediction head (Qwen4: mtp-*.gguf), or by looking up\n"
+            "                        repeats in the text (greedy sampling only)\n"
+            "  --draft-tokens <k>    guesses per round (default 5; 1 for a prediction head)\n");
     return 2;
 }
 

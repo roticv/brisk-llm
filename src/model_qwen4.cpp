@@ -109,6 +109,23 @@ ModelConfig parse_qwen4_config(const GgufFile& file) {
     const std::string p = "qwen4exp.";
     c.embedding_dim = require_u32(file, p + "embedding_length");
     c.layer_count = require_u32(file, p + "block_count");
+    // A multi-token prediction head comes as a file of its own whose block count
+    // includes the trunk's layers but whose tensors are the head's block alone.
+    const std::uint32_t nextn = file.get<std::uint32_t>(p + "nextn_predict_layers").value_or(0);
+    if (nextn > c.layer_count) {
+        fail("qwen4: more prediction-head layers than blocks");
+    }
+    c.layer_count -= nextn;  // the trunk's layers
+    if (nextn != 0 && file.tensor("blk.0.hc_attn_norm.weight") == nullptr) {
+        if (nextn != 1) {
+            fail("qwen4: one prediction-head layer is supported");
+        }
+        c.mtp = true;
+        c.mtp_block = c.layer_count;
+        c.layer_count = 1;
+    }
+    // The file's index of layer l (the head's block for a head).
+    const auto block_of = [&](std::size_t l) { return c.mtp ? c.mtp_block + l : l; };
     c.head_count = require_u32(file, p + "attention.head_count");
     c.kv_head_count = require_u32(file, p + "attention.head_count_kv");
     c.head_dim = require_u32(file, p + "attention.key_length");
@@ -150,17 +167,17 @@ ModelConfig parse_qwen4_config(const GgufFile& file) {
     }
     c.kv_head_counts.assign(c.layer_count, 0);
     for (std::size_t l = 0; l < c.layer_count; ++l) {
-        if ((l + 1) % interval == 0) {
+        if (c.mtp || (l + 1) % interval == 0) {  // the head's layer is full attention
             c.kv_head_counts[l] = c.kv_head_count;
         }
     }
     if (file.get<GgufArray>(p + "attention.recurrent_layers")) {
         const std::vector<std::uint64_t> recurrent = integers(file, p + "attention.recurrent_layers");
-        if (recurrent.size() < c.layer_count) {
+        if (recurrent.size() < block_of(c.layer_count - 1) + 1) {
             fail("qwen4: recurrent_layers is too short");
         }
         for (std::size_t l = 0; l < c.layer_count; ++l) {
-            if ((recurrent[l] != 0) != c.layer_is_recurrent(l)) {
+            if ((recurrent[block_of(l)] != 0) != c.layer_is_recurrent(l)) {
                 fail("qwen4: recurrent_layers disagrees with full_attention_interval");
             }
         }
@@ -186,20 +203,21 @@ ModelConfig parse_qwen4_config(const GgufFile& file) {
     c.indexer_dim = require_u32(file, p + "attention.indexer.key_length");
     c.qsa_budget = require_u32(file, p + "attention.indexer.top_k");
     const std::vector<std::uint64_t> ratios = integers(file, p + "attention.compress_ratios");
-    if (ratios.size() < c.layer_count) {
+    if (ratios.size() < block_of(c.layer_count - 1) + 1) {
         fail("qwen4: compress_ratios is too short");
     }
     for (std::size_t l = 0; l < c.layer_count; ++l) {
-        if ((ratios[l] != 0) == c.layer_is_recurrent(l)) {
+        const std::uint64_t ratio = ratios[block_of(l)];
+        if ((ratio != 0) == c.layer_is_recurrent(l)) {
             fail("qwen4: sparse attention is expected on exactly the attention layers");
         }
-        if (ratios[l] == 0) {
+        if (ratio == 0) {
             continue;
         }
-        if (c.qsa_block != 0 && ratios[l] != c.qsa_block) {
+        if (c.qsa_block != 0 && ratio != c.qsa_block) {
             fail("qwen4: the sparse attention layers' block sizes differ");
         }
-        c.qsa_block = static_cast<std::uint32_t>(ratios[l]);
+        c.qsa_block = static_cast<std::uint32_t>(ratio);
     }
     // BRISK_QSA_BUDGET (testing): a smaller budget, so sparse selection engages within a short text.
     if (const char* budget = std::getenv("BRISK_QSA_BUDGET")) {
@@ -210,7 +228,7 @@ ModelConfig parse_qwen4_config(const GgufFile& file) {
         fail("qwen4: unsupported sparse attention shape");
     }
 
-    if (file.get<GgufArray>(p + "ple.layers")) {
+    if (!c.mtp && file.get<GgufArray>(p + "ple.layers")) {
         const std::vector<std::uint64_t> layers = integers(file, p + "ple.layers");
         if (layers.size() != 1 || layers[0] >= c.layer_count || !c.layer_is_recurrent(layers[0])) {
             fail("qwen4: one n-gram embedding layer, a linear-attention one, is supported");
@@ -308,7 +326,15 @@ void Model::load_qwen4(const GgufFile& file) {
     output_projection_ = file.tensor("output.weight") != nullptr
                                  ? load_matrix(file, "output.weight", c.vocab_size, embd)
                                  : token_embedding_;
-    output_hc_ = load_mixer(file, "output_hc_", false);
+    if (c.mtp) {  // the head's own output mixer, and its input projection
+        const std::string head = "blk." + std::to_string(c.mtp_block) + ".nextn.";
+        output_hc_ = load_mixer(file, head + "hc_head_", false);
+        mtp_eh_proj_ = load_matrix(file, head + "eh_proj.weight", embd, 2 * embd);
+        mtp_enorm_ = load(file, head + "enorm.weight", embd);
+        mtp_hnorm_ = load(file, head + "hnorm.weight", c.residual_dim());
+    } else {
+        output_hc_ = load_mixer(file, "output_hc_", false);
+    }
 
     if (c.has_ngram()) {
         const TensorInfo* table = file.tensor("per_layer_token_embd.weight");
@@ -329,7 +355,7 @@ void Model::load_qwen4(const GgufFile& file) {
 
     layers_.resize(c.layer_count);
     for (std::size_t i = 0; i < layers_.size(); ++i) {
-        const std::string block = "blk." + std::to_string(i) + ".";
+        const std::string block = "blk." + std::to_string(c.mtp ? c.mtp_block + i : i) + ".";
         Layer& layer = layers_[i];
         layer.hc_attn = load_mixer(file, block + "hc_attn_", true);
         layer.hc_ffn = load_mixer(file, block + "hc_ffn_", true);
@@ -419,6 +445,63 @@ void Session::init_qwen4() {
     index_raw_.resize(c.layer_count);
     index_pooled_.resize(c.layer_count);
     index_query_.resize(kMaxBatch * c.indexer_heads * c.indexer_dim);
+    if (c.mtp) {
+        head_x_.resize(kMaxBatch * 2 * embd);
+        head_out_.resize(kMaxBatch * embd);
+    }
+}
+
+std::span<const float> Session::eval_head(std::span<const Token> tokens, std::span<const float> hidden, bool logits) {
+    const ModelConfig& c = model_.config();
+    if (!c.mtp) {
+        fail("eval_head needs a prediction head's model");
+    }
+    if (tokens.empty() || hidden.size() != tokens.size() * c.residual_dim()) {
+        fail("eval_head takes one residual row per token");
+    }
+    for (const Token token : tokens) {
+        if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size) {
+            fail("token id out of range");
+        }
+    }
+    if (tokens.size() > max_context_ - position_) {
+        fail("context length exceeded");
+    }
+    for (std::size_t begin = 0; begin < tokens.size(); begin += kMaxBatch) {
+        const std::size_t count = std::min(kMaxBatch, tokens.size() - begin);
+        head_hidden_ = hidden.data() + begin * c.residual_dim();
+        head_logits_ = logits && begin + count == tokens.size();
+        eval_batch(tokens.subspan(begin, count), false);
+    }
+    head_hidden_ = nullptr;
+    head_logits_ = true;
+    return logits ? std::span<const float>(logits_.data(), c.vocab_size) : std::span<const float>();
+}
+
+// A prediction head's residual for the batch: per token and stream s,
+// eh_proj [rms_norm(embedding) * enorm ; rms_norm(h_s) * hnorm_s], h being the
+// row given with the token (llama.cpp's qwen4exp graph_mtp).
+void Session::head_input(std::span<const Token> tokens) {
+    const ModelConfig& c = model_.config();
+    const std::size_t n = tokens.size(), embd = c.embedding_dim, streams = c.hc_count, residual = c.residual_dim();
+    std::vector<float> e_norm(n * embd);
+    pool_.run(n, [&](std::size_t t) {
+        std::vector<float> e(embd);
+        embedding_row(model_.token_embedding(), static_cast<std::size_t>(tokens[t]), e);
+        rms_norm(e, model_.mtp_enorm(), c.rms_epsilon, {e_norm.data() + t * embd, embd});
+    });
+    for (std::size_t s = 0; s < streams; ++s) {
+        pool_.run(n, [&](std::size_t t) {
+            float* x = head_x_.data() + t * 2 * embd;
+            std::copy_n(e_norm.data() + t * embd, embd, x);
+            rms_norm({head_hidden_ + t * residual + s * embd, embd}, model_.mtp_hnorm().subspan(s * embd, embd),
+                     c.rms_epsilon, {x + embd, embd});
+        });
+        multiply(model_.mtp_eh_proj(), head_x_.data(), n, head_out_.data());
+        for (std::size_t t = 0; t < n; ++t) {
+            std::copy_n(head_out_.data() + t * embd, embd, hidden_.data() + t * residual + s * embd);
+        }
+    }
 }
 
 // One hyper-connection mixer over the batch: hidden_ (residual_dim per token)
@@ -935,14 +1018,21 @@ void Session::eval_batch_qwen4(std::span<const Token> tokens, bool all_logits) {
     }
     scores_.resize(n * c.head_count * (position_ + n));
 
-    // The residual starts as copies of the embedding in every stream.
-    pool_.run(n, [&](std::size_t t) {
-        float* h = hidden_.data() + t * residual;
-        embedding_row(model_.token_embedding(), static_cast<std::size_t>(tokens[t]), {h, embd});
-        for (std::size_t s = 1; s < streams; ++s) {
-            std::copy_n(h, embd, h + s * embd);
+    if (c.mtp) {
+        if (head_hidden_ == nullptr) {
+            fail("a prediction head evaluates through eval_head");
         }
-    });
+        head_input(tokens);
+    } else {
+        // The residual starts as copies of the embedding in every stream.
+        pool_.run(n, [&](std::size_t t) {
+            float* h = hidden_.data() + t * residual;
+            embedding_row(model_.token_embedding(), static_cast<std::size_t>(tokens[t]), {h, embd});
+            for (std::size_t s = 1; s < streams; ++s) {
+                std::copy_n(h, embd, h + s * embd);
+            }
+        });
+    }
 
     for (std::size_t l = 0; l < c.layer_count; ++l) {
         const Model::Layer& layer = model_.layers()[l];
@@ -970,6 +1060,13 @@ void Session::eval_batch_qwen4(std::span<const Token> tokens, bool all_logits) {
         }
     }
 
+    if (hidden_sink_) {
+        hidden_sink_(tokens, position_, {hidden_.data(), n * residual});
+    }
+    if (c.mtp && !head_logits_) {
+        position_ += n;
+        return;
+    }
     // The final mixer is the output norm.
     hc_mix(model_.output_hc(), n);
     if (all_logits) {

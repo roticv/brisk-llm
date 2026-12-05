@@ -823,6 +823,8 @@ Session::Session(const Model& model, std::size_t threads, std::size_t max_contex
         ssm_z_.resize(kMaxBatch * c.ssm_inner);
         ssm_ab_.resize(kMaxBatch * 2 * c.ssm_v_heads);
         attended_.resize(kMaxBatch * std::max<std::size_t>(query_dim, c.ssm_inner));
+    }
+    if (c.attention_gate) {  // the query projection carries each head's gate
         query_gate_.resize(kMaxBatch * 2 * query_dim);
         attention_gate_.resize(kMaxBatch * query_dim);
     }

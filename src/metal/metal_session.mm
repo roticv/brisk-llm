@@ -197,9 +197,9 @@ struct MetalSession::Impl {
     std::map<uint32_t, id<MTLComputePipelineState>> grouped_tiles;
     struct Qwen4Kernels {
         id<MTLComputePipelineState> hc_norm = nil, hc_low = nil, hc_merge = nil, hc_combine = nil, hc_spread = nil,
-                                    moe_route = nil, moe_group = nil, moe_gather = nil, moe_combine = nil,
-                                    ngram_gate = nil, ngram_conv = nil, qsa_store = nil, qsa_pool = nil,
-                                    qsa_select = nil;
+                                    head_concat = nil, moe_route = nil, moe_group = nil, moe_gather = nil,
+                                    moe_combine = nil, ngram_gate = nil, ngram_conv = nil, qsa_store = nil,
+                                    qsa_pool = nil, qsa_select = nil;
     } k4;
     // Qwen4 scratch: the residual's streams, the mixers' intermediates, the MoE's
     // routing and per-assignment rows, the n-gram embedding's rows, the token
@@ -270,7 +270,13 @@ struct MetalSession::Impl {
         bool own_kv = true;
     };
     std::vector<Layer> layers;
-    Mixer output_hc;                               // Qwen4's output norm
+    Mixer output_hc;  // Qwen4's output norm
+    // A prediction head (ModelConfig::mtp): its input projection and norms, the
+    // residual rows given with the batch, its input rows, and whether logits are wanted.
+    Buf eh_proj, enorm, hnorm;
+    id<MTLBuffer> head_h = nil, head_x = nil, head_x_h = nil;
+    const float* head_rows = nullptr;
+    bool head_logits = true;
     Buf ple_table, ple_model_proj, ple_proj_norm;  // Gemma 4's per-layer embeddings (the projection quantised to Q8_0)
     std::vector<std::byte> ple_proj_q8;
     Buf token_embd, output, output_norm, rope_factors;
@@ -421,6 +427,7 @@ struct MetalSession::Impl {
             k4.hc_merge = pipeline("hc_merge");
             k4.hc_combine = pipeline("hc_combine");
             k4.hc_spread = pipeline("hc_spread");
+            k4.head_concat = pipeline("head_concat");
             k4.moe_route = pipeline("moe_route");
             k4.moe_group = pipeline("moe_group");
             k4.moe_gather = pipeline("moe_gather");
@@ -734,6 +741,11 @@ struct MetalSession::Impl {
         const ModelConfig& c = model.config();
         output = readable(model.output_projection(), "output.weight");
         output_hc = mixer(model.output_hc(), "output_hc_");
+        if (c.mtp) {
+            eh_proj = readable(model.mtp_eh_proj(), "nextn.eh_proj");
+            enorm = floats(model.mtp_enorm());
+            hnorm = floats(model.mtp_hnorm());
+        }
         if (c.has_ngram()) {
             token_history.assign(max_context, 0);
         }
@@ -856,6 +868,15 @@ struct MetalSession::Impl {
                 std::memset(ng_ring.contents, 0, ng_ring.length);
             }
         }
+        if (c.attention_gate) {  // the query projection carries each head's gate
+            qgate = make(kMaxBatch * 2 * qdim * 4);
+            agate = make(kMaxBatch * qdim * 4);
+        }
+        if (c.mtp) {  // a prediction head: the residual rows given, and its input rows
+            head_h = make(kMaxBatch * c.residual_dim() * 4);
+            head_x = make(kMaxBatch * c.hc_count * 2 * embd * 4);
+            head_x_h = make(kMaxBatch * c.hc_count * 2 * embd * 2);
+        }
         if (c.has_recurrent()) {
             const std::size_t qkv_dim = c.ssm_qkv_dim();
             qkv_buf = make(kMaxBatch * qkv_dim * 4);
@@ -863,8 +884,6 @@ struct MetalSession::Impl {
             z_buf = make(kMaxBatch * c.ssm_inner * 4);
             alpha_buf = make(kMaxBatch * c.ssm_v_heads * 4);
             beta_buf = make(kMaxBatch * c.ssm_v_heads * 4);
-            qgate = make(kMaxBatch * 2 * qdim * 4);
-            agate = make(kMaxBatch * qdim * 4);
             for (std::size_t l = 0; l < layers.size(); ++l) {
                 if (!c.layer_is_recurrent(l)) {
                     continue;
@@ -1858,6 +1877,12 @@ struct MetalSession::Impl {
         for (std::size_t t = 0; t < n; ++t) {
             ids[t] = toks[t];
         }
+        if (c.mtp) {
+            if (head_rows == nullptr) {
+                fail("a prediction head evaluates through eval_head");
+            }
+            std::memcpy(head_h.contents, head_rows, n * c.residual_dim() * sizeof(float));
+        }
         if (!token_history.empty()) {
             for (std::size_t t = 0; t < n; ++t) {
                 token_history[position + t] = toks[t];
@@ -1940,7 +1965,20 @@ struct MetalSession::Impl {
                 return env != nullptr ? static_cast<std::size_t>(std::atoi(env)) : std::size_t(-1);
             }();
             bool next_prenormed = false;  // the previous layer's fused post-norm already wrote this layer's pre-norm
-            if (c.architecture == Architecture::Qwen4) {
+            if (c.mtp) {
+                // The head's residual: eh_proj [norm(embedding) ; norm(given row's stream)], per stream.
+                [enc setComputePipelineState:k4.head_concat];
+                set(enc, x, 0);
+                set(enc, head_h, 1);
+                set(enc, enorm, 2);
+                set(enc, hnorm, 3);
+                set(enc, head_x, 4);
+                set(enc, head_x_h, 5);
+                bytes(enc, hc_params(n), 6);
+                groups(enc, n * c.hc_count, 256);
+                encode_matmul(enc, {Target{&eh_proj, embd, Act{hidden, nil}}}, 2 * embd, Act{head_x, head_x_h},
+                              n * c.hc_count);
+            } else if (c.architecture == Architecture::Qwen4) {
                 [enc setComputePipelineState:k4.hc_spread];
                 set(enc, x, 0);
                 set(enc, hidden, 1);
@@ -2061,7 +2099,9 @@ struct MetalSession::Impl {
                 checkpoint("matmul");
             }
 
-            if (c.architecture == Architecture::Qwen4) {
+            if (c.mtp && !head_logits) {
+                // A prediction head following the target: its residual is all that is wanted.
+            } else if (c.architecture == Architecture::Qwen4) {
                 // The final mixer is the output norm (of the last token alone unless every token's logits are wanted).
                 encode_mixer(output_hc, n, !all_logits);
                 encode_matmul(enc, {Target{&output, c.vocab_size, logits_a}}, embd, normed_a, all_logits ? n : 1);
@@ -2137,9 +2177,11 @@ struct MetalSession::Impl {
             report("proj", proj, n * embd);
             report("gate", gate, n * ff);
         }
-        const std::size_t count = (all_logits ? n : 1) * c.vocab_size;
-        logits_out.resize(count);
-        std::memcpy(logits_out.data(), logits.contents, count * sizeof(float));
+        if (!c.mtp || head_logits) {
+            const std::size_t count = (all_logits ? n : 1) * c.vocab_size;
+            logits_out.resize(count);
+            std::memcpy(logits_out.data(), logits.contents, count * sizeof(float));
+        }
         if (c.has_recurrent()) {
             for (Layer& g : layers) {
                 if (g.ssm_state != nil) {
@@ -2175,9 +2217,46 @@ std::span<const float> MetalSession::eval(std::span<const Token> tokens) {
         fail("context length exceeded");
     }
     for (std::size_t begin = 0; begin < tokens.size(); begin += kMaxBatch) {
-        impl_->eval_batch(tokens.subspan(begin, std::min(kMaxBatch, tokens.size() - begin)), false);
+        batch(tokens.subspan(begin, std::min(kMaxBatch, tokens.size() - begin)), false);
     }
     return impl_->logits_out;
+}
+
+void MetalSession::batch(std::span<const Token> tokens, bool all_logits) {
+    impl_->eval_batch(tokens, all_logits);
+    if (hidden_sink_ && impl_->hidden != nil) {
+        const std::size_t residual = impl_->model.config().residual_dim();
+        hidden_sink_(tokens, impl_->position - tokens.size(),
+                     {static_cast<const float*>(impl_->hidden.contents), tokens.size() * residual});
+    }
+}
+
+std::span<const float> MetalSession::eval_head(std::span<const Token> tokens, std::span<const float> hidden,
+                                               bool logits) {
+    const ModelConfig& c = impl_->model.config();
+    if (!c.mtp) {
+        fail("eval_head needs a prediction head's model");
+    }
+    if (tokens.empty() || hidden.size() != tokens.size() * c.residual_dim()) {
+        fail("eval_head takes one residual row per token");
+    }
+    for (const Token token : tokens) {
+        if (token < 0 || static_cast<std::uint32_t>(token) >= c.vocab_size) {
+            fail("token id out of range");
+        }
+    }
+    if (tokens.size() > impl_->max_context - impl_->position) {
+        fail("context length exceeded");
+    }
+    for (std::size_t begin = 0; begin < tokens.size(); begin += kMaxBatch) {
+        const std::size_t count = std::min(kMaxBatch, tokens.size() - begin);
+        impl_->head_rows = hidden.data() + begin * c.residual_dim();
+        impl_->head_logits = logits && begin + count == tokens.size();
+        batch(tokens.subspan(begin, count), false);
+    }
+    impl_->head_rows = nullptr;
+    impl_->head_logits = true;
+    return logits ? std::span<const float>(impl_->logits_out) : std::span<const float>();
 }
 
 std::span<const float> MetalSession::eval_all(std::span<const Token> tokens) {
@@ -2193,7 +2272,7 @@ std::span<const float> MetalSession::eval_all(std::span<const Token> tokens) {
     if (tokens.size() > impl_->max_context - impl_->position) {
         fail("context length exceeded");
     }
-    impl_->eval_batch(tokens, true);
+    batch(tokens, true);
     return impl_->logits_out;
 }
 

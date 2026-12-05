@@ -26,12 +26,16 @@ public:
     using Engine::eval;
     std::span<const float> eval(std::span<const Token> tokens) override;
     std::span<const float> eval_all(std::span<const Token> tokens) override;
+    std::span<const float> eval_head(std::span<const Token> tokens, std::span<const float> hidden,
+                                     bool logits) override;
     void rollback(std::size_t position) override;
     std::size_t position() const override;
 
     static bool available();  // a Metal device exists
 
 private:
+    void batch(std::span<const Token> tokens, bool all_logits);  // one batch, then the hidden sink
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
