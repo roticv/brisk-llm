@@ -168,7 +168,8 @@ struct MetalSession::Impl {
     id<MTLComputePipelineState> embed = nil, embed_q4k = nil, embed_q5k = nil, embed_q6k = nil, embed_q41 = nil,
                                 embed_q50 = nil, embed_q80 = nil, rms_norm = nil, matmul_kq = nil, ple_combine = nil,
                                 to_half = nil, softcap = nil, shortconv = nil, gdn_conv = nil, gdn_ring = nil,
-                                gdn_step = nil, split_qgate = nil, sigmoid_mul = nil, attention_by_kind[2] = {nil, nil},
+                                gdn_step = nil, gdn_prep = nil, gdn_scan = nil, gdn_norm = nil, split_qgate = nil,
+                                sigmoid_mul = nil, attention_by_kind[2] = {nil, nil},
                                 attention_small_by_kind[2] = {nil, nil}, matmul = nil, matmul_tq2 = nil,
                                 matmul_q4k = nil, matmul_q6k = nil, matmul_q41 = nil, matmul_mm = nil,
                                 matmul_mm_tq2 = nil, matmul_mm_q4k = nil, matmul_mm_q5k = nil, matmul_mm_q6k = nil,
@@ -402,6 +403,9 @@ struct MetalSession::Impl {
         gdn_conv = pipeline("gdn_conv");
         gdn_ring = pipeline("gdn_ring");
         gdn_step = pipeline("gdn_step");
+        gdn_prep = pipeline("gdn_prep");
+        gdn_scan = pipeline("gdn_scan");
+        gdn_norm = pipeline("gdn_norm");
         split_qgate = pipeline("split_qgate");
         sigmoid_mul = pipeline("sigmoid_mul");
         softcap = pipeline("softcap");
@@ -1229,6 +1233,35 @@ struct MetalSession::Impl {
                                1.0f / std::sqrt(static_cast<float>(dim)),
                                c.ssm_k_heads,
                                c.ssm_sigmoid_gate ? 1u : 0u};
+        if (dim == 128) {
+            // Columns in parallel: q/k normalised and the gates computed first, the scan, the gated norm.
+            [enc setComputePipelineState:gdn_prep];
+            set(enc, qkv_conv, 0);
+            set(enc, alpha_buf, 1);
+            set(enc, beta_buf, 2);
+            set(enc, g.ssm_a, 3);
+            set(enc, g.ssm_dt, 4);
+            bytes(enc, sp, 5);
+            groups(enc, (n * c.ssm_k_heads * 2 + (n * heads + 31) / 32 + 3) / 4, 128);
+            [enc setComputePipelineState:gdn_scan];
+            set(enc, qkv_conv, 0);
+            set(enc, alpha_buf, 1);
+            set(enc, beta_buf, 2);
+            set(enc, g.ssm_state, 3);
+            set(enc, g.ssm_state_snap, 4);
+            set(enc, attended, 5);
+            bytes(enc, sp, 6);
+            groups(enc, heads * dim / 4, 128);
+            [enc setComputePipelineState:gdn_norm];
+            set(enc, attended, 0);
+            set(enc, attended_h, 1);
+            set(enc, z_buf, 2);
+            set(enc, g.ssm_norm, 3);
+            bytes(enc, sp, 4);
+            groups(enc, n * heads, dim);
+            checkpoint("attention");
+            return;
+        }
         [enc setComputePipelineState:gdn_step];
         set(enc, qkv_conv, 0);
         set(enc, z_buf, 1);

@@ -394,6 +394,106 @@ kernel void gdn_step(device const float* conv [[buffer(0)]], device const float*
     }
 }
 
+// The same recurrence with the state's columns in parallel (state size 128):
+// a value column j of a head's state evolves on its own (its update reads k,
+// q, v_j, the decay and beta, never another column), so one simdgroup owns
+// one column, four rows per lane in registers, and steps through the batch's
+// tokens with two simd sums per token. Only the output norm couples the
+// columns; it runs afterwards (gdn_norm). The state is value-major here:
+// S[j][i], column j contiguous. gdn_prep first normalises each token's q and
+// k in place (q also scaled) and turns alpha and beta into the decay and the
+// sigmoid of beta.
+kernel void gdn_prep(device float* conv [[buffer(0)]], device float* alpha [[buffer(1)]],
+                     device float* beta [[buffer(2)]], device const float* A [[buffer(3)]],
+                     device const float* dt_bias [[buffer(4)]], constant GdnStepParams& p [[buffer(5)]],
+                     uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    const uint item = tg * 4 + sg;
+    const uint qk_items = p.n * p.k_heads * 2;
+    if (item < qk_items) {  // one simdgroup per (token, key head, q or k)
+        const uint t = item / (p.k_heads * 2), r = item % (p.k_heads * 2), kh = r / 2, is_k = r % 2;
+        device float* v = conv + (ulong)t * p.qkv_dim + (is_k ? p.k_off : 0) + kh * p.dim;
+        float sum = 0.0f;
+        for (uint i = lane; i < p.dim; i += 32) {
+            sum += v[i] * v[i];
+        }
+        const float scale = (is_k ? 1.0f : p.q_scale) * rsqrt(simd_sum(sum) + p.eps);
+        for (uint i = lane; i < p.dim; i += 32) {
+            v[i] *= scale;
+        }
+        return;
+    }
+    const uint i = (item - qk_items) * 32 + lane;  // then one thread per (token, value head)
+    if (i >= p.n * p.heads) {
+        return;
+    }
+    const uint h = i % p.heads;
+    const float a = alpha[i] + dt_bias[h];
+    const float softplus = a > 20.0f ? a : log(1.0f + exp(a));
+    alpha[i] = exp(softplus * A[h]);
+    beta[i] = 1.0f / (1.0f + exp(-beta[i]));
+}
+
+kernel void gdn_scan(device const float* conv [[buffer(0)]], device const float* decay [[buffer(1)]],
+                     device const float* beta [[buffer(2)]], device float* state [[buffer(3)]],
+                     device float* snap [[buffer(4)]], device float* out [[buffer(5)]],
+                     constant GdnStepParams& p [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint item = tg * 4 + sg;  // (head, column)
+    if (item >= p.heads * 128) {
+        return;
+    }
+    const uint h = item / 128, j = item % 128, kh = h % p.k_heads;
+    device float4* col = (device float4*)(state + (ulong)item * 128);
+    float4 s = col[lane];
+    for (uint t = 0; t < p.n; ++t) {
+        device const float* row = conv + (ulong)t * p.qkv_dim;
+        const float4 q = ((device const float4*)(row + kh * 128))[lane];
+        const float4 k = ((device const float4*)(row + p.k_off + kh * 128))[lane];
+        const float v = row[p.v_off + h * 128 + j];
+        const float g = decay[t * p.heads + h], b = beta[t * p.heads + h];
+        if (t + 1 == p.n) {
+            ((device float4*)(snap + (ulong)item * 128))[lane] = s;
+        }
+        s *= g;
+        const float d = (v - simd_sum(dot(s, k))) * b;
+        s += k * d;
+        const float o = simd_sum(dot(s, q));
+        if (lane == 0) {
+            out[t * p.inner + h * 128 + j] = o;
+        }
+    }
+    col[lane] = s;
+}
+
+// The gated RMS norm of each (token, head) of gdn_scan's output, in place,
+// with the half copy: one threadgroup of dim threads per (token, head).
+kernel void gdn_norm(device float* out [[buffer(0)]], device half* out_h [[buffer(1)]],
+                     device const float* z [[buffer(2)]], device const float* norm_w [[buffer(3)]],
+                     constant GdnStepParams& p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                     uint j [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float red[8];
+    const uint t = row / p.heads, h = row % p.heads;
+    const uint at = t * p.inner + h * p.dim + j;
+    const float o = out[at];
+    float sum = simd_sum(o * o);
+    if (lane == 0) {
+        red[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = 0.0f;
+    for (uint g = 0; g < (p.dim + 31) / 32; ++g) {
+        sum += red[g];
+    }
+    const float rms = rsqrt(sum / float(p.dim) + p.eps);
+    const float zz = z[at];
+    const float gate = p.sigmoid_gate ? 1.0f / (1.0f + exp(-zz)) : zz / (1.0f + exp(-zz));
+    const float val = o * rms * norm_w[j] * gate;
+    out[at] = val;
+    out_h[at] = half(val);
+}
+
 // Qwen3.5's gated attention: the query projection gives each head's query
 // then its gate; the attention output is multiplied by the gate's sigmoid.
 struct GateParams {
