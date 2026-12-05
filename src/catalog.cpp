@@ -69,6 +69,9 @@ constexpr CatalogEntry kCatalog[] = {
          "ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
          10948032 + 27989660224 + 4897230240,
          "Qwen4 35B-A3B MoE, Q4_K_M in 3 shards (32.9 GB; about 21 GB in memory: a 32 GB Mac)", kQwen4Shards},
+        {"qwen4-35b-a3b-mtp", "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+         "ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/mtp-Qwen4-35B-A3B-Q8_0.gguf", 2006806176,
+         "Qwen4 35B-A3B's multi-token prediction head, Q8_0 (2.0 GB): --draft it for faster generation"},
 };
 
 }  // namespace
