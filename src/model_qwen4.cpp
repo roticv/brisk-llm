@@ -733,28 +733,27 @@ void Session::forward_ngram(std::size_t l, std::size_t n) {
     const std::uint64_t eos = static_cast<std::uint64_t>(c.ngram_eos);
     {
         const Timed timed(profile_.norm_rope);
-        pool_.run(n, [&](std::size_t t) {
+        // A task per (token, row): the rows are scattered over a table larger than the page
+        // cache, so most reads wait on the disk, and generation's one token has 16 of them.
+        pool_.run(n * c.ngram_heads, [&](std::size_t task) {
+            const std::size_t t = task / c.ngram_heads, h = task % c.ngram_heads;
+            const std::size_t g = h / per_gram + 2;  // the n-gram's order
             const std::size_t pos = position_ + t;
             std::uint64_t context[8];
             context[0] = static_cast<std::uint64_t>(history_[pos]);
             bool cut = false;
-            for (std::size_t s = 1; s < size; ++s) {
+            for (std::size_t s = 1; s < g; ++s) {
                 const bool missing = cut || pos < s || history_[pos - s] < 0;
                 cut = missing || static_cast<std::uint64_t>(history_[pos - s]) == eos;
                 context[s] = cut ? eos : static_cast<std::uint64_t>(history_[pos - s]);
             }
-            for (std::size_t g = 2; g <= size; ++g) {
-                std::uint64_t mixed = context[0] * c.ngram_multipliers[0];
-                for (std::size_t j = 1; j < g; ++j) {
-                    mixed ^= context[j] * c.ngram_multipliers[j];
-                }
-                for (std::size_t q = 0; q < per_gram; ++q) {
-                    const std::size_t h = (g - 2) * per_gram + q;
-                    const std::size_t row = static_cast<std::size_t>(mixed % c.ngram_vocab[h] + c.ngram_offsets[h]);
-                    dequantize_iq4_nl(reinterpret_cast<const BlockQ4_0*>(model_.ngram_row(row)),
-                                      ngram_emb_.data() + t * embd + h * dim, dim);
-                }
+            std::uint64_t mixed = context[0] * c.ngram_multipliers[0];
+            for (std::size_t j = 1; j < g; ++j) {
+                mixed ^= context[j] * c.ngram_multipliers[j];
             }
+            const std::size_t row = static_cast<std::size_t>(mixed % c.ngram_vocab[h] + c.ngram_offsets[h]);
+            dequantize_iq4_nl(reinterpret_cast<const BlockQ4_0*>(model_.ngram_row(row)),
+                              ngram_emb_.data() + t * embd + h * dim, dim);
         });
     }
     {
