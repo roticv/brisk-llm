@@ -48,6 +48,9 @@ struct GemvParams {
                         // matrices this many bytes apart; activation row t uses expert ids[t]
     uint token_block;   // matmul_k: tokens per item (0 or 1: one; else up to 8, dividing n), each
                         // weight row read once for all of them
+    uint split;         // matmul_k: nonzero, an item is a threadgroup whose 4 simdgroups take a
+                        // quarter of the columns each (few rows: the pairs alone would leave the
+                        // GPU mostly idle), their sums added in threadgroup memory
 };
 
 struct NormParams {
@@ -348,6 +351,8 @@ struct GdnStepParams {
     uint k_heads;       // value head h reads key head h % k_heads
     uint sigmoid_gate;  // the output gate is sigmoid(z) (Qwen4), else silu(z)
     uint snap_first;    // the states before tokens snap_first .. n - 1 go to snapshot slots 0 ..
+    uint prepared;      // gdn_scan: gdn_prep has normalised q and k and turned alpha and beta into the
+                        // gates (a batch); else the scan does it per step (a few tokens: one pass fewer)
 };
 
 kernel void gdn_step(device const float* conv [[buffer(0)]], device const float* z [[buffer(1)]],
@@ -424,11 +429,11 @@ kernel void gdn_step(device const float* conv [[buffer(0)]], device const float*
 // a value column j of a head's state evolves on its own (its update reads k,
 // q, v_j, the decay and beta, never another column), so one simdgroup owns
 // one column, four rows per lane in registers, and steps through the batch's
-// tokens with two simd sums per token. Only the output norm couples the
-// columns; it runs afterwards (gdn_norm). The state is value-major here:
-// S[j][i], column j contiguous. gdn_prep first normalises each token's q and
-// k in place (q also scaled) and turns alpha and beta into the decay and the
-// sigmoid of beta.
+// tokens with simd sums. For a few tokens it normalises q and k and computes
+// the gates itself; for a batch, gdn_prep does that first (a step of the scan
+// is a step of a sequential loop: 6% of a 497-token prompt when it did it
+// itself). Only the output norm couples the columns; it runs afterwards
+// (gdn_norm). The state is value-major here: S[j][i], column j contiguous.
 kernel void gdn_prep(device float* conv [[buffer(0)]], device float* alpha [[buffer(1)]],
                      device float* beta [[buffer(2)]], device const float* A [[buffer(3)]],
                      device const float* dt_bias [[buffer(4)]], constant GdnStepParams& p [[buffer(5)]],
@@ -460,10 +465,11 @@ kernel void gdn_prep(device float* conv [[buffer(0)]], device float* alpha [[buf
     beta[i] = 1.0f / (1.0f + exp(-beta[i]));
 }
 
-kernel void gdn_scan(device const float* conv [[buffer(0)]], device const float* decay [[buffer(1)]],
+kernel void gdn_scan(device const float* conv [[buffer(0)]], device const float* alpha [[buffer(1)]],
                      device const float* beta [[buffer(2)]], device float* state [[buffer(3)]],
                      device float* snap [[buffer(4)]], device float* out [[buffer(5)]],
-                     constant GdnStepParams& p [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                     constant GdnStepParams& p [[buffer(6)]], device const float* A [[buffer(7)]],
+                     device const float* dt_bias [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint item = tg * 4 + sg;  // (head, column)
     if (item >= p.heads * 128) {
@@ -472,12 +478,25 @@ kernel void gdn_scan(device const float* conv [[buffer(0)]], device const float*
     const uint h = item / 128, j = item % 128, kh = h % p.k_heads;
     device float4* col = (device float4*)(state + (ulong)item * 128);
     float4 s = col[lane];
+    const float a_h = A[h], dt_h = dt_bias[h];
     for (uint t = 0; t < p.n; ++t) {
+        // q and k L2-normalised (q also scaled) and the gates, here rather than in a
+        // pass of their own (each simdgroup holds its key head's q and k anyway).
         device const float* row = conv + (ulong)t * p.qkv_dim;
-        const float4 q = ((device const float4*)(row + kh * 128))[lane];
-        const float4 k = ((device const float4*)(row + p.k_off + kh * 128))[lane];
+        float4 q = ((device const float4*)(row + kh * 128))[lane];
+        float4 k = ((device const float4*)(row + p.k_off + kh * 128))[lane];
         const float v = row[p.v_off + h * 128 + j];
-        const float g = decay[t * p.heads + h], b = beta[t * p.heads + h];
+        float g, b;
+        if (p.prepared) {
+            g = alpha[t * p.heads + h];
+            b = beta[t * p.heads + h];
+        } else {
+            q *= p.q_scale * rsqrt(simd_sum(dot(q, q)) + p.eps);
+            k *= rsqrt(simd_sum(dot(k, k)) + p.eps);
+            const float a = alpha[t * p.heads + h] + dt_h;
+            g = exp((a > 20.0f ? a : log(1.0f + exp(a))) * a_h);
+            b = 1.0f / (1.0f + exp(-beta[t * p.heads + h]));
+        }
         if (t >= p.snap_first) {
             ((device float4*)(snap + ((ulong)(t - p.snap_first) * p.heads * 128 + item) * 128))[lane] = s;
         }
@@ -955,9 +974,11 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
     // An item is a row pair and a block of tb tokens (tb up to 8, dividing n): the
     // pair's weights are read once for all of the block's tokens.
     const uint tb = max(p.token_block, 1u), blocks_t = p.n / tb;
-    const uint item = tg * 4 + sg;
+    const bool split = p.split != 0;
+    const uint item = split ? tg : tg * 4 + sg;
+    const uint part_k = split ? sg : 0, parts_k = split ? 4 : 1;  // this simdgroup's share of the columns
     if (item >= (pairs0 + pairs1 + pairs2) * blocks_t) {
-        return;
+        return;  // (split: the whole threadgroup)
     }
     uint pair = item / blocks_t;
     const uint t0 = (item % blocks_t) * tb;
@@ -1008,7 +1029,7 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
         // sub-block scales/mins come from 16-bit words of the scale bytes.
         const uint ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
         const uint blocks = p.cols / 256;
-        for (uint ib = ix; ib < blocks; ib += 4) {
+        for (uint ib = ix + 4 * part_k; ib < blocks; ib += 4 * parts_k) {
             // Both rows' weights for this lane, read once.
             ushort wq1[2][4], wq2[2][4];
             ushort sc16[2][4];
@@ -1078,7 +1099,8 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
     // lanes (short rows), `parts` lanes per sub-block taking 8 / parts of its
     // float4s each; the dequantised sub-blocks serve every token of the block.
     const uint parts = subs >= 32 ? 1u : subs >= 16 ? 2u : subs >= 8 ? 4u : 8u, per = 8 / parts;
-    for (uint sub = lane / parts; sub < (format == 2 ? 0u : subs); sub += 32 / parts) {
+    for (uint sub = lane / parts + (32 / parts) * part_k; sub < (format == 2 ? 0u : subs);
+         sub += (32 / parts) * parts_k) {
         float4 va[8], vb[8];
         subblock_dequant(format, wrow0, sub, va);
         subblock_dequant(format, wrow1, sub, vb);
@@ -1098,11 +1120,29 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
             acc1[j] += s1.x + s1.y + s1.z + s1.w;
         }
     }
+    threadgroup float partial[4][2][8];  // split: each simdgroup's sums
+    if (split) {
+        for (uint j = 0; j < 8; ++j) {
+            const float a0 = simd_sum(acc0[j]), a1 = simd_sum(acc1[j]);
+            if (lane == 0) {
+                partial[sg][0][j] = a0;
+                partial[sg][1][j] = a1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg != 0) {
+            return;
+        }
+        for (uint j = 0; j < 8; ++j) {
+            acc0[j] = partial[0][0][j] + partial[1][0][j] + partial[2][0][j] + partial[3][0][j];
+            acc1[j] = partial[0][1][j] + partial[1][1][j] + partial[2][1][j] + partial[3][1][j];
+        }
+    }
     for (uint j = 0; j < 8; ++j) {
         if (j >= tb) {
             continue;
         }
-        const float a0 = simd_sum(acc0[j]), a1 = simd_sum(acc1[j]);
+        const float a0 = split ? acc0[j] : simd_sum(acc0[j]), a1 = split ? acc1[j] : simd_sum(acc1[j]);
         const uint t = t0 + j;
         if (lane == 0) {
             if (paired) {
@@ -1113,6 +1153,52 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
                     out[t * rows + row0 + 1] = epilogue(p.mode, a1, aux[t * rows + row0 + 1]);
                 }
             }
+        }
+    }
+}
+
+// The gemv for short rows (8 or 16 sub-blocks of 32: 256 or 512 columns, as
+// Qwen4's mixer up projections and expert down projections), one matrix,
+// formats as matmul_k: each lane takes one sub-block of one row, so a
+// simdgroup covers 32 / subs rows, and a row's lanes add their sums with
+// shuffles. (matmul_k gives a row pair a whole simdgroup, so at 256 columns
+// four lanes shared each sub-block, each dequantising all of it.) Token blocks
+// and per-row experts as in matmul_k.
+kernel void matmul_short(device const uchar* w [[buffer(0)]], device const float* x [[buffer(3)]],
+                         device float* out [[buffer(4)]], constant GemvParams& p [[buffer(7)]],
+                         device const float* aux [[buffer(8)]], device const uint* ids [[buffer(9)]],
+                         uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint rows = p.rows[0], format = p.formats[0];
+    const uint subs = p.cols / 32, per = 32 / subs;  // sub-blocks per row (8 or 16), rows per simdgroup
+    const uint tb = max(p.token_block, 1u), blocks_t = p.n / tb;
+    const uint item = tg * 4 + sg;
+    const uint groups = (rows + per - 1) / per;
+    if (item >= groups * blocks_t) {
+        return;
+    }
+    const uint t0 = (item % blocks_t) * tb;
+    const uint row = (item / blocks_t) * per + lane / subs, sub = lane % subs;
+    const bool valid = row < rows;
+    const ulong expert = p.expert_bytes != 0 ? (ulong)ids[t0] * p.expert_bytes : 0;  // experts: tb is 1
+    float4 v[8];
+    subblock_dequant(format, w + expert + (ulong)(valid ? row : 0) * subblock_row_bytes(format, p.cols), sub, v);
+    for (uint j = 0; j < 8; ++j) {
+        if (j >= tb) {
+            continue;
+        }
+        device const float4* xs = (device const float4*)(x + (t0 + j) * p.cols) + sub * 8;
+        float4 acc = 0.0f;
+        for (uint i = 0; i < 8; ++i) {
+            acc += v[i] * xs[i];
+        }
+        float sum = acc.x + acc.y + acc.z + acc.w;
+        for (uint offset = subs / 2; offset > 0; offset /= 2) {  // the row's lanes, a power of two
+            sum += simd_shuffle_xor(sum, offset);
+        }
+        if (sub == 0 && valid) {
+            const uint o = (t0 + j) * rows + row;
+            out[o] = epilogue(p.mode, sum, aux[o]);
         }
     }
 }
@@ -2008,13 +2094,18 @@ kernel void hc_combine(device float* h [[buffer(0)]], device const float* inject
 // the weighted expert outputs and the scaled shared expert into o.
 struct MoeParams {
     uint n, experts, used, dim;
-    uint tile;  // moe_group: rows per tile (the grouped tile's tokens)
+    uint tile;    // moe_group: rows per tile (the grouped tile's tokens)
+    uint direct;  // moe_route: also lay the assignments out in their own order (token t's k-th
+                  // at t * used + k: expert, weight, slot, input row), for the per-row gemv
+                  // of a few tokens, which needs neither moe_group's sort nor moe_gather
 };
 
 kernel void moe_route(device const float* logits [[buffer(0)]], device const float* x [[buffer(1)]],
                       device const float* shared_w [[buffer(2)]], device uint* choice [[buffer(3)]],
                       device float* weight [[buffer(4)]], device float* shared_scale [[buffer(5)]],
-                      constant MoeParams& p [[buffer(6)]], uint t [[threadgroup_position_in_grid]],
+                      constant MoeParams& p [[buffer(6)]], device uint* assign_expert [[buffer(7)]],
+                      device float* assign_weight [[buffer(8)]], device uint* slot [[buffer(9)]],
+                      device float* assign_x [[buffer(10)]], uint t [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float prob[1024];
@@ -2097,6 +2188,21 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device const flo
     dot = group_sum(dot, scratch, lane, sg);
     if (tid == 0) {
         shared_scale[t] = 1.0f / (1.0f + exp(-dot));
+    }
+    if (p.direct) {
+        threadgroup_barrier(mem_flags::mem_device);  // thread 0's choice and weight writes
+        if (tid < p.used) {
+            const uint a = t * p.used + tid;
+            assign_expert[a] = choice[a];
+            assign_weight[a] = weight[a];
+            slot[a] = a;
+        }
+        for (uint k = 0; k < p.used; ++k) {
+            device float* row = assign_x + (ulong)(t * p.used + k) * p.dim;
+            for (uint i = tid; i < p.dim; i += 256) {
+                row[i] = x[(ulong)t * p.dim + i];
+            }
+        }
     }
 }
 

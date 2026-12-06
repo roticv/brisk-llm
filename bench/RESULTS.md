@@ -60,6 +60,8 @@ brisk `c50f1d3` (medians of 3) against llama.cpp `230c2d5d` Metal (llama-bench, 
 
 Reading: prompt processing is level at 512 tokens and ahead at long context (attention past 2,048 positions masks rather than gathers in both). Generation is 11% behind without a draft and 13% behind at depth: the gap the roadmap's mixer-fusion and expert-grouping items address. With the prediction head brisk gains 30% on the code answer, llama.cpp a little more: its verification of four tokens costs less than brisk's (brisk's experts are still read per token: two tokens route to up to 16 experts), so it can afford three guesses where brisk is best at one.
 
+Faster one-token gemvs (2026-12-06, on top of `f3297ee`; brisk only, medians of 3, `caffeinate -dims`, Chrome using about half a core throughout): generation 20.8 to 22.7 tokens/s, at depth 4,872 17.4 to 19.5 (2 runs), the code answer with the head 27.0 to 29.3, the 497-token prompt 294.4 (unchanged within noise). From short-row gemvs (`matmul_short`: 256- and 512-column rows, a lane per row sub-block; the mixers' up and the experts' down projections), routing that writes the expert assignments directly for a few tokens (no sort or gather), the columns of few-row gemvs split over four simdgroups, and the mixers' down and inject in one dispatch. llama.cpp was not re-run: against its figures above, generation is 3% behind (was 11%) and 3% behind at depth (was 13%), the head 1% behind (was 9%).
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |

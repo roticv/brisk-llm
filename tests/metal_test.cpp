@@ -194,6 +194,12 @@ int main() {
             // size, the one-token path included.)
             ok &= check(f, 130, cols, 6, false, true);
         }
+        // Short rows (matmul_short): 8 and 16 sub-blocks, one token, a token block, rows not a
+        // multiple of the rows per simdgroup.
+        for (const std::size_t short_cols : {std::size_t{256}, std::size_t{512}}) {
+            ok &= check(f, 130, short_cols, 1, false);
+            ok &= check(f, 66, short_cols, 5, false);
+        }
         ok &= check(f, 16, cols, 100,
                     false);  // the gemv at a batch size the tile would normally take (Qwen3.5's 16-row projections)
         ok &= check(f, 128, cols, 70, true);

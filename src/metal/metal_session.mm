@@ -39,7 +39,14 @@ struct GemvParams {
     uint32_t interleave;
     uint32_t expert_bytes;
     uint32_t token_block;
+    uint32_t split;
 };
+// matmul_k splits a row pair's columns over a threadgroup's four simdgroups when the
+// dispatch has fewer items than this (a few rows: Qwen4's mixer projections, router,
+// alpha/beta; otherwise a handful of simdgroups would stream whole rows alone).
+constexpr std::size_t kSplitBelow = 512;
+// Threadgroups (128 threads) for `items` matmul_k items, split or not.
+std::size_t kquant_groups(std::size_t items) { return items < kSplitBelow ? items : (items + 3) / 4; }
 // matmul_k's tokens per item: a small batch (a speculative round's verification) in one,
 // so each weight row is read once for all of its tokens.
 uint32_t kquant_token_block(std::size_t n) { return n >= 2 && n <= 8 ? static_cast<uint32_t>(n) : 1u; }
@@ -79,7 +86,7 @@ constexpr std::size_t kSnapshotSteps = 8;
 struct GdnStepParams {
     uint32_t n, qkv_dim, inner, heads, dim, k_off, v_off;
     float eps, q_scale;
-    uint32_t k_heads, sigmoid_gate, snap_first;
+    uint32_t k_heads, sigmoid_gate, snap_first, prepared;
 };
 struct GateParams {
     uint32_t n, heads, head_dim;
@@ -92,7 +99,7 @@ struct HcParams {
     float eps, inv;
 };
 struct MoeParams {
-    uint32_t n, experts, used, dim, tile;
+    uint32_t n, experts, used, dim, tile, direct;
 };
 // Tokens per tile of the grouped expert multiply (the kernel takes 16 or 32;
 // on Qwen4's 497-token prompt the two were within 1%).
@@ -179,10 +186,10 @@ struct MetalSession::Impl {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> embed = nil, embed_q4k = nil, embed_q5k = nil, embed_q6k = nil, embed_q41 = nil,
-                                embed_q50 = nil, embed_q80 = nil, rms_norm = nil, matmul_kq = nil, ple_combine = nil,
-                                to_half = nil, softcap = nil, shortconv = nil, gdn_conv = nil, gdn_ring = nil,
-                                gdn_step = nil, gdn_prep = nil, gdn_scan = nil, gdn_norm = nil, split_qgate = nil,
-                                sigmoid_mul = nil, attention_by_kind[2] = {nil, nil},
+                                embed_q50 = nil, embed_q80 = nil, rms_norm = nil, matmul_kq = nil, matmul_short = nil,
+                                ple_combine = nil, to_half = nil, softcap = nil, shortconv = nil, gdn_conv = nil,
+                                gdn_ring = nil, gdn_step = nil, gdn_prep = nil, gdn_scan = nil, gdn_norm = nil,
+                                split_qgate = nil, sigmoid_mul = nil, attention_by_kind[2] = {nil, nil},
                                 attention_small_by_kind[2] = {nil, nil}, matmul = nil, matmul_tq2 = nil,
                                 matmul_q4k = nil, matmul_q6k = nil, matmul_q41 = nil, matmul_mm = nil,
                                 matmul_mm_tq2 = nil, matmul_mm_q4k = nil, matmul_mm_q5k = nil, matmul_mm_q6k = nil,
@@ -395,6 +402,7 @@ struct MetalSession::Impl {
         embed_q5k = specialised_pipeline(device, library, "embed_k", 3, 7);
         embed_q6k = specialised_pipeline(device, library, "embed_k", 3, 3);
         matmul_kq = pipeline("matmul_k");
+        matmul_short = pipeline("matmul_short");
         matmul_mm_q41 = tile_pipeline(device, library, 4);
         embed_q41 = specialised_pipeline(device, library, "embed_k", 3, 4);
         matmul_mm_q50 = tile_pipeline(device, library, 5);
@@ -1123,7 +1131,8 @@ struct MetalSession::Impl {
                            {fid, fid, fid},
                            (cols / 32) % 32 != 0 ? 1u : 0u,
                            0,
-                           tb};
+                           tb,
+                           rows * (n / tb) < kSplitBelow ? 1u : 0u};
         bytes(enc, p, 7);
         set(enc, in.f, 8);
         // Ternary and Q4_0: groups of (rows per simdgroup / 2) rows of both matrices, 2 simdgroups per threadgroup.
@@ -1132,7 +1141,7 @@ struct MetalSession::Impl {
         } else if (gate_w.format == WeightFormat::Q4_0) {
             groups(enc, ((rows + 1) / 2 * n + 1) / 2, 64);
         } else {
-            groups(enc, (rows * (n / tb) + 3) / 4, 128);
+            groups(enc, kquant_groups(rows * (n / tb)), 128);
         }
     }
 
@@ -1189,8 +1198,14 @@ struct MetalSession::Impl {
             return;
         }
         const bool ternary = format == WeightFormat::TQ2_0;
-        [enc setComputePipelineState:gemv_for(format)];
         const uint32_t tb = kquant_token_block(n);
+        if (targets.size() == 1 && short_rows(format, cols)) {
+            const Target& t = *targets.begin();
+            encode_short(*t.w, t.rows, cols, in.f, n, t.out.f, mode, aux != nil ? aux : t.out.f, aux_offset, tb, 0,
+                         nil);
+            return;
+        }
+        [enc setComputePipelineState:gemv_for(format)];
         GemvParams p{{0, 0, 0},
                      static_cast<uint32_t>(cols),
                      static_cast<uint32_t>(n),
@@ -1215,13 +1230,44 @@ struct MetalSession::Impl {
             set(enc, targets.begin()->out.f, 4 + i);
         }
         set(enc, in.f, 3);
+        p.split = !ternary && !q4 && pairs * (n / tb) < kSplitBelow ? 1u : 0u;
         bytes(enc, p, 7);
         [enc setBuffer:aux != nil ? aux : in.f offset:aux_offset atIndex:8];
         if (ternary || q4) {
             groups(enc, (pairs * n + 1) / 2, 64);
         } else {
-            groups(enc, (pairs * (n / tb) + 3) / 4, 128);
+            groups(enc, kquant_groups(pairs * (n / tb)), 128);
         }
+    }
+
+    // matmul_short's case: a K-quant or Q8_0 matrix with 8 or 16 sub-blocks per row.
+    static bool short_rows(WeightFormat f, std::size_t cols) {
+        return kquant_format_id(f) != 0 && (cols == 256 || cols == 512);
+    }
+    // One matrix's gemv on matmul_short: out (n x rows) = w x, the epilogue's operand
+    // aux (at aux_offset bytes); with expert_bytes, row t of x uses expert ids[t] (tb 1).
+    void encode_short(const Buf& w, std::size_t rows, std::size_t cols, id<MTLBuffer> x, std::size_t n,
+                      id<MTLBuffer> out, Mode mode, id<MTLBuffer> aux, std::size_t aux_offset, uint32_t tb,
+                      uint32_t expert_bytes, id<MTLBuffer> ids) {
+        const uint32_t fid = kquant_format_id(w.format);
+        const GemvParams p{{static_cast<uint32_t>(rows), 0, 0},
+                           static_cast<uint32_t>(cols),
+                           static_cast<uint32_t>(n),
+                           mode,
+                           0,
+                           {fid, fid, fid},
+                           0,
+                           expert_bytes,
+                           tb};
+        [enc setComputePipelineState:matmul_short];
+        set(enc, w, 0);
+        set(enc, x, 3);
+        set(enc, out, 4);
+        bytes(enc, p, 7);
+        [enc setBuffer:aux offset:aux_offset atIndex:8];
+        set(enc, ids != nil ? ids : out, 9);
+        const std::size_t per = 32 / (cols / 32);
+        groups(enc, ((rows + per - 1) / per * (n / tb) + 3) / 4, 128);
     }
 
     // ---- the forward pass ----
@@ -1295,17 +1341,21 @@ struct MetalSession::Impl {
                                1.0f / std::sqrt(static_cast<float>(dim)),
                                c.ssm_k_heads,
                                c.ssm_sigmoid_gate ? 1u : 0u,
-                               snap_from};
+                               snap_from,
+                               n > kSmallBatch ? 1u : 0u};
         if (dim == 128) {
-            // Columns in parallel: q/k normalised and the gates computed first, the scan, the gated norm.
-            [enc setComputePipelineState:gdn_prep];
-            set(enc, qkv_conv, 0);
-            set(enc, alpha_buf, 1);
-            set(enc, beta_buf, 2);
-            set(enc, g.ssm_a, 3);
-            set(enc, g.ssm_dt, 4);
-            bytes(enc, sp, 5);
-            groups(enc, (n * c.ssm_k_heads * 2 + (n * heads + 31) / 32 + 3) / 4, 128);
+            // Columns in parallel: for a batch q/k normalised and the gates computed first (a
+            // few tokens: in the scan), the scan, the gated norm.
+            if (sp.prepared != 0) {
+                [enc setComputePipelineState:gdn_prep];
+                set(enc, qkv_conv, 0);
+                set(enc, alpha_buf, 1);
+                set(enc, beta_buf, 2);
+                set(enc, g.ssm_a, 3);
+                set(enc, g.ssm_dt, 4);
+                bytes(enc, sp, 5);
+                groups(enc, (n * c.ssm_k_heads * 2 + (n * heads + 31) / 32 + 3) / 4, 128);
+            }
             [enc setComputePipelineState:gdn_scan];
             set(enc, qkv_conv, 0);
             set(enc, alpha_buf, 1);
@@ -1314,6 +1364,8 @@ struct MetalSession::Impl {
             set(enc, g.ssm_state_snap, 4);
             set(enc, attended, 5);
             bytes(enc, sp, 6);
+            set(enc, g.ssm_a, 7);
+            set(enc, g.ssm_dt, 8);
             groups(enc, heads * dim / 4, 128);
             [enc setComputePipelineState:gdn_norm];
             set(enc, attended, 0);
@@ -1597,10 +1649,16 @@ struct MetalSession::Impl {
         set(enc, hc_xn_h, 3);
         bytes(enc, hp, 4);
         groups(enc, n * streams, 256);
-        encode_matmul(enc, {Target{&m.down, rank, Act{hc_low, nil}}}, residual, xn, n);
-        if (m.inject.buffer != nil) {  // a few rows: the gemv
-            encode_matmul(enc, {Target{&m.inject, streams, Act{hc_inject, nil}}}, residual, xn, n, kStore, nil, 0,
-                          true);
+        if (m.inject.buffer != nil && !tiled(n)) {  // a few tokens: down and inject in one gemv dispatch
+            encode_matmul(enc,
+                          {Target{&m.down, rank, Act{hc_low, nil}}, Target{&m.inject, streams, Act{hc_inject, nil}}},
+                          residual, xn, n);
+        } else {
+            encode_matmul(enc, {Target{&m.down, rank, Act{hc_low, nil}}}, residual, xn, n);
+            if (m.inject.buffer != nil) {  // a few rows: the gemv
+                encode_matmul(enc, {Target{&m.inject, streams, Act{hc_inject, nil}}}, residual, xn, n, kStore, nil, 0,
+                              true);
+            }
         }
         hp.dim = static_cast<uint32_t>(rank);
         [enc setComputePipelineState:k4.hc_low];
@@ -1670,6 +1728,10 @@ struct MetalSession::Impl {
             }
             return;
         }
+        if (up == nullptr && short_rows(w.format, cols)) {
+            encode_short(w, rows, cols, in.f, n_assign, out.f, kStore, out.f, 0, 1, stride, moe_expert);
+            return;
+        }
         [enc setComputePipelineState:matmul_kq];
         set(enc, w, 0);
         set(enc, up != nullptr ? *up : w, 1);
@@ -1703,7 +1765,11 @@ struct MetalSession::Impl {
         const ModelConfig& c = model.config();
         const std::size_t embd = c.embedding_dim, n_assign = n * c.expert_used;
         const Act normed_a{normed, normed_h}, gate_a{gate, gate_h};
-        const MoeParams mp{static_cast<uint32_t>(n), c.expert_count, c.expert_used, c.embedding_dim, kExpertTile};
+        // A few tokens take the per-row gemv, which reads the assignments in their own order:
+        // moe_route lays them out directly, with no sort or gather.
+        const bool direct = !tiled(n);
+        const MoeParams mp{static_cast<uint32_t>(n), c.expert_count, c.expert_used,
+                           c.embedding_dim,          kExpertTile,    direct ? 1u : 0u};
         encode_matmul(enc, {Target{&g.router, c.expert_count, Act{router_out, nil}}}, embd, normed_a, n);
         [enc setComputePipelineState:k4.moe_route];
         set(enc, router_out, 0);
@@ -1713,25 +1779,31 @@ struct MetalSession::Impl {
         set(enc, moe_weight, 4);
         set(enc, moe_shared, 5);
         bytes(enc, mp, 6);
+        set(enc, moe_expert, 7);
+        set(enc, moe_aweight, 8);
+        set(enc, moe_slot, 9);
+        set(enc, moe_x, 10);
         groups(enc, n, 256);
-        [enc setComputePipelineState:k4.moe_group];
-        set(enc, moe_choice, 0);
-        set(enc, moe_weight, 1);
-        set(enc, moe_token, 2);
-        set(enc, moe_aweight, 3);
-        set(enc, moe_slot, 4);
-        set(enc, moe_expert, 5);
-        set(enc, moe_tiles, 6);
-        set(enc, moe_tile_count, 7);
-        bytes(enc, mp, 8);
-        groups(enc, 1, 256);
-        [enc setComputePipelineState:k4.moe_gather];
-        set(enc, normed, 0);
-        set(enc, moe_token, 1);
-        set(enc, moe_x, 2);
-        set(enc, moe_x_h, 3);
-        bytes(enc, mp, 4);
-        dispatch(n_assign * embd);
+        if (!direct) {
+            [enc setComputePipelineState:k4.moe_group];
+            set(enc, moe_choice, 0);
+            set(enc, moe_weight, 1);
+            set(enc, moe_token, 2);
+            set(enc, moe_aweight, 3);
+            set(enc, moe_slot, 4);
+            set(enc, moe_expert, 5);
+            set(enc, moe_tiles, 6);
+            set(enc, moe_tile_count, 7);
+            bytes(enc, mp, 8);
+            groups(enc, 1, 256);
+            [enc setComputePipelineState:k4.moe_gather];
+            set(enc, normed, 0);
+            set(enc, moe_token, 1);
+            set(enc, moe_x, 2);
+            set(enc, moe_x_h, 3);
+            bytes(enc, mp, 4);
+            dispatch(n_assign * embd);
+        }
         checkpoint("moe_route");
         encode_experts(g.gate_exps, g.gate_stride, &g.up_exps, g.up_stride, c.expert_ff, embd, Act{moe_x, moe_x_h}, n,
                        Act{moe_gate, moe_gate_h});
@@ -2343,7 +2415,7 @@ struct StandaloneMatmul {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> library = nil;
-    id<MTLComputePipelineState> gemv = nil, mm = nil;
+    id<MTLComputePipelineState> gemv = nil, mm = nil, short_rows = nil;
     uint32_t format = 0;  // the K-quant format id, when selected
 
     StandaloneMatmul() {
@@ -2407,6 +2479,11 @@ struct StandaloneMatmul {
         }
         format = id;
         mm = tile_pipeline(device, library, id);
+        short_rows = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"matmul_short"]
+                                                           error:&error];
+        if (short_rows == nil) {
+            fail("short-row gemv pipeline");
+        }
     }
 
     bool paired = false;
@@ -2424,6 +2501,28 @@ struct StandaloneMatmul {
             [enc setBuffer:half_in offset:0 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(rows / 64, (n + 63) / 64, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (format != 0 && !paired && (cols == 256 || cols == 512)) {
+            // Rows of 8 or 16 sub-blocks: the session takes matmul_short for them.
+            const uint32_t tb = kquant_token_block(n);
+            const GemvParams p{{static_cast<uint32_t>(rows), 0, 0},
+                               static_cast<uint32_t>(cols),
+                               static_cast<uint32_t>(n),
+                               kStore,
+                               0,
+                               {format, format, format},
+                               0,
+                               0,
+                               tb};
+            [enc setComputePipelineState:short_rows];
+            [enc setBuffer:w offset:0 atIndex:0];
+            [enc setBuffer:in offset:0 atIndex:3];
+            [enc setBuffer:out offset:0 atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:7];
+            [enc setBuffer:out offset:0 atIndex:8];
+            [enc setBuffer:out offset:0 atIndex:9];
+            const std::size_t per = 32 / (cols / 32);
+            [enc dispatchThreadgroups:MTLSizeMake(((rows + per - 1) / per * (n / tb) + 3) / 4, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
             [enc setComputePipelineState:gemv];
             for (NSUInteger i = 0; i < 3; ++i) {
@@ -2433,6 +2532,7 @@ struct StandaloneMatmul {
             [enc setBuffer:in offset:0 atIndex:3];
             // paired: gate and up are the same matrix, out = silu(w x) * (w x).
             const uint32_t tb = format == 0 ? 1u : kquant_token_block(n);  // the K-quant kernel's token blocks
+            const std::size_t items = (paired ? rows : (rows + 1) / 2) * (n / tb);
             const GemvParams p{{static_cast<uint32_t>(rows), 0, 0},
                                static_cast<uint32_t>(cols),
                                static_cast<uint32_t>(n),
@@ -2441,7 +2541,8 @@ struct StandaloneMatmul {
                                {format, format, format},
                                0,
                                0,
-                               tb};
+                               tb,
+                               format != 0 && items < kSplitBelow ? 1u : 0u};
             [enc setBytes:&p length:sizeof(p) atIndex:7];
             [enc setBuffer:in offset:0 atIndex:8];
             if (format == 0 && paired) {
@@ -2450,11 +2551,8 @@ struct StandaloneMatmul {
             } else if (format == 0) {  // Q4_0: groups of 4 rows, 2 simdgroups per threadgroup
                 [enc dispatchThreadgroups:MTLSizeMake(((rows + 3) / 4 * n + 1) / 2, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            } else if (paired) {  // K-quants: one item per row (of both matrices) and token block
-                [enc dispatchThreadgroups:MTLSizeMake((rows * (n / tb) + 3) / 4, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            } else {
-                [enc dispatchThreadgroups:MTLSizeMake(((rows + 1) / 2 * (n / tb) + 3) / 4, 1, 1)
+            } else {  // K-quants: an item per row pair (paired: per row of both matrices) and token block
+                [enc dispatchThreadgroups:MTLSizeMake(kquant_groups(items), 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         }
