@@ -1,0 +1,166 @@
+# brisk-llm
+
+A small LLM inference engine in C++20, built for two machines: a MacBook Air M4 (CPU and Metal GPU) and a Raspberry Pi 4. It runs Qwen3, Qwen3.5, Qwen2.5, Llama 3.x, Gemma 3, Gemma 4, Phi-4-mini, LFM2, SmolLM3 and BitNet b1.58 models from GGUF files and aims to match or beat llama.cpp on them. `ROADMAP.md` has the plan and where it stands; `bench/RESULTS.md` has the measurements.
+
+## What it does
+
+- Reads GGUF files directly (bounds-checked parser, fuzzed), using quantised weights in place from the memory map.
+- Weight formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K and the ternary TQ2_0. At load, matrices are repacked into the layout the machine's kernels want: four-row interleaved on CPUs with `i8mm`, and for ternary weights on CPUs without it a 16-row lookup-table layout (bitnet.cpp's method: per-token tables of pair sums read with `tbl`, no multiplier).
+- NEON kernels in three variants (baseline for the Cortex-A72, `dotprod`, `i8mm`/`smmla`), chosen at startup; batched prompt processing with banded, multi-token kernels for every format; a half-precision K/V cache; a thread pool that hands out work dynamically so efficiency cores help.
+- Metal backend (`--gpu`) for all of the above formats on Apple silicon: weights used in place from the memory map, K/V cache on the GPU, simdgroup-matrix kernels for prompts, one command buffer per batch; shaders compiled at startup, so no Metal toolchain is needed.
+- An OpenAI-compatible server (`brisk serve`), a memory preflight that refuses a model that would swap, and `brisk pull` for the verified model files.
+- Models: Qwen3 (0.6B, 1.7B), Qwen2.5 (1.5B) and the DeepSeek-R1-Distill-Qwen 1.5B, Llama 3.2 (1B, 3B), Mistral 7B v0.3, SmolLM2 1.7B, Gemma 3 (1B, stock Q4_K_M and pure Q4_0 files), Gemma 4 (E2B, E4B, 12B), Phi-4-mini, LFM2 (1.2B), SmolLM3 3B, Qwen3.5 0.8B and BitNet b1.58 2B4T — each checked against llama.cpp (tokenizer identical on the test corpus, perplexity, chat template) and pinned. Tokenizers: the Qwen, Llama 3, GPT-2/SmolLM and GPT-4o byte-level BPEs, the Llama/Mistral and Gemma 3 SentencePiece ones, Gemma 4's character BPE. `--chat` and the server apply each file's turn format.
+- Greedy and temperature/top-k/top-p sampling; speculative decoding with lookup (n-gram) or model drafting, exact with respect to greedy decoding.
+
+## Build
+
+Needs CMake 3.20+, Ninja and a C++20 compiler (Apple clang 17 and GCC 14 are used).
+
+```
+cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release
+```
+
+A sanitizer build for development: `cmake -B build -DBRISK_SANITIZE=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo`.
+
+## Run
+
+```
+build-release/brisk pull                      # lists the verified model files
+build-release/brisk pull qwen3-1.7b lfm2-1.2b # downloads them into models/ (resumable; needs curl)
+build-release/brisk info models/Qwen3-1.7B-Q4_0.gguf
+build-release/brisk info --memory models/Qwen3-1.7B-Q4_0.gguf 4096   # what a 4096-token session needs, CPU and GPU
+build-release/brisk generate models/Qwen3-1.7B-Q4_0.gguf --chat --no-think -p "Name three primary colours."
+build-release/brisk generate models/Qwen3-1.7B-Q4_0.gguf -f prompt.txt -n 200 -t 4 --draft lookup
+build-release/brisk generate models/Qwen3-1.7B-Q4_0.gguf -f prompt.txt -n 200 --gpu
+build-release/brisk perplexity models/Qwen3-1.7B-Q4_0.gguf -f text.txt
+build-release/brisk serve models/gemma-4-E2B-it-Q4_0.gguf --gpu --port 8080
+```
+
+### On a Raspberry Pi 4
+
+A release binary (static, runs on any 64-bit Arm Linux; `curl` is the only thing it needs, for `pull`):
+
+```
+sudo apt install curl
+curl -sL https://github.com/roticv/brisk-llm/releases/latest/download/brisk-linux-aarch64.tar.gz | tar xz --strip-components=1
+./brisk pull lfm2-1.2b                               # 0.7 GB; or qwen3-0.6b, gemma-3-1b, llama-3.2-1b
+./brisk serve models/LFM2-1.2B-Q4_0.gguf --host 0.0.0.0 --ctx 2048
+```
+
+Or from source (`sudo apt install cmake ninja-build g++`, then `cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build-release`; `-DBRISK_STATIC=ON` makes the same static binary). Releases also carry a macOS arm64 build with the Metal backend.
+
+Then point a chat front-end on another machine at `http://raspberrypi.local:8080/v1`. The 1B-2B files answer at 4-10 tokens/s (`bench/RESULTS.md` has every file); a 4 GB Pi holds the 1B-2B files comfortably and Gemma 4 E2B with `--ctx 1024`. Before loading, `generate`, `perplexity` and `serve` estimate what the session needs against the memory available and refuse with the breakdown and a fix (`--ctx`, a smaller file) when it would not fit, since a model that does not fit swaps rather than fails and a Pi swapping to its SD card is unusable (`BRISK_NO_MEMORY_CHECK=1` skips the check). The server pages the weights in and runs a warm-up token before it listens, so the first request does not wait for the SD card.
+
+### The server
+
+`brisk serve` is an OpenAI-compatible API over one model: `POST /v1/chat/completions` (streamed or not), `/v1/completions`, `/v1/models`, `/health`. Point a chat front-end (Open WebUI, LibreChat, an editor plugin) or the OpenAI SDKs at `http://127.0.0.1:8080/v1` with any API key. Each file's chat template is applied (rendered byte for byte as llama.cpp's Jinja engine renders it, checked in `tests/compare_chat.py` for plain, thinking and tool requests on every model); `tools` are rendered for Qwen, Llama 3 and Gemma 4 files (a 400 for templates without a tool format) and the model's calls come back as `tool_calls` with `finish_reason: "tool_calls"`, streamed as one delta at the end; `tool` messages and assistant `tool_calls` render for the next round; a `<think>` block (Qwen3, DeepSeek-R1) is returned as `reasoning_content` on the message and in the streamed deltas, with `content` holding only the answer, as llama-server and the DeepSeek API do (`"reasoning_format": "inline"` keeps it in `content`); `enable_thinking: false` (top level or in `chat_template_kwargs`) turns Qwen3's reasoning off, and `enable_thinking: true` turns Gemma 4's on (off in its template by default; its thought channel is returned the same way); `temperature`, `top_p`, `top_k`, `seed`, `stop` and `max_tokens` are honoured. The session is kept between requests, so a conversation's next turn evaluates only the new tokens (`-v` logs how many were reused); one request runs at a time and the others wait their turn in arrival order — `--queue <n>` (default 8) caps how many may wait, beyond which a request gets a 503 with `Retry-After`, and `/health` reports `busy`, `queued` and `queue_limit`. `--ctx` sets the context the session holds (default: the model's, capped at 8192), `--host 0.0.0.0` exposes it on the network, `--no-prefetch` skips the page-in at start and `--mlock` pins the weights. SIGINT or SIGTERM stops it cleanly: a streamed answer in flight gets its finish chunk and `[DONE]`, then the process exits.
+
+### The GPU
+
+`--gpu` runs the model on the Metal GPU (Apple silicon): every weight format brisk reads, so the common Q4_0 and Q4_K_M downloads run, and the BitNet TQ2_0 file. The weights are used in place from the memory-mapped file, the K/V cache (half precision on both backends, as in llama.cpp) lives on the GPU, and each batch of tokens is one command buffer. The shaders are embedded as source and compiled when the program starts, so no Metal toolchain is needed. `--warmup` evaluates the prompt once untimed first, as llama-bench does, for comparable numbers.
+
+### Diagnostics
+
+`brisk generate` prints a timing line to stderr. `BRISK_EVAL_CHUNK=1` makes `perplexity` score one token at a time (the generation kernels rather than the batched ones); `BRISK_PROFILE=1` adds a per-phase breakdown on the CPU, `BRISK_GPU_PROFILE=1` per kernel class on the GPU (each class timed in its own command buffer, so small ones read high), `BRISK_GPU_TIME=1` the GPU time of each batch; `BRISK_GPU_LAYERS=<n>` evaluates only the first n layers while `BRISK_GPU_DEBUG=1` prints each intermediate buffer's magnitude and non-finite count and the last token's residual, and `BRISK_CPU_DEBUG=1` prints the same residual after each layer on the CPU, so the two backends can be compared layer by layer. `BRISK_KERNELS=generic|neon|dotprod|i8mm` caps the kernel set in use. Model files go in `models/` (ignored by git); `brisk pull` fetches the ones brisk is checked against (`src/catalog.cpp`: a published GGUF per family), and the pure Q4_0 files used in some benchmarks are made with `llama-quantize --pure`.
+
+## Tests
+
+```
+ctest --test-dir build --output-on-failure         # unit tests (sanitizer build): parser, kernels, pool, tokenizer, drafter, Metal matmul
+python3 tests/check_perplexity.py [--gpu]         # perplexity against pinned values, for the model files present
+python3 tests/compare_tokenizer.py <model.gguf>   # token ids against llama.cpp
+python3 tests/compare_perplexity.py <model.gguf>  # perplexity against llama.cpp
+python3 tests/compare_chat.py                     # chat prompts against llama.cpp's Jinja engine, every model present
+python3 tests/server_test.py                      # the API end to end on Qwen3-0.6B
+```
+
+The GitHub Actions workflow (`.github/workflows/ci.yml`) runs the unit tests under the sanitizers on macOS and Linux ARM runners, replays the fuzz corpus, checks the pinned perplexity of a downloaded Qwen3-0.6B file and runs the server test on it. The Metal matmul test (every weight format, gemv and tile, against a float reference) and `check_perplexity.py --gpu` run on the macOS runner too. The GPU is checked against the CPU pins with a 2% tolerance: it keeps activations in float where the CPU quantises them to 8 bits, which is invisible on most models (0.1-0.3%) but worth 1.3% on Qwen2.5-1.5B, whose activation outliers the 8-bit path handles worse (there the GPU is also 1.1% below llama.cpp). After an intentional change to the numerics, re-pin with `python3 tests/check_perplexity.py --update` once `compare_perplexity.py` confirms agreement with llama.cpp. The kernel sets (`BRISK_KERNELS`) agree within about 0.5% in perplexity.
+
+The comparison scripts need `build/llama_ref`, built by `tests/ref/build.sh` against a llama.cpp checkout in `baselines/llama.cpp`. Perplexity is the authoritative check for quantised models: 8-bit activation rounding makes per-logit comparison chaotic (llama.cpp's own kernel variants disagree by up to 2 in a logit), while perplexity agrees within about 1% and float32 matches to four decimals.
+
+## Benchmarks
+
+```
+bench/run_brisk_bench.sh     # brisk: ~500-token prompt, 128 generated tokens, medians of 5
+bench/run_llama_bench.sh     # llama-bench with the same settings
+build-release/membw          # memory read bandwidth, the ceiling for generation
+build-release/kernel_bench   # the Q4_0 kernels in isolation
+build-release/kquant_bench   # the K-quant batched kernels per core
+build-release/ternary_lut_bench  # the ternary kernels: vmull chain against the lookup table
+build-release/metal_bench    # the Metal Q4_0 kernels: GFLOPS and weight bandwidth per shape
+bench/run_mac_sweep.sh       # every file, both backends, against llama-bench, as one table
+```
+
+Benchmarks on the Air are only meaningful with nothing else running; the fanless chassis throttles under sustained compute, so medians of several runs are reported.
+
+## Status
+
+Phases 0-6 of the roadmap are done on both machines (the CPU engine, the Metal backend, the model families), Phase 7's first two tiers (Phi-4-mini, LFM2 and the verified downloads), Phase 8 (the server) and most of Phase 9 (the Pi: memory preflight, half-precision cache, prefetch, `pull`, the lookup-table ternary kernel). Open: the hybrid-attention families and the tuning items the roadmap lists.
+
+Against llama.cpp on the same files (`bench/RESULTS.md`, Summary):
+
+- **Raspberry Pi 4:** prompt processing 1.2-1.7x llama.cpp on every file (Q4_0 files 1.6x, K-quant files 1.2-1.5x, BitNet 1.08x); generation level, within 2% on every file, both engines at the memory-bandwidth ceiling (measured unthrottled, with a heat sink, on 2026-11-04).
+- **M4 CPU (4 threads):** level on generation everywhere (bandwidth-bound); prompts 10-30% ahead on the K-quant files, level on Llama and Phi, 6-12% behind on the Q4_0 and LFM2 files. With all ten cores brisk's generation is 40% ahead because the pool uses the efficiency cores.
+- **M4 GPU:** generation within a few percent either way (ahead on the K-quant files and BitNet, 10% behind on Qwen3-0.6B); prompts 3-9% behind on the small models, level on the rest. The batched matmul runs at 85-90% of the GPU's measured matrix peak.
+
+## License
+
+MIT (`LICENSE`). The vendored cpp-httplib and nlohmann/json in `third_party/` are MIT as well.
+# brisk-llm roadmap
+
+## Goal
+
+An LLM inference engine in C++20 that is faster than llama.cpp on two machines:
+
+- MacBook Air M4 (AArch64, NEON, `dotprod`, `i8mm`, SME2, Metal GPU, fanless; 4 performance + 6 efficiency cores)
+- Raspberry Pi 4 Model B, 4 GB (Cortex-A72 x4, baseline NEON only, 4.3 GB/s memory bandwidth)
+
+Scope started narrow: two models, CPU first, one codebase for both machines. The CPU work (Phases 0-4) and the Metal backend (Phase 5) are done; Phase 6 widens the model set.
+
+| Model | Role | Baseline to beat |
+|---|---|---|
+| Qwen3-1.7B, 4-bit (Qwen3-0.6B for development) | Control: like-for-like comparison and correctness reference | llama.cpp |
+| BitNet b1.58 2B4T, ternary | Headline speed target | bitnet.cpp and llama.cpp |
+
+## What the baselines showed
+
+Full numbers are in `bench/RESULTS.md`. The findings that shape the plan:
+
+- **Generation is memory-bandwidth-bound on both machines.** llama.cpp reaches 81-87% of the ceiling (bandwidth divided by model bytes) on the M4's performance cores and 81-83% on the Pi. Faster kernels on the same 4-bit file can gain at most about 20%.
+- **The Pi's bandwidth is saturated by one core.** Threads do not help generation there; only reading fewer bytes per token does.
+- **The M4's efficiency cores add about 40% more bandwidth**, but llama.cpp gets slower when given all 10 cores. Using both core types well is the largest 4-bit gain on the Mac.
+- **Prompt processing is compute-bound on both machines**, so kernel quality still matters there. On the Mac, llama.cpp's Metal backend is 2.5-4x faster than its CPU path.
+
+So the plan reaches llama.cpp's level on 4-bit models first, then spends its effort on bytes per token rather than on kernel tuning.
+
+## Metrics
+
+Measured on both machines, for every phase:
+
+- Generation speed (tokens/s)
+- Prompt processing speed (tokens/s)
+- Time to first token
+- Load time and peak memory
+
+Rules: same model file, same prompt, same thread count as the baseline. On the Air, report sustained speed after thermal throttling, not just the first seconds. On the Pi, record `vcgencmd get_throttled` after each run.
+
+## Phase 0: Baselines and harness — done
+
+- llama.cpp built at the same commit on both machines; benchmark script and bandwidth tool written (`bench/`).
+- Results and ceilings recorded in `bench/RESULTS.md`.
+- bitnet.cpp is not built yet; it is only needed as the Phase 3 baseline.
+
+## Phase 1: Correct scalar engine — done
+
+- CMake project, ASan/UBSan builds, bounds-checked GGUF loader over mmap, Qwen tokenizer, float32 Qwen3 forward pass, sampler, `brisk` CLI.
+- Tokenizer matches llama.cpp on 2,060 test strings; greedy output matches token for token on eight prompts with logits within 0.04; float32 perplexity matches to four decimals.
+- Not done: cross-compilation to the Pi from the Mac. The Pi builds natively with its own GCC for now.
+
+## Phase 2: Reach llama.cpp on 4-bit models — done for Q4_0
+
+- Done: Q4_0, Q4_1, Q4_K and Q6_K weights with 8-bit activations; NEON kernels (baseline and `dotprod`) chosen at startup; thread pool with dynamic chunks; batched prompt processing; GGUF parser fuzzer (`tests/gguf_fuzz.cpp`); `brisk perplexity` and `tests/compare_perplexity.py` as the correctness check for quantised models (per-logit comparison is chaotic for 8-bit arithmetic, so perplexity is the yardstick: brisk matches llama.cpp within about 1%).
+- Pi results: generation at or slightly above llama.cpp on every file; prompt processing within 12% on the 0.6B and 5% on the 1.7B (`bench/RESULTS.md`).
+- Mac results (`bench/RESULTS.md`): with `i8mm` (smmla) batched kernels, a four-row interleaved Q4_0 layout repacked at load, and NEON attention, Qwen3-1.7B generation is 7% behind llama.cpp's CPU path at 4 threads and 21% ahead at 10 (80 vs 66, also ahead of Metal's 69); prompt processing is 30% behind at 4 threads and 16% behind at 10.
+- Done later (2026-10-09): the thread pool ends a dispatch when its tasks are done rather than when every worker reports in (the efficiency cores respond slowly, which made each dispatch cost 18-33 us at 10 threads), and Q/K/V and gate/up are single dispatches; 10-thread generation gained 5-10%.
+- Done later (2026-10-10): Q4_K and Q6_K got the four-row interleaved layo

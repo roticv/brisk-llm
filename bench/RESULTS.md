@@ -44,6 +44,22 @@ brisk `54370a9` (`bench/run_brisk_bench.sh`, medians of 3) against llama.cpp `23
 
 Reading: brisk generates 24% faster than llama.cpp's CPU path at 4 threads and leads by more at 10, where llama.cpp's run-to-run spread was wide and its rate fell below its own 4-thread figure; brisk at 10 threads reaches 85% of llama.cpp's Metal generation. Prompt processing is 26% behind at 4 threads and 7% at 10: each expert sees only the few batch tokens routed to it, so the grouped expert matmuls run in small tiles. The generation ceiling from 3.2 GB read per token is about 37 tokens/s.
 
+### Qwen4-35B-A3B Q4_K_M on the M4's GPU (2026-12-05)
+
+brisk `c50f1d3` (medians of 3) against llama.cpp `230c2d5d` Metal (llama-bench, means of 3), 20-45 s cool-downs, the whole run under `caffeinate -dims` (an earlier attempt without it, with apps open, gave runs of 5 tokens/s and a 1,024 s llama.cpp run: on this 32 GB machine the model needs the memory, and sleep stops the clock's subject but not the clock). The prediction head is ggml-org's `mtp-Qwen4-35B-A3B-Q8_0.gguf`; the code answer is the chat prompt "Write a Python function that checks whether a string is a palindrome, then rewrite it to ignore case and spaces.", reasoning off, 160 tokens. Raw: `bench/results/MacBook-Air-qwen4-gpu-c50f1d3.md`.
+
+| | brisk | llama.cpp |
+|---|---:|---:|
+| Prompt, 497 / 512 tokens | 296.5 | 300.1 ± 7.2 |
+| Generation, 128 tokens | 20.8 | 23.4 ± 0.1 |
+| Prompt, 4,872 / 4,096 tokens | 231.3 | 205.1 ± 25.4 |
+| Generation at depth 4,872 / 4,096 (64 tokens) | 17.4 | 20.1 ± 0.2 |
+| Code answer, no draft | 20.8 | |
+| Code answer, prediction head | 27.0 (1 guess a round, ~94% accepted) | 29.6 (`llama-speculative-simple`, 3 guesses a round, 57% accepted) |
+| Generation from "Once", prediction head | 23.4 | |
+
+Reading: prompt processing is level at 512 tokens and ahead at long context (attention past 2,048 positions masks rather than gathers in both). Generation is 11% behind without a draft and 13% behind at depth: the gap the roadmap's mixer-fusion and expert-grouping items address. With the prediction head brisk gains 30% on the code answer, llama.cpp a little more: its verification of four tokens costs less than brisk's (brisk's experts are still read per token: two tokens route to up to 16 experts), so it can afford three guesses where brisk is best at one.
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |
