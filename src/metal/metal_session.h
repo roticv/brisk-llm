@@ -61,5 +61,8 @@ double metal_matmul_q4_0_seconds(std::size_t rows, std::size_t cols, std::size_t
 // The same for any format the standalone matmul takes (Q4_0, Q4_1, Q4_K, Q6_K).
 double metal_matmul_seconds(WeightFormat format, std::size_t rows, std::size_t cols, std::size_t n, bool tiled,
                             int iterations);
+// The gemv's GPU seconds per multiply with its weights cold: `iterations` multiplies, each by
+// another copy of the matrix (copies over 1 GB), as a token's many distinct matrices are read.
+double metal_gemv_cold_seconds(WeightFormat format, std::size_t rows, std::size_t cols, std::size_t n, int iterations);
 
 }  // namespace brisk

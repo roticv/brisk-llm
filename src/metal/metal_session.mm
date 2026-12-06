@@ -2561,6 +2561,33 @@ struct StandaloneMatmul {
 
 }  // namespace
 
+double metal_gemv_cold_seconds(WeightFormat format, std::size_t rows, std::size_t cols, std::size_t n, int iterations) {
+    @autoreleasepool {
+        StandaloneMatmul m;
+        m.select(format);
+        const std::size_t bytes = rows * cols / block_elements(format) * block_bytes(format);
+        // Distinct copies over 1 GB, so every multiply reads its weights from memory, not the cache.
+        const std::size_t copies = std::max<std::size_t>(2, (std::size_t{1} << 30) / bytes);
+        std::vector<id<MTLBuffer>> ws;
+        for (std::size_t i = 0; i < copies; ++i) {
+            ws.push_back([m.device newBufferWithLength:bytes options:MTLResourceStorageModeShared]);
+            std::memset(ws.back().contents, 0x37, bytes);
+        }
+        id<MTLBuffer> in = [m.device newBufferWithLength:n * cols * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> half_in = [m.device newBufferWithLength:n * cols * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> out = [m.device newBufferWithLength:rows * n * 4 options:MTLResourceStorageModeShared];
+        std::memset(in.contents, 0, in.length);
+        id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        for (int i = 0; i < iterations; ++i) {
+            m.encode(enc, ws[static_cast<std::size_t>(i) % copies], in, half_in, out, rows, cols, n, false);
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        return (cb.GPUEndTime - cb.GPUStartTime) / iterations;
+    }
+}
 std::vector<float> metal_matmul(WeightFormat format, std::span<const std::byte> weights, std::size_t rows,
                                 std::size_t cols, std::span<const float> x, std::size_t n, bool tiled, bool paired) {
     @autoreleasepool {
