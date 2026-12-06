@@ -269,6 +269,7 @@ void test_kernels_match_dequantised_reference() {
                     std::memcpy(block + 64, &d, 2);
                     break;
                 case brisk::WeightFormat::TQ2_0x4:
+                case brisk::WeightFormat::TQ2_0x16:
                 case brisk::WeightFormat::Q4_Kx4:
                 case brisk::WeightFormat::Q6_Kx4:
                     break;

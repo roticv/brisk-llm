@@ -21,9 +21,13 @@ namespace brisk {
 
 namespace {
 
+// The embedded source is one literal past the 64K that C++ guarantees; clang takes it.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Woverlength-strings"
 const char* const kShaderSource =
 #include "metal_shaders.inc"
         ;
+#pragma clang diagnostic pop
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("metal: " + what); }
 
@@ -514,7 +518,6 @@ struct MetalSession::Impl {
         output_norm = floats(model.output_norm());
         {
             // LongRoPE (Phi): the long-context factors past the original context, else the short ones.
-            const ModelConfig& c = model.config();
             const bool long_ctx = !c.rope_factors_long.empty() && c.rope_original_context != 0 &&
                                   max_context > c.rope_original_context;
             const std::vector<float>& factors = long_ctx ? c.rope_factors_long : c.rope_factors;
@@ -739,14 +742,14 @@ struct MetalSession::Impl {
     }
 
     Mixer mixer(const Model::Layer::HcMixer& m, const std::string& name) {
-        Mixer x;
-        x.norm = floats(m.norm);
-        x.down = readable(m.down, name + "down");
+        Mixer mx;
+        mx.norm = floats(m.norm);
+        mx.down = readable(m.down, name + "down");
         if (m.inject.rows != 0) {
-            x.inject = readable(m.inject, name + "inject");
+            mx.inject = readable(m.inject, name + "inject");
         }
-        x.up = readable(m.up, name + "up");
-        return x;
+        mx.up = readable(m.up, name + "up");
+        return mx;
     }
 
     void map_qwen4() {
@@ -1046,8 +1049,8 @@ struct MetalSession::Impl {
 
     // In a batch the norm writes the half copy the tiled matmuls read; with
     // `force_float` it writes the float rows instead (for a gemv that reads them).
-    void encode_norm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> in, const Buf& w, Act out, std::size_t rows,
-                     std::size_t dim, NSUInteger in_offset = 0, NSUInteger out_offset = 0, bool force_float = false) {
+    void encode_norm(id<MTLBuffer> in, const Buf& w, Act out, std::size_t rows, std::size_t dim,
+                     NSUInteger in_offset = 0, NSUInteger out_offset = 0, bool force_float = false) {
         [enc setComputePipelineState:rms_norm];
         [enc setBuffer:in offset:in_offset atIndex:0];
         set(enc, w, 1);
@@ -1069,9 +1072,9 @@ struct MetalSession::Impl {
     // residual += rms_norm(in) * w (Gemma's post-norms), and when `next` is
     // given, out = rms_norm(residual) * next in the same pass (the following
     // pre-norm).
-    void encode_norm_add(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> in, const Buf& w, id<MTLBuffer> residual,
-                         std::size_t rows, std::size_t dim, const Buf* next = nullptr, Act out = Act{nil, nil},
-                         float out_scale = 1.0f, id<MTLBuffer> residual_h = nil) {
+    void encode_norm_add(id<MTLBuffer> in, const Buf& w, id<MTLBuffer> residual, std::size_t rows, std::size_t dim,
+                         const Buf* next = nullptr, Act out = Act{nil, nil}, float out_scale = 1.0f,
+                         id<MTLBuffer> residual_h = nil) {
         [enc setComputePipelineState:rms_norm];
         set(enc, in, 0);
         set(enc, w, 1);
@@ -1105,11 +1108,11 @@ struct MetalSession::Impl {
     // gate and up projections with the activation applied: out = f(gate) * up.
     // The gemv pairs the rows in one dispatch; the tiled path runs gate, then
     // up with the epilogue reading it.
-    void encode_gated(id<MTLComputeCommandEncoder> enc, const Buf& gate_w, const Buf& up_w, std::size_t rows,
-                      std::size_t cols, Act in, std::size_t n, Mode mode, Act out) {
+    void encode_gated(const Buf& gate_w, const Buf& up_w, std::size_t rows, std::size_t cols, Act in, std::size_t n,
+                      Mode mode, Act out) {
         if (tiled(n) || gate_w.format != up_w.format) {
-            encode_matmul(enc, {Target{&gate_w, rows, Act{out.f, nil}}}, cols, in, n);
-            encode_matmul(enc, {Target{&up_w, rows, out}}, cols, in, n, mode, out.f);
+            encode_matmul({Target{&gate_w, rows, Act{out.f, nil}}}, cols, in, n);
+            encode_matmul({Target{&up_w, rows, out}}, cols, in, n, mode, out.f);
             return;
         }
         const bool ternary = gate_w.format == WeightFormat::TQ2_0;
@@ -1165,8 +1168,8 @@ struct MetalSession::Impl {
     }
 
     // `aux` is the epilogue's second operand (a residual or a gate), read at `aux_offset` bytes.
-    void encode_matmul(id<MTLComputeCommandEncoder> enc, std::initializer_list<Target> targets, std::size_t cols,
-                       Act in, std::size_t n, Mode mode = kStore, id<MTLBuffer> aux = nil, std::size_t aux_offset = 0,
+    void encode_matmul(std::initializer_list<Target> targets, std::size_t cols, Act in, std::size_t n,
+                       Mode mode = kStore, id<MTLBuffer> aux = nil, std::size_t aux_offset = 0,
                        bool force_gemv = false) {
         if (tiled(n) && !force_gemv) {
             for (const Target& t : targets) {
@@ -1175,7 +1178,8 @@ struct MetalSession::Impl {
                 set(enc, in.h, 1);
                 set(enc, t.out.f, 2);
                 const MatmulParams p{static_cast<uint32_t>(t.rows), static_cast<uint32_t>(cols),
-                                     static_cast<uint32_t>(n), mode, t.out.h != nil ? 1u : 0u};
+                                     static_cast<uint32_t>(n),      mode,
+                                     t.out.h != nil ? 1u : 0u,      0};
                 bytes(enc, p, 3);
                 [enc setBuffer:aux != nil ? aux : t.out.f offset:aux_offset atIndex:4];
                 set(enc, t.out.h != nil ? t.out.h : in.h, 5);
@@ -1193,7 +1197,7 @@ struct MetalSession::Impl {
         }
         if (mixed) {
             for (const Target& t : targets) {
-                encode_matmul(enc, {t}, cols, in, n, mode, aux, aux_offset);
+                encode_matmul({t}, cols, in, n, mode, aux, aux_offset);
             }
             return;
         }
@@ -1214,7 +1218,8 @@ struct MetalSession::Impl {
                      {0, 0, 0},
                      (cols / 32) % 32 != 0 ? 1u : 0u,
                      0,
-                     tb};
+                     tb,
+                     0};
         const bool q4 = format == WeightFormat::Q4_0;
         std::size_t pairs = 0, i = 0;  // row groups: kTernaryRows for TQ2_0, 4 for Q4_0, pairs for the K-quants
         for (const Target& t : targets) {
@@ -1246,7 +1251,7 @@ struct MetalSession::Impl {
     }
     // One matrix's gemv on matmul_short: out (n x rows) = w x, the epilogue's operand
     // aux (at aux_offset bytes); with expert_bytes, row t of x uses expert ids[t] (tb 1).
-    void encode_short(const Buf& w, std::size_t rows, std::size_t cols, id<MTLBuffer> x, std::size_t n,
+    void encode_short(const Buf& w, std::size_t rows, std::size_t cols, id<MTLBuffer> in, std::size_t n,
                       id<MTLBuffer> out, Mode mode, id<MTLBuffer> aux, std::size_t aux_offset, uint32_t tb,
                       uint32_t expert_bytes, id<MTLBuffer> ids) {
         const uint32_t fid = kquant_format_id(w.format);
@@ -1258,10 +1263,11 @@ struct MetalSession::Impl {
                            {fid, fid, fid},
                            0,
                            expert_bytes,
-                           tb};
+                           tb,
+                           0};
         [enc setComputePipelineState:matmul_short];
         set(enc, w, 0);
-        set(enc, x, 3);
+        set(enc, in, 3);
         set(enc, out, 4);
         bytes(enc, p, 7);
         [enc setBuffer:aux offset:aux_offset atIndex:8];
@@ -1306,11 +1312,10 @@ struct MetalSession::Impl {
         const std::size_t heads = c.ssm_v_heads, dim = c.ssm_state;
         const Act normed_a{normed, normed_h};
         encode_matmul(
-                enc,
                 {Target{&g.ssm_qkv, qkv_dim, Act{qkv_buf, nil}}, Target{&g.ssm_gate, c.ssm_inner, Act{z_buf, nil}}},
                 embd, normed_a, n);
         encode_matmul(
-                enc, {Target{&g.ssm_alpha, heads, Act{alpha_buf, nil}}, Target{&g.ssm_beta, heads, Act{beta_buf, nil}}},
+                {Target{&g.ssm_alpha, heads, Act{alpha_buf, nil}}, Target{&g.ssm_beta, heads, Act{beta_buf, nil}}},
                 embd, normed_a, n, kStore, nil, 0, true);  // 16 rows: no tile
         checkpoint("matmul");
         const uint32_t snap_from = static_cast<uint32_t>(n - std::min(n, kSnapshotSteps));
@@ -1419,7 +1424,7 @@ struct MetalSession::Impl {
                            c.rms_epsilon,
                            c.rope_base,
                            1.0f / std::sqrt(static_cast<float>(dim))};
-        encode_matmul(enc, {Target{&g.index_k, dim, Act{idx_k, nil}}}, c.embedding_dim, normed_a, n);
+        encode_matmul({Target{&g.index_k, dim, Act{idx_k, nil}}}, c.embedding_dim, normed_a, n);
         [enc setComputePipelineState:k4.qsa_store];
         set(enc, idx_k, 0);
         set(enc, g.index_raw, 1);
@@ -1437,7 +1442,7 @@ struct MetalSession::Impl {
         if (end_block <= budget) {
             return 0;  // no token of the batch sees more complete blocks than the budget
         }
-        encode_matmul(enc, {Target{&g.index_q, std::size_t{c.indexer_heads} * dim, Act{idx_q, nil}}}, c.embedding_dim,
+        encode_matmul({Target{&g.index_q, std::size_t{c.indexer_heads} * dim, Act{idx_q, nil}}}, c.embedding_dim,
                       normed_a, n);
         [enc setComputePipelineState:k4.qsa_select];
         set(enc, idx_q, 0);
@@ -1470,8 +1475,7 @@ struct MetalSession::Impl {
         const auto [block_tokens_l, batched_head_blocks, batched_heads] = batched_shape(l);
         if (c.attention_gate) {
             // Qwen3.5: the query projection's rows alternate a head's query and its gate.
-            encode_matmul(enc,
-                          {Target{&g.q, 2 * qdim, Act{qgate, nil}}, Target{&g.k, kvdim, k_a}, Target{&g.v, kvdim, v_a}},
+            encode_matmul({Target{&g.q, 2 * qdim, Act{qgate, nil}}, Target{&g.k, kvdim, k_a}, Target{&g.v, kvdim, v_a}},
                           embd, normed_a, n);
             const GateParams gp{static_cast<uint32_t>(n), c.head_count, static_cast<uint32_t>(head_dim)};
             [enc setComputePipelineState:split_qgate];
@@ -1481,10 +1485,10 @@ struct MetalSession::Impl {
             bytes(enc, gp, 3);
             [enc dispatchThreads:MTLSizeMake(n * qdim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (g.own_kv) {
-            encode_matmul(enc, {Target{&g.q, qdim, q_a}, Target{&g.k, kvdim, k_a}, Target{&g.v, kvdim, v_a}}, embd,
-                          normed_a, n);
+            encode_matmul({Target{&g.q, qdim, q_a}, Target{&g.k, kvdim, k_a}, Target{&g.v, kvdim, v_a}}, embd, normed_a,
+                          n);
         } else {
-            encode_matmul(enc, {Target{&g.q, qdim, q_a}}, embd, normed_a, n);
+            encode_matmul({Target{&g.q, qdim, q_a}}, embd, normed_a, n);
         }
         checkpoint("matmul");
 
@@ -1575,9 +1579,9 @@ struct MetalSession::Impl {
             const std::size_t per_block = kv_head_count * head_blocks;
             const std::size_t chunk_tokens = std::max<std::size_t>(1, kAttentionGroups / per_block) * block_tokens_l;
             for (std::size_t t0 = 0; t0 < n; t0 += chunk_tokens) {
-                const std::size_t tokens = std::min(chunk_tokens, n - t0);
+                const std::size_t chunk_n = std::min(chunk_tokens, n - t0);
                 AttentionParams cp = ap;
-                cp.n = static_cast<uint32_t>(tokens);
+                cp.n = static_cast<uint32_t>(chunk_n);
                 cp.position0 = static_cast<uint32_t>(position + t0);
                 [enc setComputePipelineState:attention_by_kind[kind]];
                 [enc setBuffer:q offset:t0 * qdim * 4 atIndex:0];
@@ -1592,7 +1596,7 @@ struct MetalSession::Impl {
                 } else {
                     set(enc, scores, 7);
                 }
-                groups(enc, ((tokens + block_tokens_l - 1) / block_tokens_l) * per_block, 128);
+                groups(enc, ((chunk_n + block_tokens_l - 1) / block_tokens_l) * per_block, 128);
             }
         }
         if (small) {
@@ -1606,7 +1610,7 @@ struct MetalSession::Impl {
         checkpoint("attention");
 
         if (bitnet) {
-            encode_norm(enc, attended, g.attn_sub_norm, attended_a, n, qdim);
+            encode_norm(attended, g.attn_sub_norm, attended_a, n, qdim);
         }
         if (c.attention_gate) {
             const uint32_t count = static_cast<uint32_t>(n * qdim);
@@ -1650,14 +1654,12 @@ struct MetalSession::Impl {
         bytes(enc, hp, 4);
         groups(enc, n * streams, 256);
         if (m.inject.buffer != nil && !tiled(n)) {  // a few tokens: down and inject in one gemv dispatch
-            encode_matmul(enc,
-                          {Target{&m.down, rank, Act{hc_low, nil}}, Target{&m.inject, streams, Act{hc_inject, nil}}},
+            encode_matmul({Target{&m.down, rank, Act{hc_low, nil}}, Target{&m.inject, streams, Act{hc_inject, nil}}},
                           residual, xn, n);
         } else {
-            encode_matmul(enc, {Target{&m.down, rank, Act{hc_low, nil}}}, residual, xn, n);
+            encode_matmul({Target{&m.down, rank, Act{hc_low, nil}}}, residual, xn, n);
             if (m.inject.buffer != nil) {  // a few rows: the gemv
-                encode_matmul(enc, {Target{&m.inject, streams, Act{hc_inject, nil}}}, residual, xn, n, kStore, nil, 0,
-                              true);
+                encode_matmul({Target{&m.inject, streams, Act{hc_inject, nil}}}, residual, xn, n, kStore, nil, 0, true);
             }
         }
         hp.dim = static_cast<uint32_t>(rank);
@@ -1666,7 +1668,7 @@ struct MetalSession::Impl {
         set(enc, hc_low_h, 1);
         bytes(enc, hp, 2);
         dispatch(n * rank);
-        encode_matmul(enc, {Target{&m.up, residual, Act{hc_gate, nil}}}, rank, Act{hc_low, hc_low_h}, n);
+        encode_matmul({Target{&m.up, residual, Act{hc_gate, nil}}}, rank, Act{hc_low, hc_low_h}, n);
         hp = hc_params(last_only ? 1 : n);
         hp.first = last_only ? static_cast<uint32_t>(n - 1) : 0;
         [enc setComputePipelineState:k4.hc_merge];
@@ -1751,7 +1753,9 @@ struct MetalSession::Impl {
                            up != nullptr ? 1u : 0u,
                            {fid, fid, fid},
                            0,
-                           stride};
+                           stride,
+                           0,
+                           0};
         bytes(enc, p, 7);
         set(enc, in.f, 8);
         set(enc, moe_expert, 9);
@@ -1770,7 +1774,7 @@ struct MetalSession::Impl {
         const bool direct = !tiled(n);
         const MoeParams mp{static_cast<uint32_t>(n), c.expert_count, c.expert_used,
                            c.embedding_dim,          kExpertTile,    direct ? 1u : 0u};
-        encode_matmul(enc, {Target{&g.router, c.expert_count, Act{router_out, nil}}}, embd, normed_a, n);
+        encode_matmul({Target{&g.router, c.expert_count, Act{router_out, nil}}}, embd, normed_a, n);
         [enc setComputePipelineState:k4.moe_route];
         set(enc, router_out, 0);
         set(enc, normed, 1);
@@ -1810,8 +1814,8 @@ struct MetalSession::Impl {
         encode_experts(g.down_exps, g.down_stride, nullptr, 0, embd, c.expert_ff, Act{moe_gate, moe_gate_h}, n,
                        Act{moe_out, nil});
         checkpoint("moe_experts");
-        encode_gated(enc, g.gate, g.up, c.shared_ff, embd, normed_a, n, kSiluMul, gate_a);
-        encode_matmul(enc, {Target{&g.down, embd, Act{proj, nil}}}, c.shared_ff, gate_a, n);
+        encode_gated(g.gate, g.up, c.shared_ff, embd, normed_a, n, kSiluMul, gate_a);
+        encode_matmul({Target{&g.down, embd, Act{proj, nil}}}, c.shared_ff, gate_a, n);
         [enc setComputePipelineState:k4.moe_combine];
         set(enc, proj, 0);
         set(enc, moe_shared, 1);
@@ -1851,8 +1855,8 @@ struct MetalSession::Impl {
                 for (std::size_t j = 1; j < g; ++j) {
                     mixed ^= context[j] * c.ngram_multipliers[j];
                 }
-                for (std::size_t q = 0; q < per_gram; ++q) {
-                    const std::size_t h = (g - 2) * per_gram + q;
+                for (std::size_t slot = 0; slot < per_gram; ++slot) {
+                    const std::size_t h = (g - 2) * per_gram + slot;
                     if (h != head) {
                         continue;
                     }
@@ -1889,7 +1893,6 @@ struct MetalSession::Impl {
         const ModelConfig& c = model.config();
         const std::size_t embd = c.embedding_dim, residual = c.residual_dim(), streams = c.hc_count;
         encode_matmul(
-                enc,
                 {Target{&g.ngram_key, residual, Act{ng_key, nil}}, Target{&g.ngram_value, embd, Act{ng_value, nil}}},
                 embd, Act{ng_emb, ng_emb_h}, n);
         HcParams hp = hc_params(n);
@@ -1940,10 +1943,10 @@ struct MetalSession::Impl {
         checkpoint("mixer");
         if (g.ssm_state != nil) {
             encode_deltanet(l, n);
-            encode_matmul(enc, {Target{&g.ssm_out, embd, Act{proj, nil}}}, c.ssm_inner, Act{attended, attended_h}, n);
+            encode_matmul({Target{&g.ssm_out, embd, Act{proj, nil}}}, c.ssm_inner, Act{attended, attended_h}, n);
         } else {
             encode_attention(l, n);
-            encode_matmul(enc, {Target{&g.o, embd, Act{proj, nil}}}, std::size_t{c.head_count} * c.head_dim,
+            encode_matmul({Target{&g.o, embd, Act{proj, nil}}}, std::size_t{c.head_count} * c.head_dim,
                           Act{attended, attended_h}, n);
         }
         checkpoint("matmul_o");
@@ -2010,7 +2013,7 @@ struct MetalSession::Impl {
                     bytes(enc, count, 2);
                     [enc dispatchThreads:MTLSizeMake(n * embd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
-                encode_matmul(enc, {Target{&ple_model_proj, all, Act{ple_proj_out, nil}}}, embd, Act{x, x_h}, n);
+                encode_matmul({Target{&ple_model_proj, all, Act{ple_proj_out, nil}}}, embd, Act{x, x_h}, n);
                 {
                     // x = proj / sqrt(embd), then rms_norm per 256-slice with ple_proj_norm, in place.
                     [enc setComputePipelineState:rms_norm];
@@ -2063,7 +2066,7 @@ struct MetalSession::Impl {
                 set(enc, head_x_h, 5);
                 bytes(enc, hc_params(n), 6);
                 groups(enc, n * c.hc_count, 256);
-                encode_matmul(enc, {Target{&eh_proj, embd, Act{hidden, nil}}}, 2 * embd, Act{head_x, head_x_h},
+                encode_matmul({Target{&eh_proj, embd, Act{hidden, nil}}}, 2 * embd, Act{head_x, head_x_h},
                               n * c.hc_count);
             } else if (c.architecture == Architecture::Qwen4) {
                 [enc setComputePipelineState:k4.hc_spread];
@@ -2085,25 +2088,25 @@ struct MetalSession::Impl {
                     const std::size_t ff_l = c.ff_dim_of(l);
                     // The 16-row alpha/beta projections take the gemv, which reads the float norm; the
                     // tiled projections read its half copy, so in a batch both are written.
-                    encode_norm(enc, x, g.attn_norm, normed_a, n, embd);
+                    encode_norm(x, g.attn_norm, normed_a, n, embd);
                     if (tiled(n)) {
-                        encode_norm(enc, x, g.attn_norm, normed_a, n, embd, 0, 0, true);
+                        encode_norm(x, g.attn_norm, normed_a, n, embd, 0, 0, true);
                     }
                     encode_deltanet(l, n);
-                    encode_matmul(enc, {Target{&g.ssm_out, embd, x_a}}, c.ssm_inner, attended_a, n, kResidual, x);
-                    encode_norm(enc, x, g.ffn_norm, normed_a, n, embd);
+                    encode_matmul({Target{&g.ssm_out, embd, x_a}}, c.ssm_inner, attended_a, n, kResidual, x);
+                    encode_norm(x, g.ffn_norm, normed_a, n, embd);
                     checkpoint("matmul_o");
-                    encode_gated(enc, g.gate, g.up, ff_l, embd, normed_a, n, kSiluMul, gate_a);
+                    encode_gated(g.gate, g.up, ff_l, embd, normed_a, n, kSiluMul, gate_a);
                     checkpoint("matmul_gateup");
-                    encode_matmul(enc, {Target{&g.down, embd, x_a}}, ff_l, gate_a, n, kResidual, x);
+                    encode_matmul({Target{&g.down, embd, x_a}}, ff_l, gate_a, n, kResidual, x);
                     checkpoint("matmul_down");
                     continue;
                 }
                 if (g.conv_in.buffer != nil) {
                     // LFM2 short-convolution layer: norm, in_proj, the conv, out_proj into the residual.
                     const std::size_t ff_l = c.ff_dim_of(l);
-                    encode_norm(enc, x, g.attn_norm, normed_a, n, embd);
-                    encode_matmul(enc, {Target{&g.conv_in, 3 * embd, Act{conv_buf, nil}}}, embd, normed_a, n);
+                    encode_norm(x, g.attn_norm, normed_a, n, embd);
+                    encode_matmul({Target{&g.conv_in, 3 * embd, Act{conv_buf, nil}}}, embd, normed_a, n);
                     [enc setComputePipelineState:shortconv];
                     set(enc, conv_buf, 0);
                     set(enc, g.conv_w, 1);
@@ -2115,12 +2118,12 @@ struct MetalSession::Impl {
                     bytes(enc, cp, 5);
                     [enc dispatchThreads:MTLSizeMake(n * embd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     checkpoint("attention");
-                    encode_matmul(enc, {Target{&g.conv_out, embd, x_a}}, embd, attended_a, n, kResidual, x);
-                    encode_norm(enc, x, g.ffn_norm, normed_a, n, embd);
+                    encode_matmul({Target{&g.conv_out, embd, x_a}}, embd, attended_a, n, kResidual, x);
+                    encode_norm(x, g.ffn_norm, normed_a, n, embd);
                     checkpoint("matmul_o");
-                    encode_gated(enc, g.gate, g.up, ff_l, embd, normed_a, n, kSiluMul, gate_a);
+                    encode_gated(g.gate, g.up, ff_l, embd, normed_a, n, kSiluMul, gate_a);
                     checkpoint("matmul_gateup");
-                    encode_matmul(enc, {Target{&g.down, embd, x_a}}, ff_l, gate_a, n, kResidual, x);
+                    encode_matmul({Target{&g.down, embd, x_a}}, ff_l, gate_a, n, kResidual, x);
                     checkpoint("matmul_down");
                     continue;
                 }
@@ -2128,7 +2131,7 @@ struct MetalSession::Impl {
                 const std::size_t ff = c.ff_dim_of(l);
 
                 if (!next_prenormed) {
-                    encode_norm(enc, x, g.attn_norm, normed_a, n, embd);
+                    encode_norm(x, g.attn_norm, normed_a, n, embd);
                 }
                 next_prenormed = false;
                 checkpoint("norm");
@@ -2136,52 +2139,52 @@ struct MetalSession::Impl {
                 checkpoint("norm");
                 if (g.attn_post_norm.buffer != nil) {
                     // Gemma: x += post_norm(o(attended)), then the FFN's pre-norm in the same pass.
-                    encode_matmul(enc, {Target{&g.o, embd, Act{proj, nil}}}, qdim, attended_a, n);
-                    encode_norm_add(enc, proj, g.attn_post_norm, x, n, embd, &g.ffn_norm, normed_a);
+                    encode_matmul({Target{&g.o, embd, Act{proj, nil}}}, qdim, attended_a, n);
+                    encode_norm_add(proj, g.attn_post_norm, x, n, embd, &g.ffn_norm, normed_a);
                 } else {
-                    encode_matmul(enc, {Target{&g.o, embd, x_a}}, qdim, attended_a, n, kResidual, x);
-                    encode_norm(enc, x, g.ffn_norm, normed_a, n, embd);
+                    encode_matmul({Target{&g.o, embd, x_a}}, qdim, attended_a, n, kResidual, x);
+                    encode_norm(x, g.ffn_norm, normed_a, n, embd);
                 }
                 checkpoint("matmul_o");
                 // gate, then up with the activation applied against it; BitNet
                 // normalises the product afterwards (that norm writes the half copy).
-                encode_gated(enc, g.gate, g.up, ff, embd, normed_a, n,
+                encode_gated(g.gate, g.up, ff, embd, normed_a, n,
                              bitnet   ? kReluSqrMul
                              : c.gelu ? kGeluMul
                                       : kSiluMul,
                              bitnet ? Act{gate, nil} : gate_a);
                 if (bitnet) {
-                    encode_norm(enc, gate, g.ffn_sub_norm, gate_a, n, ff);
+                    encode_norm(gate, g.ffn_sub_norm, gate_a, n, ff);
                 }
                 checkpoint("matmul_gateup");
                 if (g.ple_gate.buffer != nil) {
                     // Gemma 4: x += post_ffn_norm(down(...)); then x += norm(proj(gelu(gate x) * ple[l])), scaled.
-                    encode_matmul(enc, {Target{&g.down, embd, Act{proj, nil}}}, ff, gate_a, n);
+                    encode_matmul({Target{&g.down, embd, Act{proj, nil}}}, ff, gate_a, n);
                     // The gate reads x itself (its half copy, x_h, written here for the tile path).
-                    encode_norm_add(enc, proj, g.ffn_post_norm, x, n, embd, nullptr, Act{nil, nil}, 1.0f, x_h);
+                    encode_norm_add(proj, g.ffn_post_norm, x, n, embd, nullptr, Act{nil, nil}, 1.0f, x_h);
                     checkpoint("matmul_down");
-                    encode_matmul(enc, {Target{&g.ple_gate, c.ple_dim, Act{ple_gate_out, ple_gate_h}}}, embd,
-                                  Act{x, x_h}, n, kMulGelu, ple_in, l * n * c.ple_dim * 4);
-                    encode_matmul(enc, {Target{&g.ple_proj, embd, Act{proj, nil}}}, c.ple_dim,
-                                  Act{ple_gate_out, ple_gate_h}, n);
+                    encode_matmul({Target{&g.ple_gate, c.ple_dim, Act{ple_gate_out, ple_gate_h}}}, embd, Act{x, x_h}, n,
+                                  kMulGelu, ple_in, l * n * c.ple_dim * 4);
+                    encode_matmul({Target{&g.ple_proj, embd, Act{proj, nil}}}, c.ple_dim, Act{ple_gate_out, ple_gate_h},
+                                  n);
                     checkpoint("matmul_ple");
                     const bool last = l + 1 == layers.size();
-                    encode_norm_add(enc, proj, g.ple_post_norm, x, n, embd, last ? nullptr : &layers[l + 1].attn_norm,
+                    encode_norm_add(proj, g.ple_post_norm, x, n, embd, last ? nullptr : &layers[l + 1].attn_norm,
                                     normed_a, g.out_scale);
                     next_prenormed = !last;
                 } else if (g.ffn_post_norm.buffer != nil) {
-                    encode_matmul(enc, {Target{&g.down, embd, Act{proj, nil}}}, ff, gate_a, n);
+                    encode_matmul({Target{&g.down, embd, Act{proj, nil}}}, ff, gate_a, n);
                     // ... and the next layer's attention pre-norm in the same pass (Gemma 4's
                     // layer scalar, where the file has one, applies to the updated residual).
                     const bool last = l + 1 == layers.size();
-                    encode_norm_add(enc, proj, g.ffn_post_norm, x, n, embd, last ? nullptr : &layers[l + 1].attn_norm,
+                    encode_norm_add(proj, g.ffn_post_norm, x, n, embd, last ? nullptr : &layers[l + 1].attn_norm,
                                     normed_a, g.out_scale);
                     next_prenormed = !last;
                 } else {
                     if (g.out_scale != 1.0f) {
                         fail("a layer output scale without a post-FFN norm is not supported on the GPU");
                     }
-                    encode_matmul(enc, {Target{&g.down, embd, x_a}}, ff, gate_a, n, kResidual, x);
+                    encode_matmul({Target{&g.down, embd, x_a}}, ff, gate_a, n, kResidual, x);
                 }
                 checkpoint("matmul");
             }
@@ -2191,13 +2194,13 @@ struct MetalSession::Impl {
             } else if (c.architecture == Architecture::Qwen4) {
                 // The final mixer is the output norm (of the last token alone unless every token's logits are wanted).
                 encode_mixer(output_hc, n, !all_logits);
-                encode_matmul(enc, {Target{&output, c.vocab_size, logits_a}}, embd, normed_a, all_logits ? n : 1);
+                encode_matmul({Target{&output, c.vocab_size, logits_a}}, embd, normed_a, all_logits ? n : 1);
             } else if (all_logits) {
-                encode_norm(enc, x, output_norm, normed_a, n, embd);
-                encode_matmul(enc, {Target{&output, c.vocab_size, logits_a}}, embd, normed_a, n);
+                encode_norm(x, output_norm, normed_a, n, embd);
+                encode_matmul({Target{&output, c.vocab_size, logits_a}}, embd, normed_a, n);
             } else {
-                encode_norm(enc, x, output_norm, normed_a, 1, embd, (n - 1) * embd * 4, 0);
-                encode_matmul(enc, {Target{&output, c.vocab_size, logits_a}}, embd, normed_a, 1);
+                encode_norm(x, output_norm, normed_a, 1, embd, (n - 1) * embd * 4, 0);
+                encode_matmul({Target{&output, c.vocab_size, logits_a}}, embd, normed_a, 1);
             }
             if (c.final_softcap != 0.0f) {
                 [enc setComputePipelineState:softcap];
@@ -2494,8 +2497,8 @@ struct StandaloneMatmul {
             [enc setBuffer:w offset:0 atIndex:0];
             [enc setBuffer:half_in offset:0 atIndex:1];
             [enc setBuffer:out offset:0 atIndex:2];
-            const MatmulParams p{static_cast<uint32_t>(rows), static_cast<uint32_t>(cols), static_cast<uint32_t>(n),
-                                 kStore, 0};
+            const MatmulParams p{
+                    static_cast<uint32_t>(rows), static_cast<uint32_t>(cols), static_cast<uint32_t>(n), kStore, 0, 0};
             [enc setBytes:&p length:sizeof(p) atIndex:3];
             [enc setBuffer:out offset:0 atIndex:4];
             [enc setBuffer:half_in offset:0 atIndex:5];
@@ -2512,7 +2515,8 @@ struct StandaloneMatmul {
                                {format, format, format},
                                0,
                                0,
-                               tb};
+                               tb,
+                               0};
             [enc setComputePipelineState:short_rows];
             [enc setBuffer:w offset:0 atIndex:0];
             [enc setBuffer:in offset:0 atIndex:3];
@@ -2676,7 +2680,7 @@ double metal_gemv_tq2_0_seconds(std::size_t rows, std::size_t cols, int iteratio
         [enc setBuffer:in offset:0 atIndex:3];
         [enc setBuffer:in offset:0 atIndex:8];
         const GemvParams p{
-                {static_cast<uint32_t>(rows), 0, 0}, static_cast<uint32_t>(cols), 1, kStore, 0, {0, 0, 0}, 0};
+                {static_cast<uint32_t>(rows), 0, 0}, static_cast<uint32_t>(cols), 1, kStore, 0, {0, 0, 0}, 0, 0, 0, 0};
         [enc setBytes:&p length:sizeof(p) atIndex:7];
         const std::size_t groups = (rows + kTernaryRows - 1) / kTernaryRows;
         for (int i = 0; i < iterations; ++i) {

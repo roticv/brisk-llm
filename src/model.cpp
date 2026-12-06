@@ -233,7 +233,6 @@ ModelConfig Model::parse_config(const GgufFile& file) {
     }
     const auto architecture = file.get<std::string_view>("general.architecture");
     const std::string prefix = std::string(*architecture) + ".";
-    const bool bitnet = config.architecture == Architecture::BitNet;
     config.rope_neox = config.architecture != Architecture::Llama && config.architecture != Architecture::SmolLM3;
     if (config.architecture == Architecture::SmolLM3) {
         config.no_rope_step = 4;  // llama.cpp's n_no_rope_layer_step

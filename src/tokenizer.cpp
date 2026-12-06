@@ -937,6 +937,7 @@ void Tokenizer::encode_sentencepiece(std::string_view input, bool prefix_space, 
         at += n;
     }
 
+    auto sym = [&](int i) -> Symbol& { return symbols[static_cast<std::size_t>(i)]; };  // indices are int (-1: none)
     struct Bigram {
         int left, right;
         float score;
@@ -949,7 +950,7 @@ void Tokenizer::encode_sentencepiece(std::string_view input, bool prefix_space, 
         if (left < 0 || right < 0) {
             return;
         }
-        const std::string piece = escaped.substr(symbols[left].start, symbols[left].length + symbols[right].length);
+        const std::string piece = escaped.substr(sym(left).start, sym(left).length + sym(right).length);
         const auto it = spm_pieces_.find(piece);
         if (it == spm_pieces_.end()) {
             return;
@@ -963,8 +964,8 @@ void Tokenizer::encode_sentencepiece(std::string_view input, bool prefix_space, 
     while (!queue.empty()) {
         const Bigram bigram = queue.top();
         queue.pop();
-        Symbol& left = symbols[bigram.left];
-        Symbol& right = symbols[bigram.right];
+        Symbol& left = sym(bigram.left);
+        Symbol& right = sym(bigram.right);
         if (left.length == 0 || right.length == 0 || left.length + right.length != bigram.size) {
             continue;
         }
@@ -972,7 +973,7 @@ void Tokenizer::encode_sentencepiece(std::string_view input, bool prefix_space, 
         right.length = 0;
         left.next = right.next;
         if (right.next >= 0) {
-            symbols[right.next].prev = bigram.left;
+            sym(right.next).prev = bigram.left;
         }
         try_pair(left.prev, bigram.left);
         try_pair(bigram.left, left.next);
@@ -986,8 +987,8 @@ void Tokenizer::encode_sentencepiece(std::string_view input, bool prefix_space, 
             return;
         }
         if (const auto from = merged_from.find(piece); from != merged_from.end()) {
-            self(self, symbols[from->second.first]);
-            self(self, symbols[from->second.second]);
+            self(self, sym(from->second.first));
+            self(self, sym(from->second.second));
             return;
         }
         for (const char c : piece) {
@@ -1000,8 +1001,8 @@ void Tokenizer::encode_sentencepiece(std::string_view input, bool prefix_space, 
     if (symbols.empty()) {
         return;
     }
-    for (int i = 0; i >= 0; i = symbols[i].next) {
-        emit(emit, symbols[i]);
+    for (int i = 0; i >= 0; i = sym(i).next) {
+        emit(emit, sym(i));
     }
 }
 
