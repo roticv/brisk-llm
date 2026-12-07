@@ -235,7 +235,13 @@ pub fn render_chat_request(file: &ChatFile, body: &Json) -> Result<ChatRequest, 
     {
         co.reasoning_effort = qwen4_effort(value_str(r, "effort", b"high")?);
     }
-    if !co.think && !co.reasoning_effort.is_empty() && co.reasoning_effort != b"off" {
+    // Only Qwen4's template reads the effort; others ignore it, as llama.cpp's Jinja does, so the
+    // conflict with thinking turned off is refused there alone.
+    if !co.think
+        && !co.reasoning_effort.is_empty()
+        && co.reasoning_effort != b"off"
+        && matches!(chat::format_of(file), Ok(chat::Format::Qwen4))
+    {
         return Err(b"thinking is disabled but a reasoning effort is set".to_vec());
     }
     // Gemma 4 thinks only when asked (its template's default), by any of the three forms.
@@ -435,10 +441,15 @@ mod tests {
             err(r(r#"{"messages": [], "tools": [{"function": {}}]}"#)),
             "each tool needs a function name"
         );
+        // A reasoning effort with thinking off conflicts only where the template reads it (Qwen4).
+        let conflict = r#"{"messages": [], "enable_thinking": false, "reasoning_effort": "high"}"#;
+        assert!(r(conflict).is_ok());
+        let qwen4 = ChatFile {
+            template: b"<|im_start|>Reasoning effort is set to",
+            architecture: Some(b"qwen4exp"),
+        };
         assert_eq!(
-            err(r(
-                r#"{"messages": [], "enable_thinking": false, "reasoning_effort": "high"}"#
-            )),
+            err(render_chat_request(&qwen4, &parse(conflict)).map(|c| c.text)),
             "thinking is disabled but a reasoning effort is set"
         );
         let text = r(
