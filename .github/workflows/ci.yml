@@ -91,3 +91,22 @@ jobs:
 
       - name: Server API test
         run: python3 tests/server_test.py
+
+      # The release's Linux binary is static (one file for any aarch64 Linux, the Pi's
+      # included); build it here too, so a linking problem shows before a release tag.
+      - name: Static build, smoke test and server start (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cmake -B build-static -G Ninja -DCMAKE_BUILD_TYPE=Release -DBRISK_STATIC=ON
+          cmake --build build-static --target brisk-cli
+          file build-static/brisk
+          file build-static/brisk | grep -Eq "statically linked|static-pie linked"
+          build-static/brisk generate models/Qwen3-0.6B-Q4_0.gguf --chat --no-think \
+            -p "Name three primary colours." -n 8 -t 2
+          build-static/brisk serve models/Qwen3-0.6B-Q4_0.gguf --port 8091 -t 2 &
+          server=$!
+          for i in $(seq 60); do curl -sf http://127.0.0.1:8091/health && break; sleep 1; done
+          curl -sf http://127.0.0.1:8091/v1/chat/completions -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"Hi"}],"max_tokens":4,"temperature":0}'
+          kill $server
+          wait $server
