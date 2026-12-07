@@ -14,7 +14,7 @@ A small LLM inference engine in C++20, built for two machines: a MacBook Air M4 
 
 ## Build
 
-Needs CMake 3.20+, Ninja and a C++20 compiler (Apple clang 17 and GCC 14 are used).
+Needs CMake 3.20+, Ninja, a C++20 compiler (Apple clang 17 and GCC 14 are used) and Rust 1.85+ (from [rustup](https://rustup.rs)). The engine (model, kernels, Metal) is C++; what reads untrusted input (the GGUF parser, downloads) is Rust, in `rust/`, built by CMake into the same binary.
 
 ```
 cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -48,7 +48,7 @@ curl -sL https://github.com/roticv/brisk-llm/releases/latest/download/brisk-linu
 ./brisk serve models/LFM2-1.2B-Q4_0.gguf --host 0.0.0.0 --ctx 2048
 ```
 
-Or from source (`sudo apt install cmake ninja-build g++`, then `cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build-release`; `-DBRISK_STATIC=ON` makes the same static binary). Releases also carry a macOS arm64 build with the Metal backend.
+Or from source (`sudo apt install cmake ninja-build g++` and Rust from [rustup](https://rustup.rs), then `cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build-release`; `-DBRISK_STATIC=ON` makes the same static binary). Releases also carry a macOS arm64 build with the Metal backend.
 
 Then point a chat front-end on another machine at `http://raspberrypi.local:8080/v1`. The 1B-2B files answer at 4-10 tokens/s (`bench/RESULTS.md` has every file); a 4 GB Pi holds the 1B-2B files comfortably and Gemma 4 E2B with `--ctx 1024`. Before loading, `generate`, `perplexity` and `serve` estimate what the session needs against the memory available and refuse with the breakdown and a fix (`--ctx`, a smaller file) when it would not fit, since a model that does not fit swaps rather than fails and a Pi swapping to its SD card is unusable (`BRISK_NO_MEMORY_CHECK=1` skips the check). The server pages the weights in and runs a warm-up token before it listens, so the first request does not wait for the SD card.
 

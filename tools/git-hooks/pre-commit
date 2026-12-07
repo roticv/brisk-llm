@@ -1,8 +1,9 @@
 #!/bin/sh
 # Runs clang-format (.clang-format at the root) on the staged C++, Objective-C++
-# and Metal files. A file staged whole is formatted in place and re-staged; a
-# file with unstaged changes as well is left alone and the commit stops, so
-# formatting never mixes unstaged work into the commit.
+# and Metal files, and rustfmt (rust/rustfmt.toml) on the staged Rust files. A
+# file staged whole is formatted in place and re-staged; a file with unstaged
+# changes as well is left alone and the commit stops, so formatting never mixes
+# unstaged work into the commit.
 #
 # Enable once per clone: git config core.hooksPath tools/git-hooks
 
@@ -35,4 +36,29 @@ for f in $files; do
         status=1
     fi
 done
+
+rust_files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs')
+if [ -n "$rust_files" ]; then
+    rustfmt=$(command -v rustfmt || echo /opt/homebrew/opt/rustup/bin/rustfmt)
+    if [ ! -x "$rustfmt" ]; then
+        echo "pre-commit: rustfmt not found (rustup component add rustfmt)" >&2
+        exit 1
+    fi
+    for f in $rust_files; do
+        fmt="$rustfmt --edition 2024 --config-path rust/rustfmt.toml"
+        formatted=$(git show ":$f" | $fmt --emit stdout)
+        if [ "$formatted" = "$(git show ":$f")" ]; then
+            continue
+        fi
+        if git diff --quiet -- "$f"; then
+            $fmt "$f"
+            git add -- "$f"
+            echo "pre-commit: formatted $f"
+        else
+            echo "pre-commit: $f needs rustfmt but has unstaged changes;" >&2
+            echo "            run 'rustfmt --edition 2024 --config-path rust/rustfmt.toml $f', review and stage it" >&2
+            status=1
+        fi
+    done
+fi
 exit $status

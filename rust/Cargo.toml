@@ -1,0 +1,22 @@
+[package]
+name = "brisk"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "brisk-llm's Rust half: the GGUF parser and model downloads, linked into the C++ binary"
+license = "MIT"
+publish = false
+
+[lib]
+name = "brisk_rs"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+# Arithmetic on untrusted sizes panics (and is reported as an error) instead of wrapping.
+overflow-checks = true
+debug = "line-tables-only"
+[workspace]
+members = []
+exclude = ["fuzz"]

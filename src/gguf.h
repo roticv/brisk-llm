@@ -88,12 +88,17 @@ struct TensorInfo {
 };
 
 // A parsed GGUF file. All string_views and spans point into the buffer passed
-// to parse(), which must outlive this object.
+// to parse(), which must outlive this object. The parsing is done in Rust
+// (rust/src/gguf.rs); this is the index the C++ engine reads.
 class GgufFile {
 public:
     // Throws std::runtime_error on malformed or truncated input; never reads
     // outside `bytes`.
     static GgufFile parse(std::span<const std::byte> bytes);
+
+    // The bytes parse() was given (a split model's first shard), for the Rust
+    // side, which reads the metadata itself.
+    std::span<const std::byte> bytes() const { return bytes_; }
 
     std::uint32_t version() const { return version_; }
     const std::vector<std::pair<std::string_view, GgufValue>>& metadata() const { return metadata_; }
@@ -121,6 +126,7 @@ public:
     }
 
 private:
+    std::span<const std::byte> bytes_;
     std::uint32_t version_ = 0;
     std::vector<std::pair<std::string_view, GgufValue>> metadata_;
     std::vector<TensorInfo> tensors_;

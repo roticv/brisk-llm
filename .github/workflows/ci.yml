@@ -23,6 +23,18 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install ninja
 
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Rust format, lints and tests
+        working-directory: rust
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
       - name: Sanitizer build and unit tests
         run: |
           cmake -B build -G Ninja -DBRISK_SANITIZE=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo

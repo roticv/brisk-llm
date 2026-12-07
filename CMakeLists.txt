@@ -53,6 +53,25 @@ target_include_directories(brisk PUBLIC src)
 target_include_directories(brisk PRIVATE third_party/nlohmann)  # chat.cpp formats tool JSON
 target_link_libraries(brisk PUBLIC Threads::Threads)
 
+# The Rust half (rust/: the GGUF parser, downloads), built by cargo into the
+# build tree as a static library; src/rust_ffi*.h declare its C ABI. Cargo decides what to rebuild, so the
+# target always runs (a no-op build takes a fraction of a second).
+find_program(CARGO cargo HINTS $ENV{HOME}/.cargo/bin /opt/homebrew/opt/rustup/bin REQUIRED)
+set(BRISK_RS_DIR ${CMAKE_BINARY_DIR}/rust)
+set(BRISK_RS_LIB ${BRISK_RS_DIR}/release/${CMAKE_STATIC_LIBRARY_PREFIX}brisk_rs${CMAKE_STATIC_LIBRARY_SUFFIX})
+get_filename_component(CARGO_DIR ${CARGO} DIRECTORY)  # rustc sits beside cargo; it may not be on the PATH
+add_custom_target(brisk_rs_build
+    COMMAND ${CMAKE_COMMAND} -E env "PATH=${CARGO_DIR}:$ENV{PATH}"
+            ${CARGO} build --release --quiet --manifest-path ${CMAKE_SOURCE_DIR}/rust/Cargo.toml
+            --target-dir ${BRISK_RS_DIR}
+    BYPRODUCTS ${BRISK_RS_LIB}
+    USES_TERMINAL
+    COMMENT "Building the Rust library")
+add_library(brisk_rs STATIC IMPORTED)
+set_target_properties(brisk_rs PROPERTIES IMPORTED_LOCATION ${BRISK_RS_LIB})
+add_dependencies(brisk_rs brisk_rs_build)
+target_link_libraries(brisk PUBLIC brisk_rs ${CMAKE_DL_LIBS})
+
 if(APPLE)
     option(BRISK_METAL "Build the Metal GPU backend" ON)
 endif()
