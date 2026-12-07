@@ -14,7 +14,7 @@ fi
 
 status=0
 files=$(git diff --cached --name-only --diff-filter=ACMR -- \
-    '*.cpp' '*.h' '*.mm' '*.metal' '*.inc' | grep -v '^third_party/' | grep -v 'unicode_tables.inc$')
+    '*.cpp' '*.h' '*.mm' '*.metal' '*.inc' | grep -v '^third_party/')
 
 for f in $files; do
     # clang-format has no Metal mode; Metal is C++ to it.
@@ -37,7 +37,8 @@ for f in $files; do
     fi
 done
 
-rust_files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs')
+# The generated Unicode tables keep the generator's layout (rust/src/unicode.rs skips them too).
+rust_files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs' | grep -v 'unicode_tables.rs$')
 if [ -n "$rust_files" ]; then
     rustfmt=$(command -v rustfmt || echo /opt/homebrew/opt/rustup/bin/rustfmt)
     if [ ! -x "$rustfmt" ]; then

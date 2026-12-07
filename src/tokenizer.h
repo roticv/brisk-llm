@@ -1,13 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "gguf.h"
+
+struct RsTokenizer;  // the Rust tokenizer (rust/src/tokenizer.rs)
 
 namespace brisk {
 
@@ -41,12 +43,13 @@ inline std::vector<std::string_view> pretokenize_qwen2(std::string_view text) {
 // with the "qwen2" or "llama-bpe" pre-tokenizer: Qwen2/2.5/3, Llama 3,
 // BitNet) or SentencePiece (model == "llama": Gemma), the latter merging
 // adjacent pieces by vocabulary score with byte fallback, as llama.cpp does.
+// The tokenizer itself is in Rust (rust/src/tokenizer.rs); this wraps it.
 class Tokenizer {
 public:
     // Throws std::runtime_error if the file has no supported tokenizer.
     explicit Tokenizer(const GgufFile& file);
 
-    // Internal views point into the object's own strings, so it cannot be copied.
+    // It owns the Rust tokenizer, which piece() points into, so it cannot be copied.
     Tokenizer(const Tokenizer&) = delete;
     Tokenizer& operator=(const Tokenizer&) = delete;
 
@@ -60,7 +63,7 @@ public:
     std::string_view piece(Token id) const;
     std::string decode(std::span<const Token> ids) const;
 
-    std::size_t vocab_size() const { return pieces_.size(); }
+    std::size_t vocab_size() const { return vocab_size_; }
     // The beginning-of-text token to put before a prompt, or -1 if the model uses none.
     Token bos() const { return bos_; }
     bool is_control(Token id) const;
@@ -68,47 +71,12 @@ public:
     bool is_end_of_generation(Token id) const;
 
 private:
-    struct Special {
-        std::string_view text;  // points into pieces_
-        Token id;
-        bool control;  // matched only when parse_special is set
+    struct Free {
+        void operator()(RsTokenizer* h) const;
     };
-    struct Merge {
-        std::uint32_t rank;
-        std::uint32_t result;
-    };
-
-    std::uint32_t intern(const std::string& bytes);
-    void encode_word(std::string_view word, std::vector<Token>& out) const;
-    void encode_sentencepiece(std::string_view text, bool prefix_space, std::vector<Token>& out) const;
-    void encode_raw_bpe(std::string_view text, std::vector<Token>& out) const;
-
-    std::vector<std::string> pieces_;  // raw bytes per token id
-    std::vector<std::int32_t> types_;
-    std::vector<Special> specials_;  // longest text first
-    std::vector<Token> end_tokens_;
-    PreTokenizer pre_ = PreTokenizer::Qwen2;
+    std::unique_ptr<RsTokenizer, Free> handle_;
+    std::size_t vocab_size_ = 0;
     Token bos_ = -1;
-
-    // SentencePiece: the vocabulary keyed by its raw pieces (spaces as U+2581),
-    // their scores, the byte-fallback tokens, and whether a word-initial space
-    // is implied.
-    bool sentencepiece_ = false;
-    // Gemma 4: BPE by merge rank over raw UTF-8 characters of the text with
-    // spaces as U+2581, split only at newline runs; byte fallback as SentencePiece.
-    bool raw_bpe_ = false;
-    bool add_space_prefix_ = false;
-    std::unordered_map<std::string, Token> spm_pieces_;
-    std::vector<float> scores_;
-    Token byte_tokens_[256] = {};
-
-    // BPE works on symbol ids. Ids below vocab_size() are token ids; higher
-    // ids are merge operands or results that are not themselves tokens.
-    std::unordered_map<std::string, std::uint32_t> symbol_ids_;
-    bool ignore_merges_ = false;  // a pre-tokenized piece found whole in the vocabulary is emitted as is
-    std::vector<std::string> extra_symbols_;
-    std::uint32_t byte_symbols_[256] = {};
-    std::unordered_map<std::uint64_t, Merge> merges_;
 };
 
 }  // namespace brisk

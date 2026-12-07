@@ -97,7 +97,7 @@ public:
     static GgufFile parse(std::span<const std::byte> bytes);
 
     // The bytes parse() was given (a split model's first shard), for the Rust
-    // side, which reads the metadata itself.
+    // side (the tokenizer), which reads the metadata itself.
     std::span<const std::byte> bytes() const { return bytes_; }
 
     std::uint32_t version() const { return version_; }

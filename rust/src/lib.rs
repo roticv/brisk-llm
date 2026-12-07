@@ -4,8 +4,12 @@
 //! thin wrappers (`src/rust_ffi.h` declares the functions).
 //!
 //! What lives here is what reads untrusted input: model files from the
-//! internet (`gguf`), downloads (`catalog`).
+//! internet (`gguf`), downloads (`catalog`), user text (`unicode`,
+//! `tokenizer`).
 
 pub mod catalog;
 pub mod ffi;
+mod ffi_tokenizer;
 pub mod gguf;
+pub mod tokenizer;
+pub mod unicode;
