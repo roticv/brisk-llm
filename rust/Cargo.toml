@@ -3,7 +3,7 @@ name = "brisk"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "brisk-llm's Rust half: the GGUF parser, model downloads and tokenizer, linked into the C++ binary"
+description = "brisk-llm's Rust half: the GGUF parser, model downloads, tokenizer and chat templates, linked into the C++ binary"
 license = "MIT"
 publish = false
 

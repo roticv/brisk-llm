@@ -1,6 +1,7 @@
 #pragma once
 // Chat prompts: a conversation rendered in a model family's turn format.
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 

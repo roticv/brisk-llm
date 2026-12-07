@@ -49,11 +49,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
     set_source_files_properties(src/kernels_i8mm.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod+i8mm")
 endif()
 target_include_directories(brisk PUBLIC src)
-target_include_directories(brisk PRIVATE third_party/nlohmann)  # chat.cpp formats tool JSON
 target_link_libraries(brisk PUBLIC Threads::Threads)
 
-# The Rust half (rust/: the GGUF parser, downloads, tokenizer), built by cargo
-# into the build tree as a static library; src/rust_ffi*.h declare its C ABI. Cargo decides what to rebuild, so the
+# The Rust half (rust/: the GGUF parser, downloads, tokenizer, chat templates),
+# built by cargo into the build tree as a static library; src/rust_ffi*.h
+# declare its C ABI. Cargo decides what to rebuild, so the
 # target always runs (a no-op build takes a fraction of a second).
 find_program(CARGO cargo HINTS $ENV{HOME}/.cargo/bin /opt/homebrew/opt/rustup/bin REQUIRED)
 set(BRISK_RS_DIR ${CMAKE_BINARY_DIR}/rust)

@@ -5,10 +5,12 @@
 //!
 //! What lives here is what reads untrusted input: model files from the
 //! internet (`gguf`), downloads (`catalog`), user text (`unicode`,
-//! `tokenizer`).
+//! `tokenizer`), conversations (`chat`).
 
 pub mod catalog;
+pub mod chat;
 pub mod ffi;
+mod ffi_chat;
 mod ffi_tokenizer;
 pub mod gguf;
 pub mod tokenizer;
