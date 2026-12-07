@@ -9,11 +9,40 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+memmap2 = "0.9"
 brisk = { path = ".." }
 
 [[bin]]
 name = "gguf_parse"
 path = "fuzz_targets/gguf_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tokenize"
+path = "fuzz_targets/tokenize.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chat_request"
+path = "fuzz_targets/chat_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tool_calls"
+path = "fuzz_targets/tool_calls.rs"
 test = false
 doc = false
 bench = false
