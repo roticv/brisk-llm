@@ -4,38 +4,45 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "rust_ffi_quant.h"
+
 // Quantised block formats, laid out exactly as in GGUF/ggml so weights can be
-// used straight from the file.
+// used straight from the file. The conversions are in Rust (rust/kernels:
+// src/quant.rs, src/half.rs); the functions here forward to them. The Rust
+// side mirrors these structs field for field and asserts the same sizes.
 
 namespace brisk {
 
 constexpr std::size_t kBlockSize = 32;  // weights per block for Q4_0 and Q8_0
 
 // Storage formats of weight matrices that the engine can multiply by.
-// Q4_0x4 is Q4_0 repacked at load time (see BlockQ4_0x4); it never appears in files.
-enum class WeightFormat {
-    F32,
-    Q4_0,
-    Q4_1,
-    Q5_0,
-    Q8_0,
-    Q4_K,
-    Q5_K,
-    Q6_K,
-    Q4_0x4,
-    Q5_0x4,
-    TQ2_0,
-    TQ2_0x4,
-    TQ2_0x16,
-    Q4_Kx4,
-    Q6_Kx4
+// Q4_0x4 is Q4_0 repacked at load time (see BlockQ4_0x4); it never appears in
+// files. The numbers are the Rust WeightFormat's.
+enum class WeightFormat : std::uint32_t {
+    F32 = 0,
+    Q4_0 = 1,
+    Q4_1 = 2,
+    Q5_0 = 3,
+    Q8_0 = 4,
+    Q4_K = 5,
+    Q5_K = 6,
+    Q6_K = 7,
+    Q4_0x4 = 8,
+    Q5_0x4 = 9,
+    TQ2_0 = 10,
+    TQ2_0x4 = 11,
+    TQ2_0x16 = 12,
+    Q4_Kx4 = 13,
+    Q6_Kx4 = 14
 };
 
-// Weights per block and bytes per block of a quantised format.
-std::size_t block_elements(WeightFormat format);
-std::size_t block_bytes(WeightFormat format);
+// Weights per block and bytes per block (per row for the grouped layouts) of a quantised format.
+inline std::size_t block_elements(WeightFormat format) {
+    return brisk_rs_block_elements(static_cast<std::uint32_t>(format));
+}
+inline std::size_t block_bytes(WeightFormat format) { return brisk_rs_block_bytes(static_cast<std::uint32_t>(format)); }
 // True when the format's kernels take Q8_K activations rather than Q8_0.
-bool takes_q8_k(WeightFormat format);
+inline bool takes_q8_k(WeightFormat format) { return brisk_rs_takes_q8_k(static_cast<std::uint32_t>(format)); }
 
 // 32 weights as 4-bit values in [0, 16) with a shared half-precision scale:
 // weight = (q - 8) * d. The low nibbles hold weights 0-15, the high nibbles 16-31.
@@ -58,8 +65,12 @@ struct BlockQ4_0x4 {
 static_assert(sizeof(BlockQ4_0x4) == 72);
 
 // Repacks `rows` (a multiple of 4) rows of `blocks` Q4_0 blocks each.
-void repack_q4_0x4(const BlockQ4_0* in, std::size_t rows, std::size_t blocks, BlockQ4_0x4* out);
-void dequantize_q4_0x4_row(const BlockQ4_0x4* group, std::size_t row_in_group, float* out, std::size_t count);
+inline void repack_q4_0x4(const BlockQ4_0* in, std::size_t rows, std::size_t blocks, BlockQ4_0x4* out) {
+    brisk_rs_repack_q4_0x4(in, rows, blocks, out);
+}
+inline void dequantize_q4_0x4_row(const BlockQ4_0x4* group, std::size_t row_in_group, float* out, std::size_t count) {
+    brisk_rs_dequantize_q4_0x4_row(group, row_in_group, out, count);
+}
 
 // 32 values as signed 8-bit with a shared half-precision scale: value = q * d.
 // Activations are quantised to this format before the integer dot products.
@@ -97,8 +108,12 @@ struct BlockQ5_0x4 {
 };
 static_assert(sizeof(BlockQ5_0x4) == 88);
 
-void repack_q5_0x4(const BlockQ5_0* in, std::size_t rows, std::size_t blocks, BlockQ5_0x4* out);
-void dequantize_q5_0x4_row(const BlockQ5_0x4* group, std::size_t row_in_group, float* out, std::size_t count);
+inline void repack_q5_0x4(const BlockQ5_0* in, std::size_t rows, std::size_t blocks, BlockQ5_0x4* out) {
+    brisk_rs_repack_q5_0x4(in, rows, blocks, out);
+}
+inline void dequantize_q5_0x4_row(const BlockQ5_0x4* group, std::size_t row_in_group, float* out, std::size_t count) {
+    brisk_rs_dequantize_q5_0x4_row(group, row_in_group, out, count);
+}
 
 constexpr std::size_t kSuperBlockSize = 256;  // weights per block for the K-quants
 
@@ -154,7 +169,9 @@ struct BlockTQ2_0x4 {
 static_assert(sizeof(BlockTQ2_0x4) == 264);
 
 // Repacks `rows` (a multiple of 4) rows of `blocks` TQ2_0 blocks each.
-void repack_tq2_0x4(const BlockTQ2_0* in, std::size_t rows, std::size_t blocks, BlockTQ2_0x4* out);
+inline void repack_tq2_0x4(const BlockTQ2_0* in, std::size_t rows, std::size_t blocks, BlockTQ2_0x4* out) {
+    brisk_rs_repack_tq2_0x4(in, rows, blocks, out);
+}
 
 // Ternary weights of 16 consecutive rows, one 256-column block each, for the
 // lookup-table kernel: the block's 128 column pairs, taken two at a time, give
@@ -167,12 +184,22 @@ struct BlockTQ2_0x16 {
 };
 static_assert(sizeof(BlockTQ2_0x16) == 1056);
 
-void repack_tq2_0x16(const BlockTQ2_0* in, std::size_t rows, std::size_t blocks, BlockTQ2_0x16* out);
-void repack_tq2_0x16_scalar(const BlockTQ2_0* in, std::size_t rows, std::size_t blocks,
-                            BlockTQ2_0x16* out);  // the reference
-void dequantize_tq2_0x16_row(const BlockTQ2_0x16* group, std::size_t row_in_group, float* out, std::size_t count);
+// Repacks `rows` (a multiple of 16) rows of `blocks` TQ2_0 blocks each.
+inline void repack_tq2_0x16(const BlockTQ2_0* in, std::size_t rows, std::size_t blocks, BlockTQ2_0x16* out) {
+    brisk_rs_repack_tq2_0x16(in, rows, blocks, out);
+}
+// The reference the vector repack must match byte for byte.
+inline void repack_tq2_0x16_scalar(const BlockTQ2_0* in, std::size_t rows, std::size_t blocks, BlockTQ2_0x16* out) {
+    brisk_rs_repack_tq2_0x16_scalar(in, rows, blocks, out);
+}
+inline void dequantize_tq2_0x16_row(const BlockTQ2_0x16* group, std::size_t row_in_group, float* out,
+                                    std::size_t count) {
+    brisk_rs_dequantize_tq2_0x16_row(group, row_in_group, out, count);
+}
 
-void dequantize_tq2_0x4_row(const BlockTQ2_0x4* group, std::size_t row_in_group, float* out, std::size_t count);
+inline void dequantize_tq2_0x4_row(const BlockTQ2_0x4* group, std::size_t row_in_group, float* out, std::size_t count) {
+    brisk_rs_dequantize_tq2_0x4_row(group, row_in_group, out, count);
+}
 
 // One Q4_K block from each of four consecutive rows, interleaved for the
 // NEON kernels. A chunk is 8 consecutive elements of a row. For row pair rp
@@ -204,10 +231,18 @@ struct BlockQ6_Kx4 {
 };
 static_assert(sizeof(BlockQ6_Kx4) == 512 + 256 + 64 + 8);
 
-void repack_q4_kx4(const BlockQ4_K* in, std::size_t rows, std::size_t blocks, BlockQ4_Kx4* out);
-void dequantize_q4_kx4_row(const BlockQ4_Kx4* group, std::size_t row_in_group, float* out, std::size_t count);
-void repack_q6_kx4(const BlockQ6_K* in, std::size_t rows, std::size_t blocks, BlockQ6_Kx4* out);
-void dequantize_q6_kx4_row(const BlockQ6_Kx4* group, std::size_t row_in_group, float* out, std::size_t count);
+inline void repack_q4_kx4(const BlockQ4_K* in, std::size_t rows, std::size_t blocks, BlockQ4_Kx4* out) {
+    brisk_rs_repack_q4_kx4(in, rows, blocks, out);
+}
+inline void dequantize_q4_kx4_row(const BlockQ4_Kx4* group, std::size_t row_in_group, float* out, std::size_t count) {
+    brisk_rs_dequantize_q4_kx4_row(group, row_in_group, out, count);
+}
+inline void repack_q6_kx4(const BlockQ6_K* in, std::size_t rows, std::size_t blocks, BlockQ6_Kx4* out) {
+    brisk_rs_repack_q6_kx4(in, rows, blocks, out);
+}
+inline void dequantize_q6_kx4_row(const BlockQ6_Kx4* group, std::size_t row_in_group, float* out, std::size_t count) {
+    brisk_rs_dequantize_q6_kx4_row(group, row_in_group, out, count);
+}
 
 // Activations for the K-quants: 256 signed 8-bit values with a float scale,
 // plus the sum of each group of 16, which the kernels need for the offsets.
@@ -218,23 +253,52 @@ struct BlockQ8_K {
 };
 static_assert(sizeof(BlockQ8_K) == 292);
 
-float half_to_float(std::uint16_t h);
-std::uint16_t float_to_half(float f);  // round to nearest, ties to even
+inline float half_to_float(std::uint16_t h) { return brisk_rs_half_to_float(h); }
+inline std::uint16_t float_to_half(float f) { return brisk_rs_float_to_half(f); }  // round to nearest, ties to even
+// `count` halves (bfloat16 values) at `src`, which need not be aligned (tensor bytes), as floats.
+inline void widen_f16(const void* src, float* out, std::size_t count) { brisk_rs_widen_f16(src, out, count); }
+inline void widen_bf16(const void* src, float* out, std::size_t count) { brisk_rs_widen_bf16(src, out, count); }
 
 // `count` must be a multiple of the format's block size.
-void quantize_q8_0(const float* x, BlockQ8_0* out, std::size_t count);
-void quantize_q8_k(const float* x, BlockQ8_K* out, std::size_t count, int bits = 8);
-void dequantize_q4_0(const BlockQ4_0* blocks, float* out, std::size_t count);
+inline void quantize_q8_0(const float* x, BlockQ8_0* out, std::size_t count) { brisk_rs_quantize_q8_0(x, out, count); }
+inline void quantize_q8_k(const float* x, BlockQ8_K* out, std::size_t count, int bits = 8) {
+    brisk_rs_quantize_q8_k(x, out, count, bits);
+}
+inline void dequantize_q4_0(const BlockQ4_0* blocks, float* out, std::size_t count) {
+    brisk_rs_dequantize_q4_0(blocks, out, count);
+}
 // IQ4_NL: Q4_0's block layout, each nibble an index into a fixed non-linear table
 // (ggml's kvalues_iq4nl). Only rows are fetched (Qwen4's n-gram table); there is no kernel.
-void dequantize_iq4_nl(const BlockQ4_0* blocks, float* out, std::size_t count);
-void dequantize_q4_1(const BlockQ4_1* blocks, float* out, std::size_t count);
-void dequantize_q5_0(const BlockQ5_0* blocks, float* out, std::size_t count);
-void dequantize_q8_0(const BlockQ8_0* blocks, float* out, std::size_t count);
-void dequantize_q4_k(const BlockQ4_K* blocks, float* out, std::size_t count);
-void dequantize_q5_k(const BlockQ5_K* blocks, float* out, std::size_t count);
-void dequantize_q6_k(const BlockQ6_K* blocks, float* out, std::size_t count);
-void dequantize_tq2_0(const BlockTQ2_0* blocks, float* out, std::size_t count);
+inline void dequantize_iq4_nl(const BlockQ4_0* blocks, float* out, std::size_t count) {
+    brisk_rs_dequantize_iq4_nl(blocks, out, count);
+}
+inline void dequantize_q4_1(const BlockQ4_1* blocks, float* out, std::size_t count) {
+    brisk_rs_dequantize_q4_1(blocks, out, count);
+}
+inline void dequantize_q5_0(const BlockQ5_0* blocks, float* out, std::size_t count) {
+    brisk_rs_dequantize_q5_0(blocks, out, count);
+}
+inline void dequantize_q8_0(const BlockQ8_0* blocks, float* out, std::size_t count) {
+    brisk_rs_dequantize_q8_0(blocks, out, count);
+}
+inline void dequantize_q4_k(const BlockQ4_K* blocks, float* out, std::size_t count) {
+    brisk_rs_dequantize_q4_k(blocks, out, count);
+}
+inline void dequantize_q5_k(const BlockQ5_K* blocks, float* out, std::size_t count) {
+    brisk_rs_dequantize_q5_k(blocks, out, count);
+}
+inline void dequantize_q6_k(const BlockQ6_K* blocks, float* out, std::size_t count) {
+    brisk_rs_dequantize_q6_k(blocks, out, count);
+}
+inline void dequantize_tq2_0(const BlockTQ2_0* blocks, float* out, std::size_t count) {
+    brisk_rs_dequantize_tq2_0(blocks, out, count);
+}
+
+// Activation bits a format's kernels take: 8, or 7 for the lookup-table ternary
+// layout (a pair's partial sum must fit a byte; it costs BitNet 0.08% perplexity).
+inline int activation_bits(WeightFormat format) { return brisk_rs_activation_bits(static_cast<std::uint32_t>(format)); }
+
+// The scalar dot products the generic kernels are built from (src/quant_dot.cpp).
 
 template <typename Block>
 constexpr std::size_t block_elements_of() {
@@ -264,10 +328,6 @@ float dot_tq2_0_q8_k(const BlockTQ2_0* w, const BlockQ8_K* x, std::size_t blocks
 void dot_tq2_0x4_q8_k(const BlockTQ2_0x4* w, const BlockQ8_K* x, std::size_t blocks, float out[4]);
 // The 16 rows of a lookup-layout group against one activation row (exact, any activation width).
 void dot_tq2_0x16_q8_k(const BlockTQ2_0x16* w, const BlockQ8_K* x, std::size_t blocks, float out[16]);
-
-// Activation bits a format's kernels take: 8, or 7 for the lookup-table ternary
-// layout (a pair's partial sum must fit a byte; it costs BitNet 0.08% perplexity).
-int activation_bits(WeightFormat format);
 void dot_q4_kx4_q8_k(const BlockQ4_Kx4* w, const BlockQ8_K* x, std::size_t blocks, float out[4]);
 void dot_q6_kx4_q8_k(const BlockQ6_Kx4* w, const BlockQ8_K* x, std::size_t blocks, float out[4]);
 

@@ -21,13 +21,6 @@ namespace detail {
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("model: " + what); }
 
-float bfloat_to_float(std::uint16_t b) {
-    const std::uint32_t bits = static_cast<std::uint32_t>(b) << 16;
-    float out;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
-}
-
 void embedding_row(const Matrix& m, std::size_t r, std::span<float> out) {
     const bool grouped = m.format == WeightFormat::Q4_0x4 || m.format == WeightFormat::Q5_0x4 ||
                          m.format == WeightFormat::TQ2_0x4 || m.format == WeightFormat::TQ2_0x16 ||
@@ -429,11 +422,10 @@ std::span<const float> Model::load(const GgufFile& file, std::string_view name, 
                 return it->second;
             }
             std::vector<float>& out = owned_.emplace_back(expected_elements);
-            const bool bfloat = info->type == TensorType::BF16;
-            for (std::size_t i = 0; i < expected_elements; ++i) {
-                std::uint16_t raw;
-                std::memcpy(&raw, bytes + i * sizeof(raw), sizeof(raw));
-                out[i] = bfloat ? bfloat_to_float(raw) : half_to_float(raw);
+            if (info->type == TensorType::BF16) {
+                widen_bf16(bytes, out.data(), expected_elements);
+            } else {
+                widen_f16(bytes, out.data(), expected_elements);
             }
             widened_.emplace(std::string(name), std::span<const float>(out));
             return out;

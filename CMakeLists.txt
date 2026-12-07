@@ -32,7 +32,7 @@ add_library(brisk
     src/model_files.cpp
     src/model.cpp
     src/model_qwen4.cpp
-    src/quant.cpp
+    src/quant_dot.cpp
     src/sampler.cpp
     src/chat.cpp
     src/memory.cpp
@@ -52,9 +52,10 @@ target_include_directories(brisk PUBLIC src)
 target_link_libraries(brisk PUBLIC Threads::Threads)
 
 # The Rust half (rust/: the GGUF parser, downloads, tokenizer, chat templates
-# and HTTP server), built by cargo into the build tree as a static library;
-# src/rust_ffi*.h declare its C ABI. Cargo decides what to rebuild, so the
-# target always runs (a no-op build takes a fraction of a second).
+# and HTTP server; rust/kernels: the quantised formats), built by cargo into
+# the build tree as a static library; src/rust_ffi*.h declare its C ABI.
+# Cargo decides what to rebuild, so the target always runs (a no-op build
+# takes a fraction of a second).
 find_program(CARGO cargo HINTS $ENV{HOME}/.cargo/bin /opt/homebrew/opt/rustup/bin REQUIRED)
 set(BRISK_RS_DIR ${CMAKE_BINARY_DIR}/rust)
 set(BRISK_RS_LIB ${BRISK_RS_DIR}/release/${CMAKE_STATIC_LIBRARY_PREFIX}brisk_rs${CMAKE_STATIC_LIBRARY_SUFFIX})

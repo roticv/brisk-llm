@@ -30,7 +30,6 @@ private:
 namespace detail {
 
 [[noreturn]] void fail(const std::string& what);
-float bfloat_to_float(std::uint16_t b);
 // Row r of a weight matrix as floats, in any format.
 void embedding_row(const Matrix& m, std::size_t r, std::span<float> out);
 std::optional<WeightFormat> weight_format(TensorType type);
