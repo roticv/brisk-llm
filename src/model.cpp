@@ -3,11 +3,14 @@
 #include "kernels.h"
 #include "kernels_f32.h"
 #include "model_internal.h"
+#include "rust_ffi_model.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -154,259 +157,115 @@ void add_bias(std::span<float> x, std::span<const float> bias) {
     }
 }
 
-std::uint32_t require_u32(const GgufFile& file, const std::string& key) {
-    const auto value = file.get<std::uint32_t>(key);
-    if (!value) {
-        fail("missing metadata '" + key + "'");
-    }
-    return *value;
-}
-
-float require_f32(const GgufFile& file, const std::string& key) {
-    const auto value = file.get<float>(key);
-    if (!value) {
-        fail("missing metadata '" + key + "'");
-    }
-    return *value;
-}
-
 }  // namespace detail
 
 using namespace detail;
 
-Architecture architecture_of(const GgufFile& file) {
-    const auto architecture = file.get<std::string_view>("general.architecture");
-    if (architecture == "qwen3") {
-        return Architecture::Qwen3;
-    }
-    if (architecture == "qwen2") {
-        return Architecture::Qwen2;
-    }
-    if (architecture == "llama") {
-        return Architecture::Llama;
-    }
-    if (architecture == "gemma3") {
-        return Architecture::Gemma3;
-    }
-    if (architecture == "gemma4") {
-        return Architecture::Gemma4;
-    }
-    if (architecture == "bitnet" || architecture == "bitnet-b1.58") {
-        return Architecture::BitNet;
-    }
-    if (architecture == "phi3") {
-        return Architecture::Phi3;
-    }
-    if (architecture == "lfm2") {
-        return Architecture::LFM2;
-    }
-    if (architecture == "smollm3") {
-        return Architecture::SmolLM3;
-    }
-    if (architecture == "qwen35") {
-        return Architecture::Qwen35;
-    }
-    if (architecture == "qwen4exp") {
-        return Architecture::Qwen4;
-    }
-    fail("unsupported architecture '" + std::string(architecture.value_or("(none)")) +
-         "'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, qwen35 and qwen4exp are supported");
+namespace {
+
+template <typename T>
+std::vector<T> copy_of(const T* p, std::size_t n) {
+    return n == 0 ? std::vector<T>() : std::vector<T>(p, p + n);
 }
 
-// A float32 tensor of the file, in place (the config's rope factors).
-std::span<const float> f32_tensor(const GgufFile& file, std::string_view name, std::size_t count) {
-    const TensorInfo* info = file.tensor(name);
-    if (info == nullptr) {
-        fail("missing tensor '" + std::string(name) + "'");
-    }
-    if (info->type != TensorType::F32 || info->n_elements() != count) {
-        fail("tensor '" + std::string(name) + "' is not float32 of the expected size");
-    }
-    return {reinterpret_cast<const float*>(info->data.data()), count};
-}
+}  // namespace
 
 ModelConfig Model::parse_config(const GgufFile& file) {
-    ModelConfig config;
-    config.architecture = architecture_of(file);
-    if (config.architecture == Architecture::Qwen4) {
-        return parse_qwen4_config(file);
-    }
-    const auto architecture = file.get<std::string_view>("general.architecture");
-    const std::string prefix = std::string(*architecture) + ".";
-    config.rope_neox = config.architecture != Architecture::Llama && config.architecture != Architecture::SmolLM3;
-    if (config.architecture == Architecture::SmolLM3) {
-        config.no_rope_step = 4;  // llama.cpp's n_no_rope_layer_step
-    }
-    const bool gemma = config.architecture == Architecture::Gemma3 || config.architecture == Architecture::Gemma4;
-    if (gemma) {
-        config.sliding_window = file.get<std::uint32_t>(prefix + "attention.sliding_window").value_or(0);
-        config.rope_base_local = file.get<float>(prefix + "rope.freq_base_swa").value_or(10000.0f);
-        config.rope_scale = 1.0f / file.get<float>(prefix + "rope.scaling.factor").value_or(1.0f);
-        config.final_softcap = file.get<float>(prefix + "final_logit_softcapping").value_or(0.0f);
-        config.gelu = true;
-    }
-    if (config.architecture == Architecture::Phi3) {
-        config.rope_dim = file.get<std::uint32_t>(prefix + "rope.dimension_count").value_or(0);
-        config.rope_attn_factor = file.get<float>(prefix + "rope.scaling.attn_factor").value_or(1.0f);
-        config.rope_original_context =
-                file.get<std::uint32_t>(prefix + "rope.scaling.original_context_length").value_or(0);
-        if (file.tensor("rope_factors_short.weight") != nullptr) {
-            const std::span<const float> fs = f32_tensor(file, "rope_factors_short.weight", config.rope_dim / 2);
-            const std::span<const float> fl = f32_tensor(file, "rope_factors_long.weight", config.rope_dim / 2);
-            config.rope_factors_short.assign(fs.begin(), fs.end());
-            config.rope_factors_long.assign(fl.begin(), fl.end());
-            config.rope_factors = config.rope_factors_short;  // a session with a longer context swaps in the long ones
+    // The whole model's tensor index (a split model's tensors are in its later
+    // shards): the configuration reads a few of them.
+    std::vector<RsGgufTensor> tensors;
+    tensors.reserve(file.tensors().size());
+    for (const TensorInfo& t : file.tensors()) {
+        RsGgufTensor r{};
+        r.name = rs_str(t.name);
+        r.n_dims = static_cast<std::uint32_t>(std::min<std::size_t>(t.dims.size(), 4));
+        for (std::size_t d = 0; d < r.n_dims; ++d) {
+            r.dims[d] = t.dims[d];
         }
+        r.kind = static_cast<std::uint32_t>(t.type);
+        r.offset = t.offset;
+        r.data = {reinterpret_cast<const char*>(t.data.data()), t.data.size()};
+        tensors.push_back(r);
     }
-    if (config.architecture == Architecture::Gemma4) {
-        if (const auto pattern = file.get<GgufArray>(prefix + "attention.sliding_window_pattern")) {
-            // A bool array: one byte per entry.
-            if (pattern->elem_type != GgufType::Bool) {
-                fail("sliding_window_pattern is not a bool array");
-            }
-            for (const std::byte b : pattern->data.subspan(0, static_cast<std::size_t>(pattern->count))) {
-                config.sliding_pattern.push_back(b != std::byte{0} ? 1 : 0);
-            }
-        }
-        config.head_dim_local = file.get<std::uint32_t>(prefix + "attention.key_length_swa").value_or(0);
-        const std::uint32_t shared = file.get<std::uint32_t>(prefix + "attention.shared_kv_layers").value_or(0);
-        config.ple_dim = file.get<std::uint32_t>(prefix + "embedding_length_per_layer_input").value_or(0);
-        config.attention_scale = 1.0f;
-        config.value_norm = true;
-        if (const auto ff = file.get<GgufArray>(prefix + "feed_forward_length")) {
-            const auto widths =
-                    ff->elem_type == GgufType::I32 ? ff->values<std::int32_t>() : std::vector<std::int32_t>();
-            if (widths.empty()) {
-                for (const std::uint32_t w : ff->values<std::uint32_t>()) {
-                    config.ff_dims.push_back(w);
-                }
-            } else {
-                for (const std::int32_t w : widths) {
-                    if (w <= 0) {
-                        fail("non-positive feed-forward width");
-                    }
-                    config.ff_dims.push_back(static_cast<std::uint32_t>(w));
-                }
-            }
-        }
-        if (shared != 0) {
-            config.kv_from_start = config.layer_count - shared;  // set below once layer_count is known
-        }
-    }
+    // BRISK_QSA_BUDGET (testing): a smaller budget, so sparse selection engages within a short text.
+    const char* budget = std::getenv("BRISK_QSA_BUDGET");
+    const auto bytes = file.bytes();
+    RsModelConfigHandle* h = nullptr;
+    RsBuf err{};
+    rust_check(brisk_rs_model_config_parse(
+                       {reinterpret_cast<const char*>(bytes.data()), bytes.size()}, tensors.data(), tensors.size(),
+                       budget != nullptr,
+                       budget != nullptr ? static_cast<std::uint32_t>(std::strtoul(budget, nullptr, 10)) : 0, &h, &err),
+               err);
+    const std::unique_ptr<RsModelConfigHandle, void (*)(RsModelConfigHandle*)> handle(h, brisk_rs_model_config_free);
+    RsModelConfig r{};
+    brisk_rs_model_config_get(h, &r);
 
-    config.embedding_dim = require_u32(file, prefix + "embedding_length");
-    config.layer_count = require_u32(file, prefix + "block_count");
-    if (config.architecture == Architecture::Gemma4) {
-        const std::uint32_t shared = file.get<std::uint32_t>(prefix + "attention.shared_kv_layers").value_or(0);
-        if (shared != 0) {
-            if (shared + 2 > config.layer_count) {
-                fail("more shared K/V layers than layers");
-            }
-            config.kv_from_start = config.layer_count - shared;
-        }
-        if (!config.sliding_pattern.empty() && config.sliding_pattern.size() != config.layer_count) {
-            fail("sliding window pattern length");
-        }
-        if (!config.ff_dims.empty() && config.ff_dims.size() != config.layer_count) {
-            fail("feed_forward_length array length");
-        }
-    }
-    config.head_count = require_u32(file, prefix + "attention.head_count");
-    if (const auto kv = file.get<GgufArray>(prefix + "attention.head_count_kv")) {  // per layer (Gemma 4 12B)
-        if (kv->elem_type == GgufType::I32) {
-            for (const std::int32_t v : kv->values<std::int32_t>()) {
-                config.kv_head_counts.push_back(static_cast<std::uint32_t>(v));
-            }
-        } else {
-            config.kv_head_counts = kv->values<std::uint32_t>();
-        }
-        if (config.kv_head_counts.size() != config.layer_count) {
-            fail("head_count_kv array length");
-        }
-        config.kv_head_count = *std::max_element(config.kv_head_counts.begin(), config.kv_head_counts.end());
-    } else {
-        config.kv_head_count = require_u32(file, prefix + "attention.head_count_kv");
-    }
-    config.feed_forward_dim = config.ff_dims.empty() ? require_u32(file, prefix + "feed_forward_length")
-                                                     : *std::max_element(config.ff_dims.begin(), config.ff_dims.end());
-    config.context_length = require_u32(file, prefix + "context_length");
-    config.rope_base = require_f32(file, prefix + "rope.freq_base");
-    config.rms_epsilon = require_f32(file, prefix + "attention.layer_norm_rms_epsilon");
-
-    if (config.embedding_dim == 0 || config.layer_count == 0 || config.head_count == 0 || config.kv_head_count == 0 ||
-        config.feed_forward_dim == 0 || config.context_length == 0) {
-        fail("a model dimension is zero");
-    }
-    if (config.architecture == Architecture::LFM2) {
-        config.conv_taps = file.get<std::uint32_t>(prefix + "shortconv.l_cache").value_or(0);
-        if (config.conv_taps < 2 || config.conv_taps > 8) {
-            fail("unsupported short-convolution width");
-        }
-    }
-    if (config.architecture == Architecture::Qwen35) {
-        const std::uint32_t interval = file.get<std::uint32_t>(prefix + "full_attention_interval").value_or(0);
-        if (interval == 0) {
-            fail("qwen35: full_attention_interval is missing");
-        }
-        config.ssm_state = require_u32(file, prefix + "ssm.state_size");
-        config.ssm_k_heads = require_u32(file, prefix + "ssm.group_count");
-        config.ssm_v_heads = require_u32(file, prefix + "ssm.time_step_rank");
-        config.ssm_inner = require_u32(file, prefix + "ssm.inner_size");
-        config.ssm_conv = require_u32(file, prefix + "ssm.conv_kernel");
-        if (config.ssm_v_heads == 0 || config.ssm_inner % config.ssm_v_heads != 0 ||
-            config.ssm_v_dim() != config.ssm_state || config.ssm_k_heads != config.ssm_v_heads || config.ssm_conv < 2 ||
-            config.ssm_conv > 8) {
-            fail("qwen35: unsupported DeltaNet shape (equal key and value heads of state_size values are supported)");
-        }
-        if (config.kv_head_counts.empty()) {
-            config.kv_head_counts.assign(config.layer_count, 0);
-            for (std::size_t l = 0; l < config.layer_count; ++l) {
-                if ((l + 1) % interval == 0) {
-                    config.kv_head_counts[l] = config.kv_head_count;
-                }
-            }
-        }
-        config.attention_gate = true;
-        config.rope_dim = file.get<std::uint32_t>(prefix + "rope.dimension_count").value_or(0);
-    }
-    for (std::size_t l = 0; l < config.layer_count; ++l) {
-        const std::uint32_t kv = config.kv_head_count_of(l);
-        if (kv == 0 && (config.architecture == Architecture::LFM2 || config.architecture == Architecture::Qwen35)) {
-            continue;  // a convolution or recurrent layer
-        }
-        if (kv == 0 || config.head_count % kv != 0) {
-            fail("head_count is not a multiple of head_count_kv");
-        }
-        if (config.head_count / kv > kMaxHeadsPerKv) {
-            fail("more than 16 query heads per key/value head is not supported");
-        }
-    }
-
-    // Qwen3 sets the head size explicitly; it is not always embedding_dim / head_count.
-    config.head_dim =
-            file.get<std::uint32_t>(prefix + "attention.key_length").value_or(config.embedding_dim / config.head_count);
-    if (config.head_dim == 0 || config.head_dim % 32 != 0) {
-        fail("head size must be a non-zero multiple of 32");
-    }
-    if (gemma) {
-        config.embedding_scale = std::sqrt(static_cast<float>(config.embedding_dim));
-    }
-    if (config.head_dim_local != 0 && (config.head_dim_local % 32 != 0 || config.head_dim_local > config.head_dim)) {
-        fail("the sliding layers' head size must be a multiple of 32 no larger than the global one");
-    }
-    if (file.get<std::uint32_t>(prefix + "attention.value_length").value_or(config.head_dim) != config.head_dim) {
-        fail("key and value head sizes differ");
-    }
-
-    const TensorInfo* embedding = file.tensor("token_embd.weight");
-    if (embedding == nullptr || embedding->dims.size() != 2 || embedding->dims[0] != config.embedding_dim) {
-        fail("missing or misshapen token_embd.weight");
-    }
-    if (embedding->dims[1] == 0 || embedding->dims[1] > 0x7FFFFFFF) {
-        fail("invalid vocabulary size");
-    }
-    config.vocab_size = static_cast<std::uint32_t>(embedding->dims[1]);
-    return config;
+    static_assert(static_cast<std::uint32_t>(Architecture::Qwen4) == 10, "numbered as rust/src/model_config.rs");
+    ModelConfig c;
+    c.architecture = static_cast<Architecture>(r.architecture);
+    c.vocab_size = r.vocab_size;
+    c.embedding_dim = r.embedding_dim;
+    c.layer_count = r.layer_count;
+    c.head_count = r.head_count;
+    c.kv_head_count = r.kv_head_count;
+    c.head_dim = r.head_dim;
+    c.feed_forward_dim = r.feed_forward_dim;
+    c.context_length = r.context_length;
+    c.rope_base = r.rope_base;
+    c.rms_epsilon = r.rms_epsilon;
+    c.rope_neox = r.rope_neox;
+    c.rope_factors = copy_of(r.rope_factors.ptr, r.rope_factors.len);
+    c.rope_factors_short = copy_of(r.rope_factors_short.ptr, r.rope_factors_short.len);
+    c.rope_factors_long = copy_of(r.rope_factors_long.ptr, r.rope_factors_long.len);
+    c.rope_original_context = r.rope_original_context;
+    c.rope_dim = r.rope_dim;
+    c.rope_attn_factor = r.rope_attn_factor;
+    c.sliding_window = r.sliding_window;
+    c.rope_base_local = r.rope_base_local;
+    c.rope_scale = r.rope_scale;
+    c.embedding_scale = r.embedding_scale;
+    c.final_softcap = r.final_softcap;
+    c.gelu = r.gelu;
+    c.sliding_pattern = copy_of(reinterpret_cast<const std::uint8_t*>(r.sliding_pattern.ptr), r.sliding_pattern.len);
+    c.kv_head_counts = copy_of(r.kv_head_counts.ptr, r.kv_head_counts.len);
+    c.head_dim_local = r.head_dim_local;
+    c.kv_from_start = r.kv_from_start;
+    c.ff_dims = copy_of(r.ff_dims.ptr, r.ff_dims.len);
+    c.ple_dim = r.ple_dim;
+    c.attention_scale = r.attention_scale;
+    c.value_norm = r.value_norm;
+    c.conv_taps = r.conv_taps;
+    c.no_rope_step = r.no_rope_step;
+    c.attention_gate = r.attention_gate;
+    c.ssm_state = r.ssm_state;
+    c.ssm_k_heads = r.ssm_k_heads;
+    c.ssm_v_heads = r.ssm_v_heads;
+    c.ssm_inner = r.ssm_inner;
+    c.ssm_conv = r.ssm_conv;
+    c.ssm_sigmoid_gate = r.ssm_sigmoid_gate;
+    c.hc_count = r.hc_count;
+    c.hc_rank = r.hc_rank;
+    c.expert_count = r.expert_count;
+    c.expert_used = r.expert_used;
+    c.expert_ff = r.expert_ff;
+    c.shared_ff = r.shared_ff;
+    c.indexer_heads = r.indexer_heads;
+    c.indexer_dim = r.indexer_dim;
+    c.qsa_budget = r.qsa_budget;
+    c.qsa_block = r.qsa_block;
+    c.ngram_layer = r.ngram_layer;
+    c.ngram_size = r.ngram_size;
+    c.ngram_heads = r.ngram_heads;
+    c.ngram_dim = r.ngram_dim;
+    c.ngram_conv = r.ngram_conv;
+    c.ngram_eos = r.ngram_eos;
+    c.ngram_multipliers = copy_of(r.ngram_multipliers.ptr, r.ngram_multipliers.len);
+    c.ngram_offsets = copy_of(r.ngram_offsets.ptr, r.ngram_offsets.len);
+    c.ngram_vocab = copy_of(r.ngram_vocab.ptr, r.ngram_vocab.len);
+    c.mtp = r.mtp;
+    c.mtp_block = r.mtp_block;
+    return c;
 }
 
 Model::Model(const GgufFile& file, bool repack) : repack_(repack) {

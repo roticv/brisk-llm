@@ -36,8 +36,6 @@ struct BriskSampler {
 
 namespace {
 
-using brisk::rs_str;
-
 // Runs `f`; what it throws goes to `err` as a message.
 template <typename F>
 bool guard(RsBuf* err, F&& f) {

@@ -38,12 +38,7 @@ std::optional<WeightFormat> weight_format(TensorType type);
 void rms_norm(std::span<const float> x, std::span<const float> weight, float epsilon, std::span<float> out);
 // Rotary embedding of the first rope.size() dimensions; rope holds cos, sin per pair.
 void apply_rope(std::span<float> head, std::span<const float> rope, bool neox);
-std::uint32_t require_u32(const GgufFile& file, const std::string& key);
-float require_f32(const GgufFile& file, const std::string& key);
 
 }  // namespace detail
-
-// Qwen4's configuration (model_qwen4.cpp; Model::parse_config hands over to it).
-ModelConfig parse_qwen4_config(const GgufFile& file);
 
 }  // namespace brisk

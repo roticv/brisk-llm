@@ -1,6 +1,6 @@
 #pragma once
 // The C ABI of brisk's Rust half (rust/src/ffi.rs): the GGUF parser and model
-// downloads (the tokenizer, chat templates and server have their own headers). Strings cross as (pointer, length); a fallible function
+// downloads (the model configuration, tokenizer, chat templates and server have their own headers). Strings cross as (pointer, length); a fallible function
 // returns true or fills `err`, which rust_check turns into std::runtime_error.
 #include <cstddef>
 #include <cstdint>

@@ -46,3 +46,10 @@ path = "fuzz_targets/tool_calls.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "model_config"
+path = "fuzz_targets/model_config.rs"
+test = false
+doc = false
+bench = false

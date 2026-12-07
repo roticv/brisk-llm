@@ -183,8 +183,6 @@ struct Matrix {
 
 // Weights of a Qwen3 model. Float32 and Q4_0 tensors are used directly from
 // the file; 16-bit float tensors are widened into memory owned by the model.
-// The file's architecture, or a failure naming the supported ones.
-Architecture architecture_of(const GgufFile& file);
 
 class Model {
 public:
@@ -265,7 +263,9 @@ public:
     std::size_t ngram_rows() const { return ngram_table_.size() / (ngram_row_bytes_ == 0 ? 1 : ngram_row_bytes_); }
     const std::vector<Layer>& layers() const { return layers_; }
 
-    // The configuration alone, before any weight is loaded (for the memory estimate).
+    // The configuration alone, before any weight is loaded (for the memory
+    // estimate). Parsed and validated in Rust (rust/src/model_config.rs): a
+    // file whose metadata breaks an assumption of the engine fails here.
     static ModelConfig parse_config(const GgufFile& file);
 
 private:

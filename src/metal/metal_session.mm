@@ -486,12 +486,19 @@ struct MetalSession::Impl {
     void map_weights() {
         const ModelConfig& c = model.config();
         token_embd = matrix(model.token_embedding(), "token_embd.weight");
+        // The embedding kernels have no ternary variant (embed_for would read TQ2_0 rows as Q4_0 ones).
+        if (token_embd.format == WeightFormat::TQ2_0) {
+            fail("the Metal backend needs a Q4_0 or K-quant token embedding");
+        }
         if (c.architecture == Architecture::Qwen4) {
             map_qwen4();
             return;
         }
         if (c.ple_dim != 0) {
             ple_table = matrix(model.ple_token_embedding(), "per_layer_token_embd.weight");
+            if (ple_table.format == WeightFormat::TQ2_0) {
+                fail("the Metal backend needs a Q4_0 or K-quant per-layer embedding");
+            }
             ple_proj_norm = floats(model.ple_proj_norm());
             // The projection is BF16 in the file (widened to float by the model); the GPU
             // has no float multiply, so it is quantised to Q8_0 once here.
@@ -508,11 +515,11 @@ struct MetalSession::Impl {
             id<MTLBuffer> q8 = [device newBufferWithBytes:ple_proj_q8.data()
                                                    length:ple_proj_q8.size()
                                                   options:MTLResourceStorageModeShared];
+            if (q8 == nil) {
+                fail("cannot allocate a GPU buffer of " + std::to_string(ple_proj_q8.size()) + " bytes");
+            }
             owned.push_back(q8);
             ple_model_proj = {q8, 0, WeightFormat::Q8_0};
-        }
-        if (token_embd.format == WeightFormat::TQ2_0) {
-            fail("the Metal backend needs a Q4_0 or K-quant token embedding");
         }
         output = matrix(model.output_projection(), "output.weight");
         output_norm = floats(model.output_norm());
@@ -599,6 +606,10 @@ struct MetalSession::Impl {
                 g.ffn_sub_norm = floats(l.feed_forward_sub_norm);
             }
             g.down = matrix(l.down, "ffn_down");
+            // Checked here, not where the layer is encoded: a throw there leaves the encoder open.
+            if (g.out_scale != 1.0f && g.ple_gate.buffer == nil && g.ffn_post_norm.buffer == nil) {
+                fail("a layer output scale without a post-FFN norm is not supported on the GPU");
+            }
             layers.push_back(g);
         }
     }
@@ -688,6 +699,9 @@ struct MetalSession::Impl {
         id<MTLBuffer> copy = [device newBufferWithBytes:v.data()
                                                  length:v.size_bytes()
                                                 options:MTLResourceStorageModeShared];
+        if (copy == nil) {
+            fail("cannot allocate a GPU buffer of " + std::to_string(v.size_bytes()) + " bytes");
+        }
         owned.push_back(copy);
         return {copy, 0};
     }
@@ -806,6 +820,10 @@ struct MetalSession::Impl {
             g.gate_exps = experts(l.gate_exps, block + "ffn_gate_exps", g.gate_stride);
             g.up_exps = experts(l.up_exps, block + "ffn_up_exps", g.up_stride);
             g.down_exps = experts(l.down_exps, block + "ffn_down_exps", g.down_stride);
+            // (Checked here too, for the same reason as the output scale above.)
+            if (g.up_exps.format != g.gate_exps.format || g.up_stride != g.gate_stride) {
+                fail("the gate and up experts differ in format");
+            }
             g.gate = readable(l.gate, block + "ffn_gate_shexp");
             g.up = readable(l.up, block + "ffn_up_shexp");
             g.down = readable(l.down, block + "ffn_down_shexp");
@@ -948,9 +966,35 @@ struct MetalSession::Impl {
                     (!c.has_recurrent() || (c.ssm_qkv_dim() % 64 == 0 && c.ssm_inner % 64 == 0)) &&
                     (c.architecture != Architecture::Qwen4 ||
                      (c.residual_dim() % 64 == 0 && c.hc_rank % 64 == 0 && c.expert_count % 64 == 0 &&
-                      c.expert_ff % 64 == 0 && 2 * qdim % 64 == 0));
+                      c.expert_ff % 64 == 0 && 2 * qdim % 64 == 0 && c.indexer_dim % 64 == 0 &&
+                      std::size_t{c.indexer_heads} * c.indexer_dim % 64 == 0));
+        // The tile kernels cover rows in multiples of 64: every layer's own row counts must be too.
+        tiles_fit = tiles_fit && c.ple_dim % 64 == 0 && std::size_t{c.ple_dim} * c.layer_count % 64 == 0;
+        for (std::size_t l = 0; l < c.layer_count && tiles_fit; ++l) {
+            tiles_fit = c.ff_dim_of(l) % 64 == 0 && std::size_t{c.head_count} * c.head_dim_of(l) % 64 == 0 &&
+                        std::size_t{c.kv_head_count_of(l)} * c.head_dim_of(l) % 64 == 0;
+        }
         if (c.head_dim > 512 || c.head_dim % 8 != 0) {
             fail("attention kernel supports head_dim <= 512, a multiple of 8");
+        }
+        // Constraints of the GPU kernels beyond the CPU's (which the configuration's
+        // validation, rust/src/model_config.rs, already covers), per attention layer.
+        for (std::size_t l = 0; l < c.layer_count; ++l) {
+            if (c.kv_head_count_of(l) == 0) {
+                continue;  // a convolution or DeltaNet layer
+            }
+            // attention_small gives each lane 4 dimensions at lane * 4 + 128 j over the
+            // kernel's whole size class, masked only by the head size: a head between
+            // the classes would read and write past its rows.
+            const std::uint32_t d = c.head_dim_of(l);
+            if (d > 128 && d != 256 && d != 512) {
+                fail("the attention kernels support head sizes up to 128, 256 and 512, not " + std::to_string(d));
+            }
+            // A batched-attention dispatch must fit the scores buffer's kAttentionGroups regions.
+            if (c.kv_head_count_of(l) * std::get<1>(batched_shape(l)) > kAttentionGroups) {
+                fail("the attention kernels support at most " + std::to_string(kAttentionGroups) +
+                     " key/value head blocks per layer");
+            }
         }
         // The batched kernel holds 16 query rows (8 at 512 wide): a threadgroup takes
         // as many of a kv head's query heads as fit (several threadgroups per kv head
@@ -999,6 +1043,9 @@ struct MetalSession::Impl {
         [enc setBytes:&v length:sizeof(T) atIndex:index];
     }
     static void groups(id<MTLComputeCommandEncoder> enc, NSUInteger count, NSUInteger size) {
+        if (count == 0) {
+            return;  // nothing to do (an empty grid is invalid)
+        }
         [enc dispatchThreadgroups:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(size, 1, 1)];
     }
 
@@ -1635,6 +1682,9 @@ struct MetalSession::Impl {
                 1.0f / static_cast<float>(c.hc_count)};
     }
     void dispatch(std::size_t threads) {
+        if (threads == 0) {
+            return;  // nothing to do (Qwen4's n-gram ring with a one-tap conv keeps no rows)
+        }
         [enc dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
