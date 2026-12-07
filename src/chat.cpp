@@ -89,6 +89,13 @@ std::string render_chat(const GgufFile& file, const std::vector<ChatMessage>& me
     return rs_take(out);
 }
 
+std::string render_chat_request(const GgufFile& file, std::string_view request) {
+    const RsChatFile f = chat_file(file);
+    RsBuf out{}, err{};
+    rust_check(brisk_rs_chat_render_request(&f, rs_str(request), &out, &err), err);
+    return rs_take(out);
+}
+
 std::string gemma4_arguments_to_json(std::string_view text) {
     RsBuf out{}, err{};
     rust_check(brisk_rs_gemma4_arguments_to_json(rs_str(text), &out, &err), err);

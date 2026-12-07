@@ -240,3 +240,25 @@ pub unsafe extern "C" fn brisk_rs_gemma4_arguments_to_json(text: RsStr, out: *mu
         })
     }
 }
+
+/// An OpenAI chat request's JSON rendered into a file's prompt, as `brisk serve` renders it
+/// (`brisk template --json`); the errors are the server's (nlohmann's for JSON that does not parse).
+///
+/// # Safety
+/// `file` and `request` must be readable; `out` and `err` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn brisk_rs_chat_render_request(
+    file: *const RsChatFile,
+    request: RsStr,
+    out: *mut RsBuf,
+    err: *mut RsBuf,
+) -> bool {
+    unsafe {
+        run(err, || {
+            let body = chat::json::parse_or_error(request.bytes())?;
+            let rendered = crate::server::request::render_chat_request(&(*file).get(), &body)?;
+            out.write(RsBuf::from_vec(rendered.text));
+            Ok(())
+        })
+    }
+}

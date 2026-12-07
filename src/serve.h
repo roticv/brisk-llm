@@ -1,14 +1,10 @@
 #pragma once
-// An OpenAI-compatible HTTP server over one model: /v1/chat/completions
-// (streaming or not), /v1/completions, /v1/models and /health, so chat
-// front-ends and the OpenAI SDKs can use brisk as they would the API.
+// brisk serve: an OpenAI-compatible HTTP server over one model (/v1/chat/completions,
+// streamed or not, /v1/completions, /v1/models and /health), so chat front-ends and
+// the OpenAI SDKs can use brisk as they would the API. The server is in Rust
+// (rust/src/server.rs); the engine it drives stays C++ (src/engine_ffi.cpp).
 #include <cstddef>
 #include <string>
-#include <vector>
-
-#include "chat.h"
-#include "gguf.h"
-#include "json.hpp"
 
 namespace brisk {
 
@@ -26,12 +22,7 @@ struct ServeOptions {
     std::size_t max_queue = 8;    // requests that may wait for the session; beyond that a 503 with Retry-After
 };
 
-// Serves until the process is killed. Throws std::runtime_error on failure to load or bind.
+// Serves until SIGINT or SIGTERM. Throws std::runtime_error on failure to load or bind.
 int serve(const ServeOptions& options);
-
-// Renders an OpenAI chat request (messages, tools, enable_thinking, ...) into the
-// model's prompt; the parsed messages and options are returned for the caller.
-std::string render_chat_request(const GgufFile& file, const nlohmann::ordered_json& body,
-                                std::vector<ChatMessage>& messages, ChatOptions& co);
 
 }  // namespace brisk

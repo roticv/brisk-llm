@@ -51,9 +51,9 @@ endif()
 target_include_directories(brisk PUBLIC src)
 target_link_libraries(brisk PUBLIC Threads::Threads)
 
-# The Rust half (rust/: the GGUF parser, downloads, tokenizer, chat templates),
-# built by cargo into the build tree as a static library; src/rust_ffi*.h
-# declare its C ABI. Cargo decides what to rebuild, so the
+# The Rust half (rust/: the GGUF parser, downloads, tokenizer, chat templates
+# and HTTP server), built by cargo into the build tree as a static library;
+# src/rust_ffi*.h declare its C ABI. Cargo decides what to rebuild, so the
 # target always runs (a no-op build takes a fraction of a second).
 find_program(CARGO cargo HINTS $ENV{HOME}/.cargo/bin /opt/homebrew/opt/rustup/bin REQUIRED)
 set(BRISK_RS_DIR ${CMAKE_BINARY_DIR}/rust)
@@ -93,15 +93,11 @@ if(BRISK_METAL)
     target_compile_definitions(brisk PUBLIC BRISK_METAL=1)
 endif()
 
-# The HTTP server: cpp-httplib and nlohmann/json, vendored in third_party/ (MIT).
-add_library(brisk_server STATIC src/server.cpp third_party/cpp-httplib/httplib.cpp)
-target_include_directories(brisk_server PUBLIC third_party/cpp-httplib third_party/nlohmann)
-set_source_files_properties(third_party/cpp-httplib/httplib.cpp PROPERTIES COMPILE_OPTIONS "-w")  # vendored: its warnings are not ours
-target_link_libraries(brisk_server PUBLIC brisk Threads::Threads)
-
-add_executable(brisk-cli src/main.cpp)
+# The HTTP server is in the Rust library (rust/src/server.rs); src/engine_ffi.cpp
+# gives it the engine.
+add_executable(brisk-cli src/main.cpp src/engine_ffi.cpp)
 set_target_properties(brisk-cli PROPERTIES OUTPUT_NAME brisk)
-target_link_libraries(brisk-cli PRIVATE brisk_server)
+target_link_libraries(brisk-cli PRIVATE brisk)
 if(BRISK_STATIC AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(brisk-cli PRIVATE -static)
 endif()

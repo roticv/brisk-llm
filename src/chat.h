@@ -71,4 +71,9 @@ std::string render_chat(ChatFormat format, const std::vector<ChatMessage>& messa
 // The same for a file: its format and its default system prompt.
 std::string render_chat(const GgufFile& file, const std::vector<ChatMessage>& messages, ChatOptions options = {});
 
+// An OpenAI chat request's JSON (messages, tools, enable_thinking, ...) rendered into the
+// file's prompt, as brisk serve renders it. Throws std::runtime_error with the server's
+// message (nlohmann/json's for JSON that does not parse).
+std::string render_chat_request(const GgufFile& file, std::string_view request);
+
 }  // namespace brisk

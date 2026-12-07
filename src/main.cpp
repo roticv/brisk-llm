@@ -28,8 +28,8 @@
 #include "catalog.h"
 #include "chat.h"
 #include "memory.h"
-#include "server.h"
 #include "sampler.h"
+#include "serve.h"
 #include "speculative.h"
 #include "tokenizer.h"
 
@@ -621,11 +621,9 @@ int run(const std::vector<std::string>& args) {
         if (args.size() == 4 && args[2] == "--json") {
             const brisk::ModelFiles files(args[1]);
             const brisk::GgufFile& file = files.gguf();
-            std::ifstream in(args[3]);
-            const nlohmann::ordered_json body = nlohmann::ordered_json::parse(in);
-            std::vector<brisk::ChatMessage> messages;
-            brisk::ChatOptions co;
-            const std::string text = brisk::render_chat_request(file, body, messages, co);
+            std::ifstream in(args[3], std::ios::binary);  // unreadable: empty, which the JSON parse refuses
+            const std::string request{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+            const std::string text = brisk::render_chat_request(file, request);
             std::fwrite(text.data(), 1, text.size(), stdout);
             return 0;
         }

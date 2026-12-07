@@ -33,5 +33,7 @@ bool brisk_rs_chat_default_system(const RsChatFile* file, RsBuf* out, RsBuf* err
 bool brisk_rs_chat_template_has_tools(const RsChatFile* file, bool* out, RsBuf* err);
 bool brisk_rs_chat_format_has_tools(std::uint32_t format);
 bool brisk_rs_gemma4_arguments_to_json(RsStr text, RsBuf* out, RsBuf* err);
+// An OpenAI chat request's JSON rendered into the file's prompt, as brisk serve renders it.
+bool brisk_rs_chat_render_request(const RsChatFile* file, RsStr request, RsBuf* out, RsBuf* err);
 
 }  // extern "C"

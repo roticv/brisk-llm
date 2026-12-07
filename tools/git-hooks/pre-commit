@@ -14,7 +14,7 @@ fi
 
 status=0
 files=$(git diff --cached --name-only --diff-filter=ACMR -- \
-    '*.cpp' '*.h' '*.mm' '*.metal' '*.inc' | grep -v '^third_party/')
+    '*.cpp' '*.h' '*.mm' '*.metal' '*.inc')
 
 for f in $files; do
     # clang-format has no Metal mode; Metal is C++ to it.
