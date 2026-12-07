@@ -103,7 +103,7 @@ const OUT_OF_RANGE: u32 = 0xFFFF_FFFF;
 const LETTER: u8 = 1;
 const NUMBER: u8 = 2;
 const SPACE: u8 = 4;
-const MARK: u8 = 8; // set only where marks count (Qwen3.5)
+const MARK: u8 = 8; // set only where marks count (Qwen3.5, GPT-4o)
 
 /// The text's characters with their classes, computed once.
 struct Chars<'a> {
@@ -294,21 +294,24 @@ fn pretokenize_smollm(text: &[u8]) -> Vec<&[u8]> {
 }
 
 /// o200k (GPT-4o, Phi-4): llama.cpp runs its adapted regex with std::regex over
-/// the collapsed text, so "upper" means a letter that is not ASCII a-z and
-/// "lower" a letter that is not ASCII A-Z (every non-ASCII letter is both):
+/// the collapsed text, so "upper" means a letter or combining mark that is not
+/// ASCII a-z and "lower" one that is not ASCII A-Z (every non-ASCII letter and
+/// every mark is both; the lookaheads are `(?=[\p{L}\p{M}])`, so a mark stays in
+/// its word, while the prefix and the other-character run still take marks):
 ///   `[^\r\n\p{L}\p{N}]?U*L+C? | [^\r\n\p{L}\p{N}]?U+L*C? | \p{N}{1,3} |`
 ///   ` ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+`
 /// with C a case-insensitive contraction ('s 't 're 've 'm 'll 'd), the
 /// alternatives tried in order and the optional prefix greedily. \s is ASCII
 /// whitespace or, through the collapse, any Unicode whitespace.
 fn pretokenize_gpt4o(text: &[u8]) -> Vec<&[u8]> {
-    let c = Chars::new(text, false);
+    let c = Chars::new(text, true);
     let n = c.n();
     let letter = |p: usize| c.has(p, LETTER);
     let number = |p: usize| c.has(p, NUMBER);
     let space = |p: usize| c.has(p, SPACE); // the White_Space property is \s on ASCII too
-    let upper = |p: usize| letter(p) && !(u32::from(b'a')..=u32::from(b'z')).contains(&c.cp(p));
-    let lower = |p: usize| letter(p) && !(u32::from(b'A')..=u32::from(b'Z')).contains(&c.cp(p));
+    let wordish = |p: usize| c.has(p, LETTER | MARK); // (?=[\p{L}\p{M}])
+    let upper = |p: usize| wordish(p) && !(u32::from(b'a')..=u32::from(b'z')).contains(&c.cp(p));
+    let lower = |p: usize| wordish(p) && !(u32::from(b'A')..=u32::from(b'Z')).contains(&c.cp(p));
     let newline = |p: usize| p < n && is_newline(c.cp(p));
     // The two letter alternatives from p (after the optional prefix): the
     // match end, or 0. `first_upper` is alternative 2 (U+ then L*).
@@ -1389,6 +1392,9 @@ mod tests {
         assert_eq!(split("HelloWorld 12345", Gpt4o), ["Hello", "World", " ", "123", "45"]);
         assert_eq!(split("a.b/\n", Gpt4o), ["a", ".b", "/\n"]);
         assert_eq!(split("I'M ok", Gpt4o), ["I'M", " ok"]);
+        // Combining marks stay in their word (llama.cpp's lookahead is [\p{L}\p{M}]).
+        assert_eq!(split("हिन्दी में", Gpt4o), ["हिन्दी", " में"]);
+        assert_eq!(split("e\u{301}x", Gpt4o), ["e\u{301}x"]);
         // Qwen3.5: combining marks join the letters.
         assert_eq!(split("e\u{301}x", Qwen35), ["e\u{301}x"]);
         assert_eq!(split("e\u{301}x", Qwen2), ["e", "\u{301}x"]);
