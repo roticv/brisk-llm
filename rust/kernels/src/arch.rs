@@ -9,7 +9,10 @@
 //!
 //! `sdot`, `smmla` and `usmmla` must only run on a CPU that has them: they are
 //! used only inside functions compiled with the matching target features,
-//! which `dispatch` calls only after detecting the features.
+//! which `dispatch` calls only after detecting the features. Each template
+//! names its extension (`.arch_extension`) for the assembler, as the wrapper
+//! itself is compiled without the feature (in a debug build it is not always
+//! inlined, and a generic AArch64 target, as on Linux, lacks the feature).
 
 use std::arch::aarch64::*;
 use std::arch::asm;
@@ -42,7 +45,7 @@ pub unsafe fn sdot(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
     let mut acc = acc;
     // SAFETY: register-only; the caller runs only where dotprod is present.
     unsafe {
-        asm!("sdot {0:v}.4s, {1:v}.16b, {2:v}.16b", inout(vreg) acc, in(vreg) a, in(vreg) b,
+        asm!(".arch_extension dotprod", "sdot {0:v}.4s, {1:v}.16b, {2:v}.16b", inout(vreg) acc, in(vreg) a, in(vreg) b,
              options(pure, nomem, nostack, preserves_flags));
     }
     acc
@@ -54,7 +57,7 @@ pub unsafe fn smmla(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
     let mut acc = acc;
     // SAFETY: register-only; the caller runs only where i8mm is present.
     unsafe {
-        asm!("smmla {0:v}.4s, {1:v}.16b, {2:v}.16b", inout(vreg) acc, in(vreg) a, in(vreg) b,
+        asm!(".arch_extension i8mm", "smmla {0:v}.4s, {1:v}.16b, {2:v}.16b", inout(vreg) acc, in(vreg) a, in(vreg) b,
              options(pure, nomem, nostack, preserves_flags));
     }
     acc
@@ -66,7 +69,7 @@ pub unsafe fn usmmla(acc: int32x4_t, a: uint8x16_t, b: int8x16_t) -> int32x4_t {
     let mut acc = acc;
     // SAFETY: register-only; the caller runs only where i8mm is present.
     unsafe {
-        asm!("usmmla {0:v}.4s, {1:v}.16b, {2:v}.16b", inout(vreg) acc, in(vreg) a, in(vreg) b,
+        asm!(".arch_extension i8mm", "usmmla {0:v}.4s, {1:v}.16b, {2:v}.16b", inout(vreg) acc, in(vreg) a, in(vreg) b,
              options(pure, nomem, nostack, preserves_flags));
     }
     acc
