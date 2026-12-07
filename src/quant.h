@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 #include "rust_ffi_quant.h"
 
@@ -297,49 +296,5 @@ inline void dequantize_tq2_0(const BlockTQ2_0* blocks, float* out, std::size_t c
 // Activation bits a format's kernels take: 8, or 7 for the lookup-table ternary
 // layout (a pair's partial sum must fit a byte; it costs BitNet 0.08% perplexity).
 inline int activation_bits(WeightFormat format) { return brisk_rs_activation_bits(static_cast<std::uint32_t>(format)); }
-
-// The scalar dot products the generic kernels are built from (src/quant_dot.cpp).
-
-template <typename Block>
-constexpr std::size_t block_elements_of() {
-    return std::is_same_v<Block, BlockQ4_0> || std::is_same_v<Block, BlockQ4_1> || std::is_same_v<Block, BlockQ5_0> ||
-                           std::is_same_v<Block, BlockQ8_0> || std::is_same_v<Block, BlockQ4_0x4> ||
-                           std::is_same_v<Block, BlockQ5_0x4>
-                   ? kBlockSize
-                   : kSuperBlockSize;  // Q4_K, Q6_K, TQ2_0 and the grouped K-quant layouts
-}
-
-// Decodes the 256 6-bit values of a Q6_K block, offset removed, in weight order.
-void unpack_q6_k(const BlockQ6_K& block, std::int8_t* q);
-
-// Dot products of one weight row with quantised activations, over `blocks` blocks.
-float dot_q4_0_q8_0(const BlockQ4_0* w, const BlockQ8_0* x, std::size_t blocks);
-// All four rows of a packed group at once: out[0..3].
-void dot_q4_0x4_q8_0(const BlockQ4_0x4* w, const BlockQ8_0* x, std::size_t blocks, float out[4]);
-void dot_q5_0x4_q8_0(const BlockQ5_0x4* w, const BlockQ8_0* x, std::size_t blocks, float out[4]);
-float dot_q4_1_q8_0(const BlockQ4_1* w, const BlockQ8_0* x, std::size_t blocks);
-float dot_q5_0_q8_0(const BlockQ5_0* w, const BlockQ8_0* x, std::size_t blocks);
-float dot_q8_0_q8_0(const BlockQ8_0* w, const BlockQ8_0* x, std::size_t blocks);
-float dot_q4_k_q8_k(const BlockQ4_K* w, const BlockQ8_K* x, std::size_t blocks);
-float dot_q5_k_q8_k(const BlockQ5_K* w, const BlockQ8_K* x, std::size_t blocks);
-float dot_q6_k_q8_k(const BlockQ6_K* w, const BlockQ8_K* x, std::size_t blocks);
-float dot_tq2_0_q8_k(const BlockTQ2_0* w, const BlockQ8_K* x, std::size_t blocks);
-// All four rows of a packed ternary group at once: out[0..3].
-void dot_tq2_0x4_q8_k(const BlockTQ2_0x4* w, const BlockQ8_K* x, std::size_t blocks, float out[4]);
-// The 16 rows of a lookup-layout group against one activation row (exact, any activation width).
-void dot_tq2_0x16_q8_k(const BlockTQ2_0x16* w, const BlockQ8_K* x, std::size_t blocks, float out[16]);
-void dot_q4_kx4_q8_k(const BlockQ4_Kx4* w, const BlockQ8_K* x, std::size_t blocks, float out[4]);
-void dot_q6_kx4_q8_k(const BlockQ6_Kx4* w, const BlockQ8_K* x, std::size_t blocks, float out[4]);
-
-// Unpacks the 6-bit scale and minimum of sub-block j (0-7) of a Q4_K block.
-inline void q4_k_scale_min(const std::uint8_t* scales, int j, std::uint8_t& scale, std::uint8_t& min) {
-    if (j < 4) {
-        scale = scales[j] & 63;
-        min = scales[j + 4] & 63;
-    } else {
-        scale = static_cast<std::uint8_t>((scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4));
-        min = static_cast<std::uint8_t>((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
-    }
-}
 
 }  // namespace brisk

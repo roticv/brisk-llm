@@ -3,7 +3,7 @@ name = "brisk-kernels"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "brisk-llm's quantised weight formats and their conversions, linked into the C++ binary through the brisk crate"
+description = "brisk-llm's quantised weight formats and CPU kernels (NEON, dotprod and i8mm on AArch64, portable loops elsewhere), linked into the C++ binary through the brisk crate"
 license = "MIT"
 publish = false
 

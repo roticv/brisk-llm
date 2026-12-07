@@ -23,16 +23,12 @@ endif()
 find_package(Threads REQUIRED)
 
 add_library(brisk
-    src/cpu_features.cpp
     src/engine.cpp
     src/gguf.cpp
-    src/kernels.cpp
-    src/kernels_f32.cpp
     src/mapped_file.cpp
     src/model_files.cpp
     src/model.cpp
     src/model_qwen4.cpp
-    src/quant_dot.cpp
     src/sampler.cpp
     src/chat.cpp
     src/memory.cpp
@@ -41,21 +37,15 @@ add_library(brisk
     src/thread_pool.cpp
     src/tokenizer.cpp
 )
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-    # Each instruction-set variant lives in its own file built with its own
-    # flags; the right one is picked at runtime (src/kernels.cpp).
-    target_sources(brisk PRIVATE src/kernels_neon.cpp src/kernels_dotprod.cpp src/kernels_i8mm.cpp)
-    set_source_files_properties(src/kernels_dotprod.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod")
-    set_source_files_properties(src/kernels_i8mm.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod+i8mm")
-endif()
 target_include_directories(brisk PUBLIC src)
 target_link_libraries(brisk PUBLIC Threads::Threads)
 
 # The Rust half (rust/: the GGUF parser, downloads, tokenizer, chat templates
-# and HTTP server; rust/kernels: the quantised formats), built by cargo into
-# the build tree as a static library; src/rust_ffi*.h declare its C ABI.
-# Cargo decides what to rebuild, so the target always runs (a no-op build
-# takes a fraction of a second).
+# and HTTP server; rust/kernels: the quantised formats and the CPU kernels,
+# each instruction-set variant picked at runtime), built by cargo into the
+# build tree as a static library; src/rust_ffi*.h declare its C ABI. Cargo
+# decides what to rebuild, so the target always runs (a no-op build takes a
+# fraction of a second).
 find_program(CARGO cargo HINTS $ENV{HOME}/.cargo/bin /opt/homebrew/opt/rustup/bin REQUIRED)
 set(BRISK_RS_DIR ${CMAKE_BINARY_DIR}/rust)
 set(BRISK_RS_LIB ${BRISK_RS_DIR}/release/${CMAKE_STATIC_LIBRARY_PREFIX}brisk_rs${CMAKE_STATIC_LIBRARY_SUFFIX})

@@ -14,7 +14,7 @@ A small LLM inference engine in C++20, built for two machines: a MacBook Air M4 
 
 ## Build
 
-Needs CMake 3.20+, Ninja, a C++20 compiler (Apple clang 17 and GCC 14 are used) and Rust 1.85+ (from [rustup](https://rustup.rs)). The engine (model, kernels, Metal) is C++; what reads untrusted input (the GGUF parser, downloads, tokenizer, chat templates, the HTTP server) is Rust, in `rust/`, built by CMake into the same binary.
+Needs CMake 3.20+, Ninja, a C++20 compiler (Apple clang 17 and GCC 14 are used) and Rust 1.85+ (from [rustup](https://rustup.rs)). The engine (model, threading, Metal) is C++; what reads untrusted input (the GGUF parser, downloads, tokenizer, chat templates, the HTTP server) is Rust, in `rust/`, and so are the quantised formats and the CPU kernels (`rust/kernels`), all built by CMake into the same binary.
 
 ```
 cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release

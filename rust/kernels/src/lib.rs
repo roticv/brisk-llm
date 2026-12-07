@@ -1,26 +1,48 @@
-//! brisk-llm's quantised weight formats: the block layouts (byte-compatible
-//! with GGUF/ggml and with the C++ structs in `src/quant.h`, which alias file
-//! bytes and which the Metal backend reads) and their conversions.
+//! brisk-llm's quantised weight formats and CPU kernels: the block layouts
+//! (byte-compatible with GGUF/ggml and with the C++ structs in `src/quant.h`,
+//! which alias file bytes and which the Metal backend reads), their
+//! conversions, and the matrix-vector kernels with one implementation per
+//! instruction set, chosen at run time (`dispatch`).
 //!
-//! The C++ engine reaches this through `brisk`'s `ffi_quant`, so the
-//! functions take raw pointers as the C++ API does. Every `unsafe fn` here has
-//! the same contract: pointers are valid for the number of elements or blocks
-//! the arguments describe (`count` floats, or `count / block size` blocks),
-//! and outputs do not overlap inputs. Shapes are the C++ caller's to check:
-//! these functions trust them, as the C++ did.
+//! The C++ engine reaches all of this through `brisk`'s `ffi_quant` and
+//! `ffi_kernels`, so the functions take raw pointers as the C++ API does.
+//! Every `unsafe fn` here has the same contract: pointers are valid for the
+//! number of elements or blocks the arguments describe (`count` floats, or
+//! `count / block size` blocks; `rows * cols / block size` weight blocks and
+//! `n` activation rows of `cols / block size` blocks for the kernels), and
+//! outputs do not overlap inputs. Shapes are the C++ caller's to check: these
+//! functions trust them, as the C++ did.
 //!
 //! This is its own crate so that its release build can turn off overflow
-//! checks (see the workspace `Cargo.toml`): its integer arithmetic is on
-//! block counts and quantised values the loader has already bounded, and
-//! checks in inner loops would cost. Debug builds (the tests) keep the checks.
+//! checks (see the workspace `Cargo.toml`): the kernels' integer arithmetic
+//! is on block counts and quantised values the loader has already bounded,
+//! and checks in their inner loops would cost. Debug builds (the tests) keep
+//! the checks.
 //!
-//! Floating-point results are bit-identical to the C++ they replace: the same
-//! instructions in the same order, including the fused multiply-adds that
-//! clang formed from `a * b + c` within one expression (`fmadd` below).
+//! Floating-point results are bit-identical to the C++ kernels they replace:
+//! the same instructions in the same order, including the fused multiply-adds
+//! that clang formed from `a * b + c` within one expression (`fmadd` below,
+//! and `vfmaq_f32` where the C++ wrote `vmlaq_f32`).
 #![allow(clippy::missing_safety_doc)] // the contract above covers every unsafe fn
+#![allow(clippy::too_many_arguments)] // the kernel signatures are the C++ ones
+#![allow(clippy::needless_range_loop)] // the kernels index parallel register arrays in step, as the C++ does
 
+pub mod dispatch;
+pub mod f32;
 pub mod half;
 pub mod quant;
+
+#[cfg(target_arch = "aarch64")]
+mod arch;
+mod generic;
+#[cfg(target_arch = "aarch64")]
+mod neon;
+#[cfg(target_arch = "aarch64")]
+mod neon_common;
+#[cfg(target_arch = "aarch64")]
+mod neon_dotprod;
+#[cfg(target_arch = "aarch64")]
+mod neon_i8mm;
 
 /// Weights per block for Q4_0, Q4_1, Q5_0 and Q8_0.
 pub const BLOCK_SIZE: usize = 32;
