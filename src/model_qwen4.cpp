@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
@@ -39,6 +40,10 @@ namespace brisk {
 using namespace detail;
 
 namespace {
+
+// A score for a top-k selection with NaN below every number, so comparisons of it are a strict
+// weak ordering (std::partial_sort and std::nth_element need one).
+float nan_lowest(float v) { return std::isnan(v) ? -std::numeric_limits<float>::infinity() : v; }
 
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
@@ -502,9 +507,12 @@ void Session::forward_moe(std::size_t l, std::size_t n) {
             kernels::softmax_f32(probs);
             std::vector<std::uint32_t> index(experts);
             std::iota(index.begin(), index.end(), 0u);
+            // NaN (non-finite weights or activations) ranks lowest: the comparison must stay a
+            // strict weak ordering, or partial_sort's behaviour is undefined.
             std::partial_sort(index.begin(), index.begin() + static_cast<std::ptrdiff_t>(used), index.end(),
                               [&](std::uint32_t a, std::uint32_t b) {
-                                  return probs[a] > probs[b] || (probs[a] == probs[b] && a < b);
+                                  const float pa = nan_lowest(probs[a]), pb = nan_lowest(probs[b]);
+                                  return pa > pb || (pa == pb && a < b);
                               });
             float sum = 0.0f;
             for (std::size_t k = 0; k < used; ++k) {
@@ -786,7 +794,8 @@ void Session::qsa_select(std::size_t l, std::size_t n) {
         std::iota(order.begin(), order.end(), 0u);
         std::nth_element(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(budget), order.end(),
                          [&](std::uint32_t a, std::uint32_t b) {
-                             return score[a] > score[b] || (score[a] == score[b] && a < b);
+                             const float sa = nan_lowest(score[a]), sb = nan_lowest(score[b]);
+                             return sa > sb || (sa == sb && a < b);
                          });
         for (std::size_t i = 0; i < budget; ++i) {
             keep[order[i]] = 1;

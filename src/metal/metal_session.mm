@@ -119,6 +119,11 @@ constexpr std::size_t kTernaryRows = 8;   // row streams per simdgroup of the te
 id<MTLComputePipelineState> tile_pipeline(id<MTLDevice> device, id<MTLLibrary> library, uint32_t format) {
     MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
     [constants setConstantValue:&format type:MTLDataTypeUInt atIndex:0];
+    // Not the grouped (expert) tile; its token count is set too, unused, because Metal's
+    // validation layer requires every constant the function declares (MTL_SHADER_VALIDATION).
+    const bool grouped = false;
+    [constants setConstantValue:&grouped type:MTLDataTypeBool atIndex:6];
+    [constants setConstantValue:&kExpertTile type:MTLDataTypeUInt atIndex:7];
     NSError* error = nil;
     id<MTLFunction> fn = [library newFunctionWithName:@"matmul_q4_0_mm" constantValues:constants error:&error];
     if (fn == nil) {

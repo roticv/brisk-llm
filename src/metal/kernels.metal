@@ -2100,6 +2100,10 @@ struct MoeParams {
                   // of a few tokens, which needs neither moe_group's sort nor moe_gather
 };
 
+// NaN by its bits: the library is compiled with fast math, under which isnan() and
+// comparisons with NaN may be assumed away.
+inline bool nan_bits(float x) { return (as_type<uint>(x) & 0x7fffffffu) > 0x7f800000u; }
+
 kernel void moe_route(device const float* logits [[buffer(0)]], device const float* x [[buffer(1)]],
                       device const float* shared_w [[buffer(2)]], device uint* choice [[buffer(3)]],
                       device float* weight [[buffer(4)]], device float* shared_scale [[buffer(5)]],
@@ -2138,13 +2142,17 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device const flo
         prob[e] *= inv;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Top `used`, one per round: the largest probability, the lowest index among equals.
+    // Top `used`, one per round: the largest probability, the lowest index among equals. A
+    // NaN probability (from non-finite router weights or activations) ranks below every real
+    // one but above a taken expert (-2), so each round still picks an unused, valid expert:
+    // the expert index sizes reads of the expert weights (and the pick is clamped as well).
     for (uint k = 0; k < p.used; ++k) {
         float v = -1.0f;
         uint idx = 0xFFFFFFFFu;
         for (uint e = tid; e < p.experts; e += 256) {
-            if (prob[e] > v) {
-                v = prob[e];
+            const float pe = nan_bits(prob[e]) ? -0.5f : prob[e];
+            if (pe > v) {
+                v = pe;
                 idx = e;
             }
         }
@@ -2164,9 +2172,9 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device const flo
                     bi = best_i[i];
                 }
             }
-            picked[k] = bi;
-            weight[t * p.used + k] = bv;
-            prob[bi] = -2.0f;  // taken
+            picked[k] = min(bi, p.experts - 1u);     // a valid expert whatever the scores were
+            weight[t * p.used + k] = max(bv, 0.0f);  // a NaN's -0.5 weighs nothing
+            prob[bi] = -2.0f;                        // taken
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
