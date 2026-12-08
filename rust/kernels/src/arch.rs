@@ -51,18 +51,6 @@ pub unsafe fn sdot(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
     acc
 }
 
-/// `acc + A B^T` for A, B as 2x8 signed matrices: `smmla` (FEAT_I8MM).
-#[inline(always)]
-pub unsafe fn smmla(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
-    let mut acc = acc;
-    // SAFETY: register-only; the caller runs only where i8mm is present.
-    unsafe {
-        asm!(".arch_extension i8mm", "smmla {0:v}.4s, {1:v}.16b, {2:v}.16b", inout(vreg) acc, in(vreg) a, in(vreg) b,
-             options(pure, nomem, nostack, preserves_flags));
-    }
-    acc
-}
-
 /// `acc + A B^T` with A unsigned, B signed: `usmmla` (FEAT_I8MM).
 #[inline(always)]
 pub unsafe fn usmmla(acc: int32x4_t, a: uint8x16_t, b: int8x16_t) -> int32x4_t {
@@ -131,4 +119,89 @@ pub unsafe fn mull_pair_sum(a0: int8x16_t, b0: int8x16_t, a1: int8x16_t, b1: int
         );
     }
     out
+}
+
+/// Two rows' 4-step `smmla` chains against the same activations, from zero:
+/// `(sum_k a0[k] x b[k], sum_k a1[k] x b[k])` (FEAT_I8MM). One `asm!` with the
+/// chains interleaved, so the second overlaps the first's latency (separate
+/// `asm!` blocks are scheduling boundaries, which kept them apart).
+#[inline(always)]
+pub unsafe fn smmla4x2(a0: &[int8x16_t; 4], a1: &[int8x16_t; 4], b: &[int8x16_t; 4]) -> (int32x4_t, int32x4_t) {
+    let (s0, s1): (int32x4_t, int32x4_t);
+    // SAFETY: register-only; the caller runs only where i8mm is present.
+    unsafe {
+        asm!(
+            ".arch_extension i8mm",
+            "movi {s0:v}.2d, #0",
+            "movi {s1:v}.2d, #0",
+            "smmla {s0:v}.4s, {a00:v}.16b, {b0:v}.16b",
+            "smmla {s1:v}.4s, {a10:v}.16b, {b0:v}.16b",
+            "smmla {s0:v}.4s, {a01:v}.16b, {b1:v}.16b",
+            "smmla {s1:v}.4s, {a11:v}.16b, {b1:v}.16b",
+            "smmla {s0:v}.4s, {a02:v}.16b, {b2:v}.16b",
+            "smmla {s1:v}.4s, {a12:v}.16b, {b2:v}.16b",
+            "smmla {s0:v}.4s, {a03:v}.16b, {b3:v}.16b",
+            "smmla {s1:v}.4s, {a13:v}.16b, {b3:v}.16b",
+            s0 = out(vreg) s0, s1 = out(vreg) s1,
+            a00 = in(vreg) a0[0], a01 = in(vreg) a0[1], a02 = in(vreg) a0[2], a03 = in(vreg) a0[3],
+            a10 = in(vreg) a1[0], a11 = in(vreg) a1[1], a12 = in(vreg) a1[2], a13 = in(vreg) a1[3],
+            b0 = in(vreg) b[0], b1 = in(vreg) b[1], b2 = in(vreg) b[2], b3 = in(vreg) b[3],
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    (s0, s1)
+}
+
+/// Two rows' 4-step `usmmla` chains against the same activations, from zero:
+/// `(sum_k a0[k] x b[k], sum_k a1[k] x b[k])` (FEAT_I8MM). One `asm!` with the
+/// chains interleaved, so the second overlaps the first's latency (separate
+/// `asm!` blocks are scheduling boundaries, which kept them apart).
+#[inline(always)]
+pub unsafe fn usmmla4x2(a0: &[uint8x16_t; 4], a1: &[uint8x16_t; 4], b: &[int8x16_t; 4]) -> (int32x4_t, int32x4_t) {
+    let (s0, s1): (int32x4_t, int32x4_t);
+    // SAFETY: register-only; the caller runs only where i8mm is present.
+    unsafe {
+        asm!(
+            ".arch_extension i8mm",
+            "movi {s0:v}.2d, #0",
+            "movi {s1:v}.2d, #0",
+            "usmmla {s0:v}.4s, {a00:v}.16b, {b0:v}.16b",
+            "usmmla {s1:v}.4s, {a10:v}.16b, {b0:v}.16b",
+            "usmmla {s0:v}.4s, {a01:v}.16b, {b1:v}.16b",
+            "usmmla {s1:v}.4s, {a11:v}.16b, {b1:v}.16b",
+            "usmmla {s0:v}.4s, {a02:v}.16b, {b2:v}.16b",
+            "usmmla {s1:v}.4s, {a12:v}.16b, {b2:v}.16b",
+            "usmmla {s0:v}.4s, {a03:v}.16b, {b3:v}.16b",
+            "usmmla {s1:v}.4s, {a13:v}.16b, {b3:v}.16b",
+            s0 = out(vreg) s0, s1 = out(vreg) s1,
+            a00 = in(vreg) a0[0], a01 = in(vreg) a0[1], a02 = in(vreg) a0[2], a03 = in(vreg) a0[3],
+            a10 = in(vreg) a1[0], a11 = in(vreg) a1[1], a12 = in(vreg) a1[2], a13 = in(vreg) a1[3],
+            b0 = in(vreg) b[0], b1 = in(vreg) b[1], b2 = in(vreg) b[2], b3 = in(vreg) b[3],
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    (s0, s1)
+}
+
+/// `usmmla4x2` with chains of two: `(a0[0] x b[0] + a0[1] x b[1], a1[0] x b[0] + a1[1] x b[1])`.
+#[inline(always)]
+pub unsafe fn usmmla2x2(a0: [uint8x16_t; 2], a1: [uint8x16_t; 2], b: [int8x16_t; 2]) -> (int32x4_t, int32x4_t) {
+    let (s0, s1): (int32x4_t, int32x4_t);
+    // SAFETY: register-only; the caller runs only where i8mm is present.
+    unsafe {
+        asm!(
+            ".arch_extension i8mm",
+            "movi {s0:v}.2d, #0",
+            "movi {s1:v}.2d, #0",
+            "usmmla {s0:v}.4s, {a00:v}.16b, {b0:v}.16b",
+            "usmmla {s1:v}.4s, {a10:v}.16b, {b0:v}.16b",
+            "usmmla {s0:v}.4s, {a01:v}.16b, {b1:v}.16b",
+            "usmmla {s1:v}.4s, {a11:v}.16b, {b1:v}.16b",
+            s0 = out(vreg) s0, s1 = out(vreg) s1,
+            a00 = in(vreg) a0[0], a01 = in(vreg) a0[1], a10 = in(vreg) a1[0], a11 = in(vreg) a1[1],
+            b0 = in(vreg) b[0], b1 = in(vreg) b[1],
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    (s0, s1)
 }

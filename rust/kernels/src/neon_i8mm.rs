@@ -12,13 +12,12 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::addr_of;
 
-use crate::arch::{cvt_f32_f16, smmla, usmmla};
+use crate::arch::{cvt_f32_f16, smmla4x2, usmmla, usmmla2x2, usmmla4x2};
 use crate::neon_common::{self as nc, Q4_0, Q5_0, Q8_0, Unpack};
 use crate::neon_dotprod::{
     Sdot, matvec_q4_0x4_dotprod, matvec_q4_kx4_dotprod, matvec_q5_0x4_dotprod, matvec_q6_kx4_dotprod,
     matvec_tq2_0x4_dotprod, unpack_q6_kx4_group,
 };
-use crate::quant::q4_k_scale_min;
 use crate::{
     BLOCK_SIZE, BlockQ4_0, BlockQ4_0x4, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ6_Kx4, BlockQ8_0, BlockQ8_K,
     BlockTQ2_0x4, SUPER_BLOCK_SIZE,
@@ -112,17 +111,6 @@ unsafe fn token_scales(d0: u16, d1: u16) -> float32x4_t {
     }
 }
 
-#[inline(always)]
-unsafe fn mmla4(a: &[int8x16_t; 4], b: &[int8x16_t; 4]) -> int32x4_t {
-    // SAFETY: i8mm per the module's contract.
-    unsafe {
-        let mut acc = smmla(vdupq_n_s32(0), a[0], b[0]);
-        acc = smmla(acc, a[1], b[1]);
-        acc = smmla(acc, a[2], b[2]);
-        smmla(acc, a[3], b[3])
-    }
-}
-
 /// Stores 2x2 tile results held in acc[rp][tp] lanes (r0t0, r0t1, r1t0, r1t1).
 #[inline(always)]
 unsafe fn store_tile<const PAIRS: usize>(acc: &[[float32x4_t; PAIRS]; 2], out: *mut f32, out_stride: usize) {
@@ -175,13 +163,10 @@ unsafe fn tile_4x4<U: Unpack>(
                 row_scales(U::d(rows[2].add(blk)), U::d(rows[3].add(blk))),
             ];
             let ts = [token_scales((*t[0]).d, (*t[1]).d), token_scales((*t[2]).d, (*t[3]).d)];
-            for rp in 0..2 {
-                for tp in 0..2 {
-                    acc[rp][tp] = vfmaq_f32(
-                        acc[rp][tp],
-                        vcvtq_f32_s32(mmla4(&a[rp], &b[tp])),
-                        vmulq_f32(rs[rp], ts[tp]),
-                    );
+            for tp in 0..2 {
+                let sums = smmla4x2(&a[0], &a[1], &b[tp]);
+                for (rp, sum) in [sums.0, sums.1].into_iter().enumerate() {
+                    acc[rp][tp] = vfmaq_f32(acc[rp][tp], vcvtq_f32_s32(sum), vmulq_f32(rs[rp], ts[tp]));
                 }
             }
         }
@@ -419,17 +404,6 @@ impl X4Block for BlockQ5_0x4 {
     }
 }
 
-#[inline(always)]
-unsafe fn usmmla4(a: &[uint8x16_t; 4], b: &[int8x16_t; 4]) -> int32x4_t {
-    // SAFETY: i8mm per the module's contract.
-    unsafe {
-        let mut acc = usmmla(vdupq_n_s32(0), a[0], b[0]);
-        acc = usmmla(acc, a[1], b[1]);
-        acc = usmmla(acc, a[2], b[2]);
-        usmmla(acc, a[3], b[3])
-    }
-}
-
 /// 4 packed rows x (2 * PAIRS) tokens. Weights stay unsigned; the offset is
 /// removed afterwards: sum((q - o) x) = sum(q x) - o sum(x). pair.offset holds
 /// 8 * scales * sum(x), so a format with offset o scales it by o / 8.
@@ -455,9 +429,10 @@ unsafe fn tile_x4<const PAIRS: usize, B: X4Block>(
                 let b = pair_b(pair);
                 let scales = vld1q_f32(addr_of!((*pair).scales).cast());
                 let offset = vld1q_f32(addr_of!((*pair).offset).cast());
-                for rp in 0..2 {
+                let sums = usmmla4x2(&a[0], &a[1], &b);
+                for (rp, sum) in [sums.0, sums.1].into_iter().enumerate() {
                     let scaled = vmulq_f32(rs[rp], scales);
-                    acc[rp][tp] = vfmaq_f32(acc[rp][tp], vcvtq_f32_s32(usmmla4(&a[rp], &b)), scaled);
+                    acc[rp][tp] = vfmaq_f32(acc[rp][tp], vcvtq_f32_s32(sum), scaled);
                     acc[rp][tp] = vfmsq_f32(acc[rp][tp], vmulq_n_f32(rs[rp], offset_scale), offset);
                 }
             }
@@ -745,6 +720,25 @@ unsafe fn dot_s16x8(p: int16x8_t, q: int16x8_t) -> i32 {
     }
 }
 
+/// A Q4_K block's eight 6-bit sub-block scales and minimums from its 12
+/// scale bytes, as the bytes of two little-endian words (byte j: sub-block
+/// j), decoded four at a time on 32-bit words: `q4_k_scale_min` for every j.
+/// (Element by element, LLVM vectorised it into single-lane moves.)
+#[inline(always)]
+fn scales_mins_swar(s: &[u8; 12]) -> (u64, u64) {
+    let word = |i: usize| u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]]);
+    let (lo, mid, hi) = (word(0), word(4), word(8));
+    // j < 4: scale s[j] & 63, min s[j + 4] & 63.
+    let (sc_lo, mn_lo) = (lo & 0x3F3F_3F3F, mid & 0x3F3F_3F3F);
+    // j >= 4: scale (s[j + 4] & 15) | (s[j - 4] >> 6) << 4, min (s[j + 4] >> 4) | (s[j] >> 6) << 4.
+    let sc_hi = (hi & 0x0F0F_0F0F) | ((lo >> 2) & 0x3030_3030);
+    let mn_hi = ((hi >> 4) & 0x0F0F_0F0F) | ((mid >> 2) & 0x3030_3030);
+    (
+        u64::from(sc_lo) | (u64::from(sc_hi) << 32),
+        u64::from(mn_lo) | (u64::from(mn_hi) << 32),
+    )
+}
+
 /// 4 packed Q4_K rows x (2 * PAIRS) tokens. Sub-block scales are applied in
 /// the integer domain; the per-block float step then needs only d and dmin.
 #[target_feature(enable = "dotprod,i8mm")]
@@ -761,15 +755,13 @@ unsafe fn q4_k_tile<const PAIRS: usize>(
         let mut accf = [[vdupq_n_f32(0.0); PAIRS]; 2];
         for blk in 0..blocks {
             let wb = &*group.add(blk);
-            let mut scales = [[0i16; 8]; 4];
-            let mut mins = [[0i16; 8]; 4];
-            for r in 0..4 {
-                for sb in 0..8 {
-                    let (sc, mn) = q4_k_scale_min(&wb.scales[r], sb);
-                    scales[r][sb] = sc as i16;
-                    mins[r][sb] = mn as i16;
-                }
-            }
+            let scales_mins = [
+                scales_mins_swar(&wb.scales[0]),
+                scales_mins_swar(&wb.scales[1]),
+                scales_mins_swar(&wb.scales[2]),
+                scales_mins_swar(&wb.scales[3]),
+            ];
+            let scale_of = |r: usize, sb: usize| ((scales_mins[r].0 >> (8 * sb)) & 0xFF) as i32;
             let mut acc = [[vdupq_n_s32(0); PAIRS]; 2];
             for sb in 0..8 {
                 let mut a = [[vdupq_n_u8(0); 4]; 2];
@@ -783,9 +775,8 @@ unsafe fn q4_k_tile<const PAIRS: usize>(
                         vshrq_n_u8::<4>(v0),
                         vshrq_n_u8::<4>(v1),
                     ];
-                    let (s0, s1) = (scales[2 * rp][sb] as i32, scales[2 * rp + 1][sb] as i32);
-                    let s = [s0, s0, s1, s1];
-                    scale[rp] = vld1q_s32(s.as_ptr());
+                    let (s0, s1) = (scale_of(2 * rp, sb), scale_of(2 * rp + 1, sb));
+                    scale[rp] = vcombine_s32(vdup_n_s32(s0), vdup_n_s32(s1));
                 }
                 for tp in 0..PAIRS {
                     let b = k_pair_b(pair_blocks.add(tp * blocks + blk), 4 * sb);
@@ -795,8 +786,8 @@ unsafe fn q4_k_tile<const PAIRS: usize>(
                         vld1q_s8(b.add(32)),
                         vld1q_s8(b.add(48)),
                     ];
-                    for rp in 0..2 {
-                        let sum = usmmla4(&a[rp], &bv);
+                    let sums = usmmla4x2(&a[0], &a[1], &bv);
+                    for (rp, sum) in [sums.0, sums.1].into_iter().enumerate() {
                         acc[rp][tp] = vmlaq_s32(acc[rp][tp], sum, scale[rp]);
                     }
                 }
@@ -815,8 +806,8 @@ unsafe fn q4_k_tile<const PAIRS: usize>(
                 ];
                 for rp in 0..2 {
                     // offsets lanes (r0 ta, r0 tb, r1 ta, r1 tb) = sum over sub-blocks of min * bsum32
-                    let m0 = vld1q_s16(mins[2 * rp].as_ptr());
-                    let m1 = vld1q_s16(mins[2 * rp + 1].as_ptr());
+                    let m0 = vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(scales_mins[2 * rp].1)));
+                    let m1 = vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(scales_mins[2 * rp + 1].1)));
                     let o = [
                         dot_s16x8(m0, bsum32[0]),
                         dot_s16x8(m0, bsum32[1]),
@@ -862,9 +853,8 @@ unsafe fn q6_k_tile<const PAIRS: usize>(
                     for tp in 0..PAIRS {
                         let b = k_pair_b(pair_blocks.add(tp * blocks + blk), 8 * grp + 2 * j);
                         let (b0, b1) = (vld1q_s8(b), vld1q_s8(b.add(16)));
-                        for rp in 0..2 {
-                            let mut sum = usmmla(vdupq_n_s32(0), a[rp][2 * j], b0);
-                            sum = usmmla(sum, a[rp][2 * j + 1], b1);
+                        let sums = usmmla2x2([a[0][2 * j], a[0][2 * j + 1]], [a[1][2 * j], a[1][2 * j + 1]], [b0, b1]);
+                        for (rp, sum) in [sums.0, sums.1].into_iter().enumerate() {
                             acc[rp][tp] = vmlaq_s32(acc[rp][tp], sum, scale[rp]);
                         }
                     }
@@ -1041,4 +1031,30 @@ pub unsafe extern "C" fn matmul_q6_kx4_i8mm(
 ) {
     // SAFETY: the caller's shapes.
     unsafe { grouped_k_matmul::<BlockQ6_Kx4>(w, rows, cols, x, n, out, out_stride) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scales_mins_swar;
+    use crate::quant::q4_k_scale_min;
+
+    #[test]
+    fn swar_scales_and_mins_match_the_scalar_decode() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..10_000 {
+            let mut s = [0u8; 12];
+            for b in s.iter_mut() {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (state >> 56) as u8;
+            }
+            let (sc, mn) = scales_mins_swar(&s);
+            for j in 0..8 {
+                let (want_sc, want_mn) = q4_k_scale_min(&s, j);
+                assert_eq!(((sc >> (8 * j)) & 0xFF) as u8, want_sc, "scale {j} of {s:?}");
+                assert_eq!(((mn >> (8 * j)) & 0xFF) as u8, want_mn, "min {j} of {s:?}");
+            }
+        }
+    }
 }
