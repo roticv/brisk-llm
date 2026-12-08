@@ -1,6 +1,6 @@
 # brisk-llm
 
-A small LLM inference engine in C++20, built for two machines: a MacBook Air M4 (CPU and Metal GPU) and a Raspberry Pi 4. It runs Qwen3, Qwen3.5, Qwen4 (the 35B-A3B MoE), Qwen2.5, Llama 3.x, Gemma 3, Gemma 4, Phi-4-mini, LFM2, SmolLM3 and BitNet b1.58 models from GGUF files and aims to match or beat llama.cpp on them. `ROADMAP.md` has the plan and where it stands; `bench/RESULTS.md` has the measurements.
+A small LLM inference engine in Rust and C++20, built for two machines: a MacBook Air M4 (CPU and Metal GPU) and a Raspberry Pi 4. It runs Qwen3, Qwen3.5, Qwen4 (the 35B-A3B MoE), Qwen2.5, Llama 3.x, Gemma 3, Gemma 4, Phi-4-mini, LFM2, SmolLM3 and BitNet b1.58 models from GGUF files and aims to match or beat llama.cpp on them. `ROADMAP.md` has the plan and where it stands; `bench/RESULTS.md` has the measurements.
 
 ## What it does
 
@@ -14,7 +14,7 @@ A small LLM inference engine in C++20, built for two machines: a MacBook Air M4 
 
 ## Build
 
-Needs CMake 3.20+, Ninja, a C++20 compiler (Apple clang 17 and GCC 14 are used) and Rust 1.85+ (from [rustup](https://rustup.rs)). The engine (model, threading, Metal) is C++; what reads untrusted input (the GGUF parser, downloads, tokenizer, chat templates, the HTTP server) is Rust, in `rust/`, and so are the quantised formats and the CPU kernels (`rust/kernels`), all built by CMake into the same binary.
+Needs CMake 3.20+, Ninja, a C++20 compiler (Apple clang 17 and GCC 14 are used) and Rust 1.85+ (from [rustup](https://rustup.rs)). The program is Rust: the command line, the GGUF parser, model loading, downloads, tokenizer, chat templates and HTTP server in `rust/`, the CPU engine (forward passes, threads, sampling, speculative decoding) in `rust/engine`, the quantised formats and CPU kernels in `rust/kernels`. The Metal backend is C++ and Objective-C++ (`src/metal`), driven from Rust through a table of C functions. CMake builds it all into one binary.
 
 ```
 cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -62,7 +62,7 @@ Then point a chat front-end on another machine at `http://raspberrypi.local:8080
 
 ### Diagnostics
 
-`brisk generate` prints a timing line to stderr. `BRISK_EVAL_CHUNK=1` makes `perplexity` score one token at a time (the generation kernels rather than the batched ones); `BRISK_PROFILE=1` adds a per-phase breakdown on the CPU, `BRISK_GPU_PROFILE=1` per kernel class on the GPU (each class timed in its own command buffer, so small ones read high), `BRISK_GPU_TIME=1` the GPU time of each batch; `BRISK_GPU_LAYERS=<n>` evaluates only the first n layers while `BRISK_GPU_DEBUG=1` prints each intermediate buffer's magnitude and non-finite count and the last token's residual, and `BRISK_CPU_DEBUG=1` prints the same residual after each layer on the CPU, so the two backends can be compared layer by layer. `BRISK_KERNELS=generic|neon|dotprod|i8mm` caps the kernel set in use. Model files go in `models/` (ignored by git); `brisk pull` fetches the ones brisk is checked against (`src/catalog.cpp`: a published GGUF per family), and the pure Q4_0 files used in some benchmarks are made with `llama-quantize --pure`.
+`brisk generate` prints a timing line to stderr. `BRISK_EVAL_CHUNK=1` makes `perplexity` score one token at a time (the generation kernels rather than the batched ones); `BRISK_PROFILE=1` adds a per-phase breakdown on the CPU, `BRISK_GPU_PROFILE=1` per kernel class on the GPU (each class timed in its own command buffer, so small ones read high), `BRISK_GPU_TIME=1` the GPU time of each batch; `BRISK_GPU_LAYERS=<n>` evaluates only the first n layers while `BRISK_GPU_DEBUG=1` prints each intermediate buffer's magnitude and non-finite count and the last token's residual, and `BRISK_CPU_DEBUG=1` prints the same residual after each layer on the CPU, so the two backends can be compared layer by layer. `BRISK_KERNELS=generic|neon|dotprod|i8mm` caps the kernel set in use. Model files go in `models/` (ignored by git); `brisk pull` fetches the ones brisk is checked against (`rust/src/catalog.rs`: a published GGUF per family), and the pure Q4_0 files used in some benchmarks are made with `llama-quantize --pure`.
 
 ## Code style
 
