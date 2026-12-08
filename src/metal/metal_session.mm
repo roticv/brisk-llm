@@ -319,6 +319,9 @@ struct MetalSession::Impl {
             fail("no Metal device");
         }
         queue = [device newCommandQueue];
+        if (validating) {
+            placeholder = [device newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+        }
         if (c.has_ngram()) {
             cpu_table = {model.ngram_row(0), model.ngram_rows() * (c.ngram_dim / 32 * 18)};
         }
@@ -1037,11 +1040,18 @@ struct MetalSession::Impl {
 
     // ---- encoding helpers ----
 
+    // A missing (nil) buffer is not bound: it fills a slot the kernel does
+    // not read in this dispatch (an optional input), and binding nil would
+    // only displace the placeholder `use` puts there under validation.
     static void set(id<MTLComputeCommandEncoder> enc, const Buf& b, NSUInteger index) {
-        [enc setBuffer:b.buffer offset:b.offset atIndex:index];
+        if (b.buffer != nil) {
+            [enc setBuffer:b.buffer offset:b.offset atIndex:index];
+        }
     }
     static void set(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> b, NSUInteger index) {
-        [enc setBuffer:b offset:0 atIndex:index];
+        if (b != nil) {
+            [enc setBuffer:b offset:0 atIndex:index];
+        }
     }
     template <typename T>
     static void bytes(id<MTLComputeCommandEncoder> enc, const T& v, NSUInteger index) {
@@ -1103,7 +1113,7 @@ struct MetalSession::Impl {
     // `force_float` it writes the float rows instead (for a gemv that reads them).
     void encode_norm(id<MTLBuffer> in, const Buf& w, Act out, std::size_t rows, std::size_t dim,
                      NSUInteger in_offset = 0, NSUInteger out_offset = 0, bool force_float = false) {
-        [enc setComputePipelineState:rms_norm];
+        use(rms_norm);
         [enc setBuffer:in offset:in_offset atIndex:0];
         set(enc, w, 1);
         [enc setBuffer:out.f offset:out_offset atIndex:2];
@@ -1127,7 +1137,7 @@ struct MetalSession::Impl {
     void encode_norm_add(id<MTLBuffer> in, const Buf& w, id<MTLBuffer> residual, std::size_t rows, std::size_t dim,
                          const Buf* next = nullptr, Act out = Act{nil, nil}, float out_scale = 1.0f,
                          id<MTLBuffer> residual_h = nil) {
-        [enc setComputePipelineState:rms_norm];
+        use(rms_norm);
         set(enc, in, 0);
         set(enc, w, 1);
         set(enc, next != nullptr ? out.f : in, 2);
@@ -1168,7 +1178,7 @@ struct MetalSession::Impl {
             return;
         }
         const bool ternary = gate_w.format == WeightFormat::TQ2_0;
-        [enc setComputePipelineState:gemv_for(gate_w.format)];
+        use(gemv_for(gate_w.format));
         set(enc, gate_w, 0);
         set(enc, up_w, 1);
         set(enc, up_w, 2);
@@ -1225,7 +1235,7 @@ struct MetalSession::Impl {
                        bool force_gemv = false) {
         if (tiled(n) && !force_gemv) {
             for (const Target& t : targets) {
-                [enc setComputePipelineState:tile_for(t.w->format)];
+                use(tile_for(t.w->format));
                 set(enc, *t.w, 0);
                 set(enc, in.h, 1);
                 set(enc, t.out.f, 2);
@@ -1261,7 +1271,7 @@ struct MetalSession::Impl {
                          nil);
             return;
         }
-        [enc setComputePipelineState:gemv_for(format)];
+        use(gemv_for(format));
         GemvParams p{{0, 0, 0},
                      static_cast<uint32_t>(cols),
                      static_cast<uint32_t>(n),
@@ -1317,7 +1327,7 @@ struct MetalSession::Impl {
                            expert_bytes,
                            tb,
                            0};
-        [enc setComputePipelineState:matmul_short];
+        use(matmul_short);
         set(enc, w, 0);
         set(enc, in, 3);
         set(enc, out, 4);
@@ -1339,6 +1349,36 @@ struct MetalSession::Impl {
     // The batch's command buffer and encoder.
     id<MTLCommandBuffer> cb = nil;
     id<MTLComputeCommandEncoder> enc = nil;
+
+    // Under Metal's API validation (MTL_DEBUG_LAYER=1) every buffer a kernel
+    // declares must be bound, with access matching the declaration. Kernels
+    // declare optional buffers (a fused residual, a half copy, a second
+    // weight) that a dispatch binds only when its parameters enable them and
+    // never reads otherwise; and bindings last across an encoder's
+    // dispatches, so an unused slot can still hold an earlier kernel's
+    // constant bytes. So when validating, `use` first rebinds every slot to a
+    // small placeholder, which the dispatch's own bindings then replace.
+    // Without validation it only sets the pipeline.
+    const bool validating = [] {
+        const char* v = std::getenv("MTL_DEBUG_LAYER");
+        return v != nullptr && *v != '\0' && std::string_view(v) != "0";
+    }();
+    id<MTLBuffer> placeholder = nil;  // allocated when validating
+
+    void use(id<MTLComputePipelineState> pipeline) {
+        [enc setComputePipelineState:pipeline];
+        if (!validating) {
+            return;
+        }
+        constexpr NSUInteger kSlots = 16;  // the kernels use buffer indices up to 12
+        id<MTLBuffer> buffers[kSlots];
+        NSUInteger offsets[kSlots];
+        for (NSUInteger i = 0; i < kSlots; ++i) {
+            buffers[i] = placeholder;
+            offsets[i] = 0;
+        }
+        [enc setBuffers:buffers offsets:offsets withRange:NSMakeRange(0, kSlots)];
+    }
 
     // In profile mode, ends the current command buffer, waits, and charges its time to `name`.
     void checkpoint(const char* name) {
@@ -1372,14 +1412,14 @@ struct MetalSession::Impl {
         checkpoint("matmul");
         const uint32_t snap_from = static_cast<uint32_t>(n - std::min(n, kSnapshotSteps));
         const GdnConvParams cp{static_cast<uint32_t>(n), static_cast<uint32_t>(qkv_dim), c.ssm_conv, snap_from};
-        [enc setComputePipelineState:gdn_conv];
+        use(gdn_conv);
         set(enc, qkv_buf, 0);
         set(enc, g.ssm_conv_w, 1);
         set(enc, g.ssm_ring, 2);
         set(enc, qkv_conv, 3);
         bytes(enc, cp, 4);
         [enc dispatchThreads:MTLSizeMake(n * qkv_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc setComputePipelineState:gdn_ring];
+        use(gdn_ring);
         set(enc, qkv_buf, 0);
         set(enc, g.ssm_ring, 1);
         set(enc, g.ssm_ring_next, 2);
@@ -1404,7 +1444,7 @@ struct MetalSession::Impl {
             // Columns in parallel: for a batch q/k normalised and the gates computed first (a
             // few tokens: in the scan), the scan, the gated norm.
             if (sp.prepared != 0) {
-                [enc setComputePipelineState:gdn_prep];
+                use(gdn_prep);
                 set(enc, qkv_conv, 0);
                 set(enc, alpha_buf, 1);
                 set(enc, beta_buf, 2);
@@ -1413,7 +1453,7 @@ struct MetalSession::Impl {
                 bytes(enc, sp, 5);
                 groups(enc, (n * c.ssm_k_heads * 2 + (n * heads + 31) / 32 + 3) / 4, 128);
             }
-            [enc setComputePipelineState:gdn_scan];
+            use(gdn_scan);
             set(enc, qkv_conv, 0);
             set(enc, alpha_buf, 1);
             set(enc, beta_buf, 2);
@@ -1424,7 +1464,7 @@ struct MetalSession::Impl {
             set(enc, g.ssm_a, 7);
             set(enc, g.ssm_dt, 8);
             groups(enc, heads * dim / 4, 128);
-            [enc setComputePipelineState:gdn_norm];
+            use(gdn_norm);
             set(enc, attended, 0);
             set(enc, attended_h, 1);
             set(enc, z_buf, 2);
@@ -1434,7 +1474,7 @@ struct MetalSession::Impl {
             checkpoint("attention");
             return;
         }
-        [enc setComputePipelineState:gdn_step];
+        use(gdn_step);
         set(enc, qkv_conv, 0);
         set(enc, z_buf, 1);
         set(enc, alpha_buf, 2);
@@ -1477,14 +1517,14 @@ struct MetalSession::Impl {
                            c.rope_base,
                            1.0f / std::sqrt(static_cast<float>(dim))};
         encode_matmul({Target{&g.index_k, dim, Act{idx_k, nil}}}, c.embedding_dim, normed_a, n);
-        [enc setComputePipelineState:k4.qsa_store];
+        use(k4.qsa_store);
         set(enc, idx_k, 0);
         set(enc, g.index_raw, 1);
         bytes(enc, qp, 2);
         dispatch(n * dim);
         const std::size_t first_block = position / block, end_block = (position + n) / block;
         if (end_block > first_block) {
-            [enc setComputePipelineState:k4.qsa_pool];
+            use(k4.qsa_pool);
             set(enc, g.index_raw, 0);
             set(enc, g.index_pooled, 1);
             set(enc, g.index_k_norm, 2);
@@ -1496,7 +1536,7 @@ struct MetalSession::Impl {
         }
         encode_matmul({Target{&g.index_q, std::size_t{c.indexer_heads} * dim, Act{idx_q, nil}}}, c.embedding_dim,
                       normed_a, n);
-        [enc setComputePipelineState:k4.qsa_select];
+        use(k4.qsa_select);
         set(enc, idx_q, 0);
         set(enc, g.index_pooled, 1);
         set(enc, g.index_q_norm, 2);
@@ -1530,7 +1570,7 @@ struct MetalSession::Impl {
             encode_matmul({Target{&g.q, 2 * qdim, Act{qgate, nil}}, Target{&g.k, kvdim, k_a}, Target{&g.v, kvdim, v_a}},
                           embd, normed_a, n);
             const GateParams gp{static_cast<uint32_t>(n), c.head_count, static_cast<uint32_t>(head_dim)};
-            [enc setComputePipelineState:split_qgate];
+            use(split_qgate);
             set(enc, qgate, 0);
             set(enc, q, 1);
             set(enc, agate, 2);
@@ -1544,7 +1584,7 @@ struct MetalSession::Impl {
         }
         checkpoint("matmul");
 
-        [enc setComputePipelineState:rope];
+        use(rope);
         set(enc, q, 0);
         set(enc, k_stage, 1);
         set(enc, v_stage, 2);
@@ -1618,7 +1658,7 @@ struct MetalSession::Impl {
                 c.qsa_block,
                 static_cast<uint32_t>(mask_stride)};
         if (small) {
-            [enc setComputePipelineState:attention_small_by_kind[kind]];
+            use(attention_small_by_kind[kind]);
             set(enc, q, 0);
             [enc setBuffer:k_cache offset:cache_layer atIndex:1];
             [enc setBuffer:v_cache offset:cache_layer atIndex:2];
@@ -1635,7 +1675,7 @@ struct MetalSession::Impl {
                 AttentionParams cp = ap;
                 cp.n = static_cast<uint32_t>(chunk_n);
                 cp.position0 = static_cast<uint32_t>(position + t0);
-                [enc setComputePipelineState:attention_by_kind[kind]];
+                use(attention_by_kind[kind]);
                 [enc setBuffer:q offset:t0 * qdim * 4 atIndex:0];
                 [enc setBuffer:k_cache offset:cache_layer atIndex:1];
                 [enc setBuffer:v_cache offset:cache_layer atIndex:2];
@@ -1652,7 +1692,7 @@ struct MetalSession::Impl {
             }
         }
         if (small) {
-            [enc setComputePipelineState:attention_combine];
+            use(attention_combine);
             set(enc, partial, 0);
             set(enc, attended, 1);
             bytes(enc, ap, 2);
@@ -1666,7 +1706,7 @@ struct MetalSession::Impl {
         }
         if (c.attention_gate) {
             const uint32_t count = static_cast<uint32_t>(n * qdim);
-            [enc setComputePipelineState:sigmoid_mul];
+            use(sigmoid_mul);
             set(enc, attended, 0);
             set(enc, agate, 1);
             set(enc, attended_h, 2);
@@ -1701,7 +1741,7 @@ struct MetalSession::Impl {
         const std::size_t streams = c.hc_count, residual = c.residual_dim(), rank = c.hc_rank;
         const Act xn{hc_xn, hc_xn_h};
         HcParams hp = hc_params(n);
-        [enc setComputePipelineState:k4.hc_norm];
+        use(k4.hc_norm);
         set(enc, hidden, 0);
         set(enc, m.norm, 1);
         set(enc, hc_xn, 2);
@@ -1718,7 +1758,7 @@ struct MetalSession::Impl {
             }
         }
         hp.dim = static_cast<uint32_t>(rank);
-        [enc setComputePipelineState:k4.hc_low];
+        use(k4.hc_low);
         set(enc, hc_low, 0);
         set(enc, hc_low_h, 1);
         bytes(enc, hp, 2);
@@ -1726,7 +1766,7 @@ struct MetalSession::Impl {
         encode_matmul({Target{&m.up, residual, Act{hc_gate, nil}}}, rank, Act{hc_low, hc_low_h}, n);
         hp = hc_params(last_only ? 1 : n);
         hp.first = last_only ? static_cast<uint32_t>(n - 1) : 0;
-        [enc setComputePipelineState:k4.hc_merge];
+        use(k4.hc_merge);
         set(enc, hc_xn, 0);
         set(enc, hc_gate, 1);
         set(enc, normed, 2);
@@ -1737,7 +1777,7 @@ struct MetalSession::Impl {
 
     // Every stream of hidden += 2 sigmoid(inject / streams) * proj.
     void encode_combine(std::size_t n) {
-        [enc setComputePipelineState:k4.hc_combine];
+        use(k4.hc_combine);
         set(enc, hidden, 0);
         set(enc, hc_inject, 1);
         set(enc, proj, 2);
@@ -1759,7 +1799,7 @@ struct MetalSession::Impl {
             const std::size_t max_tiles =
                     (n_assign + kExpertTile - 1) / kExpertTile + std::min<std::size_t>(c.expert_count, n_assign);
             auto tile = [&](const Buf& m, uint32_t m_stride, Mode mode, Act o) {
-                [enc setComputePipelineState:grouped_tile(m.format)];
+                use(grouped_tile(m.format));
                 set(enc, m, 0);
                 set(enc, in.h, 1);
                 set(enc, o.f, 2);
@@ -1789,7 +1829,7 @@ struct MetalSession::Impl {
             encode_short(w, rows, cols, in.f, n_assign, out.f, kStore, out.f, 0, 1, stride, moe_expert);
             return;
         }
-        [enc setComputePipelineState:matmul_kq];
+        use(matmul_kq);
         set(enc, w, 0);
         set(enc, up != nullptr ? *up : w, 1);
         set(enc, w, 2);
@@ -1830,7 +1870,7 @@ struct MetalSession::Impl {
         const MoeParams mp{static_cast<uint32_t>(n), c.expert_count, c.expert_used,
                            c.embedding_dim,          kExpertTile,    direct ? 1u : 0u};
         encode_matmul({Target{&g.router, c.expert_count, Act{router_out, nil}}}, embd, normed_a, n);
-        [enc setComputePipelineState:k4.moe_route];
+        use(k4.moe_route);
         set(enc, router_out, 0);
         set(enc, normed, 1);
         set(enc, g.shared_w, 2);
@@ -1844,7 +1884,7 @@ struct MetalSession::Impl {
         set(enc, moe_x, 10);
         groups(enc, n, 256);
         if (!direct) {
-            [enc setComputePipelineState:k4.moe_group];
+            use(k4.moe_group);
             set(enc, moe_choice, 0);
             set(enc, moe_weight, 1);
             set(enc, moe_token, 2);
@@ -1855,7 +1895,7 @@ struct MetalSession::Impl {
             set(enc, moe_tile_count, 7);
             bytes(enc, mp, 8);
             groups(enc, 1, 256);
-            [enc setComputePipelineState:k4.moe_gather];
+            use(k4.moe_gather);
             set(enc, normed, 0);
             set(enc, moe_token, 1);
             set(enc, moe_x, 2);
@@ -1871,7 +1911,7 @@ struct MetalSession::Impl {
         checkpoint("moe_experts");
         encode_gated(g.gate, g.up, c.shared_ff, embd, normed_a, n, kSiluMul, gate_a);
         encode_matmul({Target{&g.down, embd, Act{proj, nil}}}, c.shared_ff, gate_a, n);
-        [enc setComputePipelineState:k4.moe_combine];
+        use(k4.moe_combine);
         set(enc, proj, 0);
         set(enc, moe_shared, 1);
         set(enc, moe_slot, 2);
@@ -1952,7 +1992,7 @@ struct MetalSession::Impl {
                 embd, Act{ng_emb, ng_emb_h}, n);
         HcParams hp = hc_params(n);
         hp.inv = 1.0f / std::sqrt(static_cast<float>(embd));
-        [enc setComputePipelineState:k4.ngram_gate];
+        use(k4.ngram_gate);
         set(enc, ng_key, 0);
         set(enc, hidden, 1);
         set(enc, ng_value, 2);
@@ -1964,7 +2004,7 @@ struct MetalSession::Impl {
         bytes(enc, hp, 8);
         groups(enc, n * streams, 256);
         const NgramConvParams cp{static_cast<uint32_t>(n), static_cast<uint32_t>(residual), c.ngram_conv, c.ngram_size};
-        [enc setComputePipelineState:k4.ngram_conv];
+        use(k4.ngram_conv);
         set(enc, hidden, 0);
         set(enc, ng_gated, 1);
         set(enc, ng_conv_in, 2);
@@ -1977,7 +2017,7 @@ struct MetalSession::Impl {
         const uint32_t snap_from = static_cast<uint32_t>(n - std::min(n, kSnapshotSteps));
         const GdnConvParams rp{static_cast<uint32_t>(n), static_cast<uint32_t>(residual),
                                static_cast<uint32_t>(keep + 1), snap_from};
-        [enc setComputePipelineState:gdn_ring];
+        use(gdn_ring);
         set(enc, ng_conv_in, 0);
         set(enc, ng_ring, 1);
         set(enc, ng_ring_next, 2);
@@ -2047,7 +2087,7 @@ struct MetalSession::Impl {
             cb = [queue commandBuffer];
             enc = [cb computeCommandEncoder];
 
-            [enc setComputePipelineState:embed_for(token_embd.format)];
+            use(embed_for(token_embd.format));
             set(enc, token_embd, 0);
             set(enc, tokens, 1);
             set(enc, x, 2);
@@ -2061,7 +2101,7 @@ struct MetalSession::Impl {
                 // normalised per layer slice, plus the token's table row, averaged.
                 const std::size_t all = static_cast<std::size_t>(c.ple_dim) * c.layer_count;
                 if (tiled(n)) {  // the tile path reads halves: convert the embeddings
-                    [enc setComputePipelineState:to_half];
+                    use(to_half);
                     set(enc, x, 0);
                     set(enc, x_h, 1);
                     const uint32_t count = static_cast<uint32_t>(n * embd);
@@ -2071,7 +2111,7 @@ struct MetalSession::Impl {
                 encode_matmul({Target{&ple_model_proj, all, Act{ple_proj_out, nil}}}, embd, Act{x, x_h}, n);
                 {
                     // x = proj / sqrt(embd), then rms_norm per 256-slice with ple_proj_norm, in place.
-                    [enc setComputePipelineState:rms_norm];
+                    use(rms_norm);
                     set(enc, ple_proj_out, 0);
                     set(enc, ple_proj_norm, 1);
                     set(enc, ple_proj_out, 2);
@@ -2084,7 +2124,7 @@ struct MetalSession::Impl {
                     groups(enc, n * c.layer_count, 256);
                 }
                 {
-                    [enc setComputePipelineState:embed_for(ple_table.format)];
+                    use(embed_for(ple_table.format));
                     set(enc, ple_table, 0);
                     set(enc, tokens, 1);
                     set(enc, ple_table_out, 2);
@@ -2094,7 +2134,7 @@ struct MetalSession::Impl {
                     bytes(enc, one, 4);
                     [enc dispatchThreads:MTLSizeMake(all / 32, n, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 }
-                [enc setComputePipelineState:ple_combine];
+                use(ple_combine);
                 set(enc, ple_proj_out, 0);
                 set(enc, ple_table_out, 1);
                 set(enc, ple_in, 2);
@@ -2112,7 +2152,7 @@ struct MetalSession::Impl {
             bool next_prenormed = false;  // the previous layer's fused post-norm already wrote this layer's pre-norm
             if (c.mtp) {
                 // The head's residual: eh_proj [norm(embedding) ; norm(given row's stream)], per stream.
-                [enc setComputePipelineState:k4.head_concat];
+                use(k4.head_concat);
                 set(enc, x, 0);
                 set(enc, head_h, 1);
                 set(enc, enorm, 2);
@@ -2124,7 +2164,7 @@ struct MetalSession::Impl {
                 encode_matmul({Target{&eh_proj, embd, Act{hidden, nil}}}, 2 * embd, Act{head_x, head_x_h},
                               n * c.hc_count);
             } else if (c.architecture == Architecture::Qwen4) {
-                [enc setComputePipelineState:k4.hc_spread];
+                use(k4.hc_spread);
                 set(enc, x, 0);
                 set(enc, hidden, 1);
                 bytes(enc, hc_params(n), 2);
@@ -2162,7 +2202,7 @@ struct MetalSession::Impl {
                     const std::size_t ff_l = c.ff_dim_of(l);
                     encode_norm(x, g.attn_norm, normed_a, n, embd);
                     encode_matmul({Target{&g.conv_in, 3 * embd, Act{conv_buf, nil}}}, embd, normed_a, n);
-                    [enc setComputePipelineState:shortconv];
+                    use(shortconv);
                     set(enc, conv_buf, 0);
                     set(enc, g.conv_w, 1);
                     set(enc, g.conv_cache, 2);
@@ -2258,7 +2298,7 @@ struct MetalSession::Impl {
                 encode_matmul({Target{&output, c.vocab_size, logits_a}}, embd, normed_a, 1);
             }
             if (c.final_softcap != 0.0f) {
-                [enc setComputePipelineState:softcap];
+                use(softcap);
                 set(enc, logits, 0);
                 const uint32_t count = static_cast<uint32_t>((all_logits ? n : 1) * c.vocab_size);
                 bytes(enc, count, 1);
