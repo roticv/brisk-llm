@@ -89,18 +89,46 @@ pub unsafe fn half_to_f32(h: u16) -> f32 {
     unsafe { vgetq_lane_f32::<0>(cvt_f32_f16(vdup_n_u16(h))) }
 }
 
-/// `v`, unchanged, but opaque to the optimiser: an empty `asm!` that is not
-/// `pure`, so it cannot be hoisted out of a loop. The vmull-based kernels
-/// reuse one weight block across several tokens; without this, LLVM hoists
-/// the weights' `vget_high_s8` out of the token loop, which turns every
-/// `smlal2` into a `mov` of the activation's high half plus an `smlal` (20%
-/// slower on the M4). Emits no instruction.
+/// The widening products of two 8-bit vectors summed in pairs: lane i of the
+/// result is `a[i] * b[i] + a[i + 8] * b[i + 8]` (`smull`, `smlal2`).
+///
+/// The vmull-based kernels are written in `asm!` because with intrinsics
+/// LLVM hoists `vget_high_s8` of the weights out of the token loop (they are
+/// reused across tokens), turning each `smlal2` into a move of the
+/// activation's high half and an `smlal` (20% slower on the M4); and an
+/// optimisation barrier on the weights instead costs a register copy per use
+/// (35% slower on the Pi 4's Cortex-A72). Inputs are read-only here, so
+/// nothing is copied. Integer sums: exact, in any order.
 #[inline(always)]
-pub unsafe fn opaque(v: int8x16_t) -> int8x16_t {
-    let mut v = v;
-    // SAFETY: an empty template.
+pub unsafe fn mull_sum(a: int8x16_t, b: int8x16_t) -> int16x8_t {
+    let out: int16x8_t;
+    // SAFETY: register-only, base SIMD.
     unsafe {
-        asm!("/* {0:v} */", inout(vreg) v, options(nomem, nostack, preserves_flags));
+        asm!(
+            "smull {p:v}.8h, {a:v}.8b, {b:v}.8b",
+            "smlal2 {p:v}.8h, {a:v}.16b, {b:v}.16b",
+            p = out(vreg) out, a = in(vreg) a, b = in(vreg) b,
+            options(pure, nomem, nostack, preserves_flags),
+        );
     }
-    v
+    out
+}
+
+/// `mull_sum(a0, b0) + mull_sum(a1, b1)`, accumulated in one register: four
+/// products per 16-bit lane (the caller bounds them so they cannot overflow).
+#[inline(always)]
+pub unsafe fn mull_pair_sum(a0: int8x16_t, b0: int8x16_t, a1: int8x16_t, b1: int8x16_t) -> int16x8_t {
+    let out: int16x8_t;
+    // SAFETY: register-only, base SIMD.
+    unsafe {
+        asm!(
+            "smull {p:v}.8h, {a0:v}.8b, {b0:v}.8b",
+            "smlal2 {p:v}.8h, {a0:v}.16b, {b0:v}.16b",
+            "smlal {p:v}.8h, {a1:v}.8b, {b1:v}.8b",
+            "smlal2 {p:v}.8h, {a1:v}.16b, {b1:v}.16b",
+            p = out(vreg) out, a0 = in(vreg) a0, b0 = in(vreg) b0, a1 = in(vreg) a1, b1 = in(vreg) b1,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    out
 }

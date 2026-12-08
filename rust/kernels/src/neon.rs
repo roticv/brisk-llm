@@ -5,7 +5,7 @@
 use std::arch::aarch64::*;
 use std::ffi::c_void;
 
-use crate::arch::{half4_to_float4, opaque};
+use crate::arch::{half4_to_float4, mull_pair_sum, mull_sum};
 use crate::neon_common::{
     self as nc, Dot16, DotBlock, DotRows, Q4_0, Q4K, Q5_0, Q5K, Q8_0, TERNARY_TOKENS, UnpackK, WIDE_TOKENS,
 };
@@ -16,23 +16,13 @@ use crate::{BLOCK_SIZE, BlockQ4_1, BlockQ6_K, BlockQ8_0, BlockQ8_K, BlockTQ2_0, 
 pub struct Mull;
 
 impl DotBlock for Mull {
-    const OPAQUE: bool = true;
     #[inline(always)]
     unsafe fn dot_block(w_low: int8x16_t, w_high: int8x16_t, x: *const BlockQ8_0) -> int32x4_t {
-        // SAFETY: register-only, then as `dot_block_raw`.
-        unsafe { Self::dot_block_raw(opaque(w_low), opaque(w_high), x) }
-    }
-    #[inline(always)]
-    unsafe fn dot_block_raw(w_low: int8x16_t, w_high: int8x16_t, x: *const BlockQ8_0) -> int32x4_t {
         // SAFETY: one activation block.
         unsafe {
             let x_low = vld1q_s8((*x).qs.as_ptr());
             let x_high = vld1q_s8((*x).qs.as_ptr().add(16));
-            let mut p = vmull_s8(vget_low_s8(w_low), vget_low_s8(x_low));
-            p = vmlal_s8(p, vget_high_s8(w_low), vget_high_s8(x_low));
-            p = vmlal_s8(p, vget_low_s8(w_high), vget_low_s8(x_high));
-            p = vmlal_s8(p, vget_high_s8(w_high), vget_high_s8(x_high));
-            vpaddlq_s16(p)
+            vpaddlq_s16(mull_pair_sum(w_low, x_low, w_high, x_high))
         }
     }
 }
@@ -43,29 +33,13 @@ impl DotBlock for Mull {
 pub struct MullWide;
 
 impl DotBlock for MullWide {
-    const OPAQUE: bool = true;
     #[inline(always)]
     unsafe fn dot_block(w_low: int8x16_t, w_high: int8x16_t, x: *const BlockQ8_0) -> int32x4_t {
-        // SAFETY: register-only, then as `dot_block_raw`.
-        unsafe { Self::dot_block_raw(opaque(w_low), opaque(w_high), x) }
-    }
-    #[inline(always)]
-    unsafe fn dot_block_raw(w_low: int8x16_t, w_high: int8x16_t, x: *const BlockQ8_0) -> int32x4_t {
         // SAFETY: one activation block.
         unsafe {
             let x_low = vld1q_s8((*x).qs.as_ptr());
             let x_high = vld1q_s8((*x).qs.as_ptr().add(16));
-            let p0 = vmlal_s8(
-                vmull_s8(vget_low_s8(w_low), vget_low_s8(x_low)),
-                vget_high_s8(w_low),
-                vget_high_s8(x_low),
-            );
-            let p1 = vmlal_s8(
-                vmull_s8(vget_low_s8(w_high), vget_low_s8(x_high)),
-                vget_high_s8(w_high),
-                vget_high_s8(x_high),
-            );
-            vpadalq_s16(vpaddlq_s16(p0), p1)
+            vpadalq_s16(vpaddlq_s16(mull_sum(w_low, x_low)), mull_sum(w_high, x_high))
         }
     }
 }
@@ -73,17 +47,10 @@ impl DotBlock for MullWide {
 pub struct Mull16;
 
 impl Dot16 for Mull16 {
-    const OPAQUE: bool = true;
     #[inline(always)]
     unsafe fn dot16(w: int8x16_t, x: int8x16_t) -> int32x4_t {
         // SAFETY: register-only.
-        unsafe {
-            vpaddlq_s16(vmlal_s8(
-                vmull_s8(vget_low_s8(w), vget_low_s8(x)),
-                vget_high_s8(w),
-                vget_high_s8(x),
-            ))
-        }
+        unsafe { vpaddlq_s16(mull_sum(w, x)) }
     }
 }
 

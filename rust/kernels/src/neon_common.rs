@@ -7,30 +7,18 @@
 
 use std::arch::aarch64::*;
 
-use crate::arch::{cvt_f32_f16, half_to_f32, opaque};
+use crate::arch::{cvt_f32_f16, half_to_f32, mull_pair_sum};
 use crate::quant::q4_k_scale_min;
 use crate::{BLOCK_SIZE, BlockQ4_0, BlockQ4_1, BlockQ4_K, BlockQ5_0, BlockQ5_0x4, BlockQ5_K, BlockQ6_K, BlockQ8_0};
 use crate::{BlockQ8_K, BlockTQ2_0, SUPER_BLOCK_SIZE, fmadd, neg_mul};
 
 /// The 32 products of one block as four 32-bit partial sums.
 pub trait DotBlock {
-    /// Whether a caller reusing the weights across tokens must make them
-    /// opaque once per token (see `arch::opaque`) and call `dot_block_raw`.
-    const OPAQUE: bool = false;
     unsafe fn dot_block(w_low: int8x16_t, w_high: int8x16_t, x: *const BlockQ8_0) -> int32x4_t;
-    /// `dot_block` without its own `opaque` (the caller has applied it).
-    #[inline(always)]
-    unsafe fn dot_block_raw(w_low: int8x16_t, w_high: int8x16_t, x: *const BlockQ8_0) -> int32x4_t {
-        // SAFETY: as `dot_block`.
-        unsafe { Self::dot_block(w_low, w_high, x) }
-    }
 }
 
 /// The 16 products of two 8-bit vectors as four 32-bit partial sums.
 pub trait Dot16 {
-    /// Whether the weights must be made opaque once per token (see
-    /// `arch::opaque`): for the vmull-based product, not for a dot instruction.
-    const OPAQUE: bool = false;
     unsafe fn dot16(w: int8x16_t, x: int8x16_t) -> int32x4_t;
 }
 
@@ -192,17 +180,10 @@ pub unsafe fn dot_row_x4_any<U: Unpack, D: DotBlock>(
             // One token; called four times rather than looped, as LLVM does
             // not unroll the loop (the C++'s was unrolled).
             let token = |xt: *const BlockQ8_0, acc: float32x4_t| -> float32x4_t {
-                // Once per token rather than per product (see `arch::opaque`):
-                // an `asm!` is a scheduling boundary.
-                let [l0, h0, l1, h1, l2, h2, l3, h3] = if D::OPAQUE {
-                    [l0, h0, l1, h1, l2, h2, l3, h3].map(|v| opaque(v))
-                } else {
-                    [l0, h0, l1, h1, l2, h2, l3, h3]
-                };
-                let s0 = D::dot_block_raw(l0, h0, xt);
-                let s1 = D::dot_block_raw(l1, h1, xt.add(1));
-                let s2 = D::dot_block_raw(l2, h2, xt.add(2));
-                let s3 = D::dot_block_raw(l3, h3, xt.add(3));
+                let s0 = D::dot_block(l0, h0, xt);
+                let s1 = D::dot_block(l1, h1, xt.add(1));
+                let s2 = D::dot_block(l2, h2, xt.add(2));
+                let s3 = D::dot_block(l3, h3, xt.add(3));
                 let sums = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
                 let mut xd = vdup_n_u16((*xt).d);
                 xd = vset_lane_u16::<1>((*xt.add(1)).d, xd);
@@ -551,13 +532,6 @@ pub unsafe fn q6_k_block_sum<D: Dot16>(q: &[int8x16_t; 16], scales: &[int32x4_t;
     // SAFETY: one activation block.
     unsafe {
         let xq = (*x).qs.as_ptr();
-        let opaqued: [int8x16_t; 16];
-        let q = if D::OPAQUE {
-            opaqued = core::array::from_fn(|i| opaque(q[i]));
-            &opaqued
-        } else {
-            q
-        };
         let mut acc0 = vdupq_n_s32(0);
         let mut acc1 = vdupq_n_s32(0);
         for g in (0..16).step_by(2) {
@@ -649,23 +623,16 @@ pub unsafe fn q4_k_block_value_wide<const FLIP_NAN: bool>(
     // SAFETY: one activation block.
     unsafe {
         let xq = (*x).qs.as_ptr();
-        let q: [int8x16_t; 16] = core::array::from_fn(|i| opaque(q[i])); // see arch::opaque
         let mut acc0 = vdupq_n_s32(0);
         let mut acc1 = vdupq_n_s32(0);
         for j in (0..8).step_by(2) {
             let xa = vld1q_s8(xq.add(32 * j));
             let xb = vld1q_s8(xq.add(32 * j + 16));
-            let mut p = vmull_s8(vget_low_s8(q[2 * j]), vget_low_s8(xa));
-            p = vmlal_s8(p, vget_high_s8(q[2 * j]), vget_high_s8(xa));
-            p = vmlal_s8(p, vget_low_s8(q[2 * j + 1]), vget_low_s8(xb));
-            p = vmlal_s8(p, vget_high_s8(q[2 * j + 1]), vget_high_s8(xb));
+            let p = mull_pair_sum(q[2 * j], xa, q[2 * j + 1], xb);
             acc0 = vmlaq_n_s32(acc0, vpaddlq_s16(p), scales[j] as i32);
             let xc = vld1q_s8(xq.add(32 * (j + 1)));
             let xd = vld1q_s8(xq.add(32 * (j + 1) + 16));
-            let mut r = vmull_s8(vget_low_s8(q[2 * j + 2]), vget_low_s8(xc));
-            r = vmlal_s8(r, vget_high_s8(q[2 * j + 2]), vget_high_s8(xc));
-            r = vmlal_s8(r, vget_low_s8(q[2 * j + 3]), vget_low_s8(xd));
-            r = vmlal_s8(r, vget_high_s8(q[2 * j + 3]), vget_high_s8(xd));
+            let r = mull_pair_sum(q[2 * j + 2], xc, q[2 * j + 3], xd);
             acc1 = vmlaq_n_s32(acc1, vpaddlq_s16(r), scales[j + 1] as i32);
         }
         // The minimums' term: sum over sub-blocks of min * sum(x), the 16 bsums paired into 8.
@@ -779,16 +746,9 @@ unsafe fn ternary_quarter(q: &[int8x16_t], x: *const i8) -> int32x4_t {
             vld1q_s8(x.add(32)),
             vld1q_s8(x.add(48)),
         );
-        let q = [opaque(q[0]), opaque(q[1]), opaque(q[2]), opaque(q[3])]; // see arch::opaque
-        // Two chains of four, so consecutive multiply-accumulates do not wait on each other.
-        let mut p = vmull_s8(vget_low_s8(q[0]), vget_low_s8(x0));
-        let mut r = vmull_s8(vget_high_s8(q[0]), vget_high_s8(x0));
-        p = vmlal_s8(p, vget_low_s8(q[1]), vget_low_s8(x1));
-        r = vmlal_s8(r, vget_high_s8(q[1]), vget_high_s8(x1));
-        p = vmlal_s8(p, vget_low_s8(q[2]), vget_low_s8(x2));
-        r = vmlal_s8(r, vget_high_s8(q[2]), vget_high_s8(x2));
-        p = vmlal_s8(p, vget_low_s8(q[3]), vget_low_s8(x3));
-        r = vmlal_s8(r, vget_high_s8(q[3]), vget_high_s8(x3));
+        // Two chains of four products per lane (see arch::mull_sum).
+        let p = mull_pair_sum(q[0], x0, q[1], x1);
+        let r = mull_pair_sum(q[2], x2, q[3], x3);
         vpaddlq_s16(vaddq_s16(p, r))
     }
 }
