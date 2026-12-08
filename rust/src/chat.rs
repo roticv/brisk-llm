@@ -666,65 +666,66 @@ fn gemma4_parameters(properties: &Json, filter_keys: bool, out: &mut Vec<u8>) ->
             comma = true;
         };
         let ty = gemma4_type(value);
-        if let Some(description) = value.get("description")
-            && !matches!(description, Json::Null)
-            && description.as_str() != Some(b"")
+        if let Some(description) = value
+            .get("description")
+            .filter(|d| !matches!(d, Json::Null) && d.as_str() != Some(b""))
         {
             part(out);
             put!(out, "description:<|\"|>", text_of(description)?, "<|\"|>");
         }
         if ty == b"STRING" {
-            if let Some(e @ Json::Array(items)) = value.get("enum")
-                && !items.is_empty()
-            {
-                part(out);
-                put!(out, "enum:");
-                gemma4_value(e, true, out)?;
-            }
-        } else if ty == b"ARRAY"
-            && let Some(Json::Object(items)) = value.get("items")
-            && !items.is_empty()
-        {
-            part(out);
-            put!(out, "items:{");
-            let mut item_first = true;
-            for (ik, iv) in items {
-                if matches!(iv, Json::Null) {
-                    continue;
-                }
-                if !item_first {
-                    out.push(b',');
-                }
-                item_first = false;
-                match ik.as_slice() {
-                    b"properties" => {
-                        put!(out, "properties:{");
-                        gemma4_parameters(iv, false, out)?;
-                        put!(out, "}");
-                    }
-                    b"required" => gemma4_required(iv, out)?,
-                    b"type" => {
-                        put!(out, "type:");
-                        let up = |t: &Json| match t {
-                            Json::Str(s) => Json::Str(upper(s)),
-                            other => other.clone(),
-                        };
-                        let types = match iv {
-                            Json::Str(_) => up(iv),
-                            // nlohmann iterates an array's or object's values, or a scalar itself.
-                            Json::Array(ts) => Json::Array(ts.iter().map(up).collect()),
-                            Json::Object(ts) => Json::Array(ts.iter().map(|(_, t)| up(t)).collect()),
-                            scalar => Json::Array(vec![up(scalar)]),
-                        };
-                        gemma4_value(&types, true, out)?;
-                    }
-                    _ => {
-                        put!(out, ik, ":");
-                        gemma4_value(iv, true, out)?;
-                    }
+            if let Some(e @ Json::Array(items)) = value.get("enum") {
+                if !items.is_empty() {
+                    part(out);
+                    put!(out, "enum:");
+                    gemma4_value(e, true, out)?;
                 }
             }
-            put!(out, "}");
+        } else if ty == b"ARRAY" {
+            if let Some(Json::Object(items)) = value.get("items") {
+                if !items.is_empty() {
+                    part(out);
+                    put!(out, "items:{");
+                    let mut item_first = true;
+                    for (ik, iv) in items {
+                        if matches!(iv, Json::Null) {
+                            continue;
+                        }
+                        if !item_first {
+                            out.push(b',');
+                        }
+                        item_first = false;
+                        match ik.as_slice() {
+                            b"properties" => {
+                                put!(out, "properties:{");
+                                gemma4_parameters(iv, false, out)?;
+                                put!(out, "}");
+                            }
+                            b"required" => gemma4_required(iv, out)?,
+                            b"type" => {
+                                put!(out, "type:");
+                                let up = |t: &Json| match t {
+                                    Json::Str(s) => Json::Str(upper(s)),
+                                    other => other.clone(),
+                                };
+                                let types = match iv {
+                                    Json::Str(_) => up(iv),
+                                    // nlohmann iterates an array's or object's values, or a scalar itself.
+                                    Json::Array(ts) => Json::Array(ts.iter().map(up).collect()),
+                                    Json::Object(ts) => Json::Array(ts.iter().map(|(_, t)| up(t)).collect()),
+                                    scalar => Json::Array(vec![up(scalar)]),
+                                };
+                                gemma4_value(&types, true, out)?;
+                            }
+                            _ => {
+                                put!(out, ik, ":");
+                                gemma4_value(iv, true, out)?;
+                            }
+                        }
+                    }
+                    put!(out, "}");
+                }
+            }
         }
         if let Some(Json::Bool(true)) = value.get("nullable") {
             part(out);
@@ -742,11 +743,11 @@ fn gemma4_parameters(properties: &Json, filter_keys: bool, out: &mut Vec<u8>) ->
                 gemma4_parameters(value, true, out)?;
                 put!(out, "}");
             }
-            if let Some(required @ Json::Array(items)) = value.get("required")
-                && !items.is_empty()
-            {
-                part(out);
-                gemma4_required(required, out)?;
+            if let Some(required @ Json::Array(items)) = value.get("required") {
+                if !items.is_empty() {
+                    part(out);
+                    gemma4_required(required, out)?;
+                }
             }
         }
         part(out);
@@ -789,33 +790,25 @@ fn gemma4_declaration(tool_json: &[u8]) -> Result<Vec<u8>> {
         value_str(f, "description")?,
         "<|\"|>"
     );
-    if let Some(params) = f.get("parameters")
-        && params.is_object()
-        && !params.is_empty()
-    {
+    if let Some(params) = f.get("parameters").filter(|p| p.is_object() && !p.is_empty()) {
         put!(out, ",parameters:{");
-        if let Some(props) = params.get("properties")
-            && props.is_object()
-            && !props.is_empty()
-        {
+        if let Some(props) = params.get("properties").filter(|p| p.is_object() && !p.is_empty()) {
             put!(out, "properties:{");
             gemma4_parameters(props, false, &mut out)?;
             put!(out, "},");
         }
-        if let Some(required @ Json::Array(items)) = params.get("required")
-            && !items.is_empty()
-        {
-            gemma4_required(required, &mut out)?;
-            put!(out, ",");
+        if let Some(required @ Json::Array(items)) = params.get("required") {
+            if !items.is_empty() {
+                gemma4_required(required, &mut out)?;
+                put!(out, ",");
+            }
         }
         let ty = gemma4_type(params);
         if !ty.is_empty() {
             put!(out, "type:<|\"|>", ty, "<|\"|>}");
         }
     }
-    if let Some(r) = f.get("response")
-        && r.is_object()
-    {
+    if let Some(r) = f.get("response").filter(|r| r.is_object()) {
         put!(out, ",response:{");
         if let Some(description) = nonempty_str(r, "description") {
             put!(out, "description:<|\"|>", description, "<|\"|>,");
@@ -1031,9 +1024,7 @@ fn render_qwen35(messages: &[Message], o: &Options) -> Result<Vec<u8>> {
             put!(out, "<|im_start|>user\n", content, "<|im_end|>\n");
         } else if m.role == b"assistant" {
             let mut reasoning = m.reasoning;
-            if m.reasoning.is_empty()
-                && let Some(end) = find(content, b"</think>")
-            {
+            if let Some(end) = find(content, b"</think>").filter(|_| m.reasoning.is_empty()) {
                 reasoning = think_block(&content[..end]);
                 content = strip_newlines(&content[end + 8..], true, false);
             }

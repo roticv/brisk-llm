@@ -6,6 +6,21 @@ on:
   pull_request:
 
 jobs:
+  # The oldest Rust the build claims to support (rust-version in rust/Cargo.toml;
+  # 1.85 is what Debian 13, the Pi's OS, ships). Clippy follows rust-version, so
+  # it will not suggest newer syntax, but nothing else stops it creeping in.
+  msrv:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust 1.85
+        uses: dtolnay/rust-toolchain@1.85
+
+      - name: Build and test the workspace
+        working-directory: rust
+        run: cargo test --workspace
+
   test:
     strategy:
       fail-fast: false

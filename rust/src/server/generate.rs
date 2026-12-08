@@ -69,14 +69,16 @@ fn is_space(c: u8) -> bool {
 }
 
 pub fn trim(mut s: &[u8]) -> &[u8] {
-    while let [first, rest @ ..] = s
-        && is_space(*first)
-    {
+    while let [first, rest @ ..] = s {
+        if !is_space(*first) {
+            break;
+        }
         s = rest;
     }
-    while let [rest @ .., last] = s
-        && is_space(*last)
-    {
+    while let [rest @ .., last] = s {
+        if !is_space(*last) {
+            break;
+        }
         s = rest;
     }
     s
@@ -378,9 +380,7 @@ pub fn tool_calls_of(g: &mut Generated, r: &Request, id: &str) -> Result<Vec<Jso
                 Some(b) => chat::gemma4_arguments_to_json(&c[b..])?,
                 None => Vec::new(),
             };
-            if let Some(b) = brace
-                && !args.is_empty()
-            {
+            if let Some(b) = brace.filter(|_| !args.is_empty()) {
                 let mut text = b"{\"name\": ".to_vec();
                 text.extend_from_slice(&dump(&Json::Str(c[5..b].to_vec()))?);
                 text.extend_from_slice(b", \"arguments\": ");

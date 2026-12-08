@@ -230,9 +230,7 @@ pub fn render_chat_request(file: &ChatFile, body: &Json) -> Result<ChatRequest, 
     if let Some(Json::Str(e)) = body.get("reasoning_effort") {
         co.reasoning_effort = qwen4_effort(e.clone());
     }
-    if let Some(r) = reasoning
-        && r.get("effort").is_some()
-    {
+    if let Some(r) = reasoning.filter(|r| r.get("effort").is_some()) {
         co.reasoning_effort = qwen4_effort(value_str(r, "effort", b"high")?);
     }
     // Only Qwen4's template reads the effort; others ignore it, as llama.cpp's Jinja does, so the
