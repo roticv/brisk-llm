@@ -11,7 +11,6 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(BRISK_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
-option(BRISK_FUZZ "Build the libFuzzer targets (needs clang)" OFF)
 option(BRISK_STATIC "Link the brisk binary statically (Linux release builds: one file that runs on any aarch64 glibc or musl box)" OFF)
 
 add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion)
@@ -22,12 +21,11 @@ endif()
 
 find_package(Threads REQUIRED)
 
-# The C++ half: the Metal backend (below) and the C++ wrappers of the Rust
-# parts it and the tests use (the GGUF index, the tokenizer, the kernels).
+# The C++ half: the Metal backend (below) and the C++ view of the Rust model
+# it reads. The tests and benchmarks reach the Rust kernels through
+# src/rust_ffi_kernels.h and src/rust_ffi_quant.h.
 add_library(brisk
-    src/gguf.cpp
     src/model_view.cpp
-    src/tokenizer.cpp
 )
 target_include_directories(brisk PUBLIC src)
 target_link_libraries(brisk PUBLIC Threads::Threads)
@@ -106,9 +104,6 @@ add_executable(membw bench/membw.cpp)
 target_link_libraries(membw PRIVATE Threads::Threads)
 
 enable_testing()
-add_executable(gguf_test tests/gguf_test.cpp)
-target_link_libraries(gguf_test PRIVATE brisk)
-add_test(NAME gguf_test COMMAND gguf_test)
 add_executable(kernels_test tests/kernels_test.cpp)
 target_link_libraries(kernels_test PRIVATE brisk)
 add_test(NAME kernels_test COMMAND kernels_test)
@@ -120,21 +115,4 @@ if(BRISK_METAL)
     target_link_libraries(metal_bench PRIVATE brisk)
     add_executable(gemv_bench bench/gemv_bench.cpp)
     target_link_libraries(gemv_bench PRIVATE brisk)
-endif()
-add_executable(tokenizer_test tests/tokenizer_test.cpp)
-target_link_libraries(tokenizer_test PRIVATE brisk)
-add_test(NAME tokenizer_test COMMAND tokenizer_test)
-
-if(BRISK_FUZZ)
-    add_executable(gguf_fuzz tests/gguf_fuzz.cpp)
-    target_link_libraries(gguf_fuzz PRIVATE brisk)
-    target_compile_options(gguf_fuzz PRIVATE -fsanitize=fuzzer)
-    target_link_options(gguf_fuzz PRIVATE -fsanitize=fuzzer)
-    # A non-Apple clang (Homebrew LLVM) compiles against its own libc++ headers,
-    # so it must link its own libc++ too, not the system one.
-    get_filename_component(_llvm_root "${CMAKE_CXX_COMPILER}" DIRECTORY)
-    get_filename_component(_llvm_root "${_llvm_root}" DIRECTORY)
-    if(APPLE AND EXISTS "${_llvm_root}/lib/c++")
-        target_link_options(gguf_fuzz PRIVATE "-L${_llvm_root}/lib/c++" "-Wl,-rpath,${_llvm_root}/lib/c++")
-    endif()
 endif()

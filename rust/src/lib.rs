@@ -25,7 +25,6 @@ mod ffi_engine;
 mod ffi_kernels;
 mod ffi_model;
 mod ffi_quant;
-mod ffi_tokenizer;
 pub mod gguf;
 pub mod memory;
 pub mod metal;

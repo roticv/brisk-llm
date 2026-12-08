@@ -592,4 +592,189 @@ mod tests {
             assert!(Gguf::parse(&bytes[..len]).is_err(), "prefix of {len} bytes parsed");
         }
     }
+
+    // Builds GGUF bytes by hand, so the parser is tested against the format
+    // rather than against another implementation's writer.
+    #[derive(Default)]
+    struct Builder(Vec<u8>);
+
+    impl Builder {
+        fn header(tensors: u64, kvs: u64) -> Builder {
+            let mut b = Builder::default();
+            b.u32(MAGIC).u32(3).u64(tensors).u64(kvs);
+            b
+        }
+        fn u8(&mut self, v: u8) -> &mut Builder {
+            self.0.push(v);
+            self
+        }
+        fn u32(&mut self, v: u32) -> &mut Builder {
+            self.0.extend_from_slice(&v.to_le_bytes());
+            self
+        }
+        fn u64(&mut self, v: u64) -> &mut Builder {
+            self.0.extend_from_slice(&v.to_le_bytes());
+            self
+        }
+        fn f32(&mut self, v: f32) -> &mut Builder {
+            self.0.extend_from_slice(&v.to_le_bytes());
+            self
+        }
+        fn str(&mut self, s: &str) -> &mut Builder {
+            self.u64(s.len() as u64);
+            self.0.extend_from_slice(s.as_bytes());
+            self
+        }
+        fn kind(&mut self, t: Type) -> &mut Builder {
+            self.u32(t as u32)
+        }
+        fn pad_to(&mut self, alignment: usize) -> &mut Builder {
+            while self.0.len() % alignment != 0 {
+                self.0.push(0);
+            }
+            self
+        }
+    }
+
+    const F32: u32 = 0;
+    const Q4_0: u32 = 2;
+    const IQ4_NL: u32 = 20;
+
+    // Metadata of several kinds, and an F32 and a Q4_0 tensor.
+    fn typed_sample() -> Vec<u8> {
+        let mut b = Builder::header(2, 4);
+        b.str("general.architecture").kind(Type::String).str("qwen3");
+        b.str("qwen3.block_count").kind(Type::U32).u32(28);
+        b.str("tokenizer.ggml.tokens")
+            .kind(Type::Array)
+            .kind(Type::String)
+            .u64(3);
+        b.str("a").str("").str("hello");
+        b.str("tokenizer.ggml.scores").kind(Type::Array).kind(Type::F32).u64(2);
+        b.f32(1.5).f32(-2.0);
+        b.str("w.f32").u32(2).u64(3).u64(2).u32(F32).u64(0);
+        b.str("w.q4_0").u32(2).u64(32).u64(2).u32(Q4_0).u64(32);
+        b.pad_to(32);
+        for i in 0..6 {
+            b.f32(i as f32);
+        }
+        b.pad_to(32);
+        for i in 0..36 {
+            b.u8(i);
+        }
+        b.0
+    }
+
+    #[test]
+    fn reads_typed_values_and_quantised_tensors() {
+        let bytes = typed_sample();
+        let file = Gguf::parse(&bytes).unwrap();
+        assert_eq!(file.metadata.len(), 4);
+        assert_eq!(file.get_str("general.architecture"), Some(b"qwen3".as_slice()));
+        assert_eq!(file.get_u32("qwen3.block_count"), Some(28));
+        assert!(matches!(file.get("qwen3.block_count"), Some(Value::U32(28))));
+        assert_eq!(file.get_u32("missing"), None);
+        assert_eq!(file.get_str("qwen3.block_count"), None); // wrong type
+
+        let tokens = file.get_array("tokenizer.ggml.tokens").unwrap().strings().unwrap();
+        assert_eq!(tokens, vec![b"a".as_slice(), b"".as_slice(), b"hello".as_slice()]);
+        let scores = file.get_array("tokenizer.ggml.scores").unwrap();
+        assert_eq!(scores.values::<f32>().unwrap(), vec![1.5, -2.0]);
+        assert!(scores.values::<f64>().is_err()); // element type mismatch
+
+        let f32 = file.tensor("w.f32").unwrap();
+        assert_eq!(
+            (f32.kind, f32.dims.as_slice(), f32.data.len()),
+            (F32, [3u64, 2].as_slice(), 24)
+        );
+        assert_eq!(f32.data[20..24], 5.0f32.to_le_bytes());
+        let q4 = file.tensor("w.q4_0").unwrap();
+        assert_eq!(q4.data.len(), 36); // 64 weights: 2 blocks of 18 bytes
+        assert_eq!((q4.data[0], q4.data[35]), (0, 35));
+        assert!(file.tensor("missing").is_none());
+
+        for len in 0..bytes.len() {
+            assert!(Gguf::parse(&bytes[..len]).is_err(), "prefix of {len} bytes parsed");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_input() {
+        let rejects = |bytes: &[u8], what: &str| assert!(Gguf::parse(bytes).is_err(), "accepted: {what}");
+
+        let mut bad_magic = typed_sample();
+        bad_magic[0] = b'X';
+        rejects(&bad_magic, "bad magic");
+        let mut version = Builder::header(0, 0);
+        version.0[4] = 9;
+        rejects(&version.0, "unsupported version");
+        rejects(&Builder::header(0, u64::MAX).0, "metadata count beyond the file");
+        rejects(&Builder::header(u64::MAX, 0).0, "tensor count beyond the file");
+
+        let mut b = Builder::header(0, 1);
+        b.str("k").u32(99);
+        rejects(&b.0, "unknown value type");
+        let mut b = Builder::header(0, 1);
+        b.str("k").kind(Type::String).u64(u64::MAX);
+        rejects(&b.0, "string length beyond the file");
+        let mut b = Builder::header(0, 1);
+        b.str("k").kind(Type::Array).kind(Type::U64).u64(u64::MAX);
+        rejects(&b.0, "array byte size overflows");
+        let mut b = Builder::header(0, 2);
+        b.str("k").kind(Type::U8).u8(1);
+        b.str("k").kind(Type::U8).u8(2);
+        rejects(&b.0, "duplicate key");
+
+        let mut b = Builder::header(1, 0);
+        b.str("t").u32(2).u64(1 << 40).u64(1 << 40).u32(F32).u64(0);
+        rejects(&b.0, "element count overflows");
+        let mut b = Builder::header(1, 0);
+        b.str("t").u32(1).u64(4).u32(F32).u64(1 << 60);
+        b.pad_to(32).f32(0.0).f32(0.0).f32(0.0).f32(0.0);
+        rejects(&b.0, "tensor offset outside the file");
+        let mut b = Builder::header(1, 0);
+        b.str("t").u32(1).u64(33).u32(Q4_0).u64(0);
+        b.pad_to(32);
+        for _ in 0..64 {
+            b.u8(0);
+        }
+        rejects(&b.0, "33 weights is not a whole Q4_0 block");
+    }
+
+    #[test]
+    fn keeps_unknown_tensor_types() {
+        let mut b = Builder::header(1, 0);
+        b.str("t").u32(1).u64(8).u32(999).u64(0);
+        b.pad_to(32);
+        let file = Gguf::parse(&b.0).unwrap();
+        let t = file.tensor("t").unwrap();
+        assert!(t.data.is_empty());
+        assert_eq!(tensor_type_name(t.kind), "unknown");
+    }
+
+    // One tensor `name` of 32 IQ4_NL weights (one 18-byte block), first byte `tag`.
+    fn one_tensor_file(name: &str, tag: u8) -> Vec<u8> {
+        let mut b = Builder::header(1, 0);
+        b.str(name).u32(1).u64(32).u32(IQ4_NL).u64(0);
+        b.pad_to(32).u8(tag);
+        for _ in 1..18 {
+            b.u8(0);
+        }
+        b.0
+    }
+
+    // A split model's shards merge into one tensor index; each tensor's data
+    // stays in its own shard's bytes.
+    #[test]
+    fn merges_split_shards() {
+        let (first, second) = (one_tensor_file("a", 7), one_tensor_file("b", 9));
+        let mut file = Gguf::parse(&first).unwrap();
+        file.add_split(Gguf::parse(&second).unwrap()).unwrap();
+        assert_eq!(file.tensors.len(), 2);
+        let (a, b) = (file.tensor("a").unwrap(), file.tensor("b").unwrap());
+        assert_eq!(tensor_type_name(a.kind), "IQ4_NL");
+        assert_eq!((a.data.len(), b.data.len()), (18, 18));
+        assert_eq!((a.data[0], b.data[0]), (7, 9));
+        assert!(file.add_split(Gguf::parse(&second).unwrap()).is_err()); // "b" again
+    }
 }

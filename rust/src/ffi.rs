@@ -1,16 +1,16 @@
-//! The C ABI the C++ side calls (declared in `src/rust_ffi.h`).
+//! The shared types and conventions of the C ABI between the Rust program and
+//! the C++ (declared in `src/rust_ffi.h`; the kernels, quantised formats and
+//! model view have their own modules).
 //!
 //! Conventions: strings cross as (pointer, length) pairs, never NUL-terminated;
 //! a fallible function returns `true` on success and otherwise fills `err`
 //! with a message the caller frees with `brisk_rs_buf_free`; owned results
 //! come back as `RsBuf` too. No panic crosses the boundary: each entry point
-//! catches it and reports it as an error. (The server's engine goes the other
-//! way, C++ called from Rust: `server::engine`.)
+//! catches it and reports it as an error. (The Metal backend goes the other
+//! way, C++ called from Rust: `metal`.)
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-
-use crate::gguf;
 
 /// Borrowed bytes.
 #[repr(C)]
@@ -132,171 +132,4 @@ pub unsafe fn finish(err: *mut RsBuf, result: Result<(), String>) -> bool {
             false
         }
     }
-}
-
-// ---- GGUF ----
-
-/// A parsed file: the C++ GgufFile copies what it needs out of it, then frees it.
-pub struct GgufHandle {
-    file: gguf::Gguf<'static>,
-}
-
-/// One metadata entry. `scalar` holds a numeric or bool value's bits (signed
-/// values sign-extended, floats as their IEEE bits widened to f64), `text` a
-/// string's bytes, and `array_*` an array's element type, count and encoded bytes.
-#[repr(C)]
-pub struct RsGgufKv {
-    pub key: RsStr,
-    pub kind: u32,
-    pub scalar_u: u64,
-    pub scalar_f: f64,
-    pub text: RsStr,
-    pub array_elem_type: u32,
-    pub array_count: u64,
-    pub array_data: RsStr,
-}
-
-#[repr(C)]
-pub struct RsGgufTensor {
-    pub name: RsStr,
-    pub n_dims: u32,
-    pub dims: [u64; 4],
-    pub kind: u32,
-    pub offset: u64,
-    pub data: RsStr,
-}
-
-/// # Safety
-/// `data` must point to `len` bytes that outlive the handle; `out` and `err` must be writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_gguf_parse(
-    data: *const u8,
-    len: usize,
-    out: *mut *mut GgufHandle,
-    err: *mut RsBuf,
-) -> bool {
-    let result = guard(|| {
-        let bytes: &'static [u8] = unsafe { RsStr { ptr: data, len }.bytes() };
-        let file = gguf::Gguf::parse(bytes).map_err(|e| e.to_string())?;
-        unsafe { out.write(Box::into_raw(Box::new(GgufHandle { file }))) };
-        Ok(())
-    });
-    unsafe { finish(err, result) }
-}
-
-/// # Safety
-/// `h` must come from `brisk_rs_gguf_parse` and not have been freed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_gguf_free(h: *mut GgufHandle) {
-    if !h.is_null() {
-        drop(unsafe { Box::from_raw(h) });
-    }
-}
-
-/// # Safety
-/// `h` must be a live handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_gguf_version(h: *const GgufHandle) -> u32 {
-    unsafe { (*h).file.version }
-}
-
-/// # Safety
-/// `h` must be a live handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_gguf_metadata_count(h: *const GgufHandle) -> usize {
-    unsafe { (*h).file.metadata.len() }
-}
-
-/// # Safety
-/// `h` must be a live handle, `i` below the metadata count, `out` writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_gguf_metadata(h: *const GgufHandle, i: usize, out: *mut RsGgufKv) {
-    use gguf::Value;
-    let file = unsafe { &(*h).file };
-    let (key, value) = &file.metadata[i];
-    let mut kv = RsGgufKv {
-        key: RsStr::of(key),
-        kind: value.kind() as u32,
-        scalar_u: 0,
-        scalar_f: 0.0,
-        text: RsStr::EMPTY,
-        array_elem_type: 0,
-        array_count: 0,
-        array_data: RsStr::EMPTY,
-    };
-    match *value {
-        Value::U8(v) => kv.scalar_u = v.into(),
-        Value::I8(v) => kv.scalar_u = i64::from(v) as u64,
-        Value::U16(v) => kv.scalar_u = v.into(),
-        Value::I16(v) => kv.scalar_u = i64::from(v) as u64,
-        Value::U32(v) => kv.scalar_u = v.into(),
-        Value::I32(v) => kv.scalar_u = i64::from(v) as u64,
-        Value::U64(v) => kv.scalar_u = v,
-        Value::I64(v) => kv.scalar_u = v as u64,
-        Value::Bool(v) => kv.scalar_u = v.into(),
-        Value::F32(v) => kv.scalar_f = v.into(),
-        Value::F64(v) => kv.scalar_f = v,
-        Value::String(s) => kv.text = RsStr::of(s),
-        Value::Array(a) => {
-            kv.array_elem_type = a.elem_type as u32;
-            kv.array_count = a.count;
-            kv.array_data = RsStr::of(a.data);
-        }
-    }
-    unsafe { out.write(kv) };
-}
-
-/// # Safety
-/// `h` must be a live handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_gguf_tensor_count(h: *const GgufHandle) -> usize {
-    unsafe { (*h).file.tensors.len() }
-}
-
-/// # Safety
-/// `h` must be a live handle, `i` below the tensor count, `out` writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_gguf_tensor(h: *const GgufHandle, i: usize, out: *mut RsGgufTensor) {
-    let file = unsafe { &(*h).file };
-    let t = &file.tensors[i];
-    let mut dims = [0u64; 4];
-    dims[..t.dims.len()].copy_from_slice(&t.dims);
-    unsafe {
-        out.write(RsGgufTensor {
-            name: RsStr::of(t.name),
-            n_dims: t.dims.len() as u32,
-            dims,
-            kind: t.kind,
-            offset: t.offset,
-            data: RsStr::of(t.data),
-        })
-    };
-}
-
-/// The strings of an encoded string array (as GgufFile's array data), written
-/// to `out` (`count` entries), each pointing into `data`.
-///
-/// # Safety
-/// `data` must point to `len` readable bytes; `out` to `count` writable entries.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_gguf_strings(
-    data: *const u8,
-    len: usize,
-    count: u64,
-    out: *mut RsStr,
-    err: *mut RsBuf,
-) -> bool {
-    let result = guard(|| {
-        let array = gguf::Array {
-            elem_type: gguf::Type::String,
-            count,
-            data: unsafe { RsStr { ptr: data, len }.bytes() },
-        };
-        let strings = array.strings().map_err(|e| e.to_string())?;
-        for (i, s) in strings.into_iter().enumerate() {
-            unsafe { out.add(i).write(RsStr::of(s)) };
-        }
-        Ok(())
-    });
-    unsafe { finish(err, result) }
 }
