@@ -1,11 +1,10 @@
 #pragma once
-// The C ABI of the model configuration's parsing and validation
-// (rust/src/ffi_model.rs). Conventions as in rust_ffi.h.
+// A model's configuration as the Rust side hands it over (rust/src/ffi_model.rs),
+// part of the model view the Metal backend reads (rust_ffi_engine.h).
 #include "rust_ffi.h"
 
 extern "C" {
 
-struct RsModelConfigHandle;
 struct RsU32s {
     const std::uint32_t* ptr;
     std::size_t len;
@@ -19,7 +18,7 @@ struct RsF32s {
     std::size_t len;
 };
 
-// ModelConfig field by field (model.h documents them); the arrays are valid while the handle lives.
+// ModelConfig field by field (model.h documents them); the arrays are valid while the model lives.
 struct RsModelConfig {
     std::uint32_t architecture;  // numbered as brisk::Architecture
     std::uint32_t vocab_size, embedding_dim, layer_count, head_count, kv_head_count, head_dim, feed_forward_dim,
@@ -50,13 +49,5 @@ struct RsModelConfig {
     bool mtp;
     std::uint32_t mtp_block;
 };
-
-// Parses and validates the configuration of `file` (a split model's first
-// shard), looking tensors up in `tensors` (every shard's). With has_qsa_budget,
-// qsa_budget replaces the file's sparse-attention budget.
-bool brisk_rs_model_config_parse(RsStr file, const RsGgufTensor* tensors, std::size_t count, bool has_qsa_budget,
-                                 std::uint32_t qsa_budget, RsModelConfigHandle** out, RsBuf* err);
-void brisk_rs_model_config_get(const RsModelConfigHandle* h, RsModelConfig* out);
-void brisk_rs_model_config_free(RsModelConfigHandle* h);
 
 }  // extern "C"

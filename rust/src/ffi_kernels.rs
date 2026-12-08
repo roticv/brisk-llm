@@ -1,8 +1,9 @@
 //! The C ABI of the CPU kernels (`brisk_kernels`; declared in
 //! src/rust_ffi_kernels.h). `src/kernels.h` and `src/kernels_f32.h` wrap these
 //! as the C++ API. A kernel set crosses as `brisk_kernels::dispatch::KernelSet`,
-//! whose layout the C++ `brisk::kernels::KernelSet` shares: the C++ thread pool
-//! then calls the kernels through its function pointers directly.
+//! whose layout the C++ `brisk::kernels::KernelSet` shares: the C++ caller (the
+//! kernel tests and benchmarks) then calls the kernels through its function
+//! pointers directly.
 
 use brisk_kernels::dispatch::{self, KernelSet};
 use brisk_kernels::{WeightFormat, f32 as fk};

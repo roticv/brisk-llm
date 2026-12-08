@@ -1,15 +1,9 @@
-//! The C ABI of `model_config` (declared in src/rust_ffi_model.h).
-//! `Model::parse_config` hands over the first shard's bytes and the whole
-//! model's tensor index (a split model's tensors are spread over its shards,
-//! and the configuration reads a few: the token embedding's shape, Phi's rope
-//! factors, whether Qwen4's first block is present), then copies the result
-//! into its `ModelConfig`.
+//! A model's configuration as C (declared in src/rust_ffi_model.h): part of
+//! the view the Metal backend reads the model through (`metal`), copied into
+//! its C++ `ModelConfig`.
 
-use std::collections::HashMap;
-
-use crate::ffi::{RsBuf, RsGgufTensor, RsStr, finish, guard};
-use crate::gguf::Gguf;
-use crate::model_config::{self, ModelConfig, Options, TensorRef};
+use crate::ffi::RsStr;
+use crate::model_config::ModelConfig;
 
 #[repr(C)]
 pub struct RsU32s {
@@ -117,57 +111,10 @@ pub struct RsModelConfig {
     pub mtp_block: u32,
 }
 
-/// Parses and validates the configuration of `file` (the first shard's bytes),
-/// looking tensors up in `tensors` (`count` entries: every shard's). With
-/// `has_qsa_budget`, `qsa_budget` replaces the file's sparse-attention budget.
-///
-/// # Safety
-/// `file` must be readable; `tensors` must point to `count` entries whose
-/// names and data are readable; `out` and `err` writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_model_config_parse(
-    file: RsStr,
-    tensors: *const RsGgufTensor,
-    count: usize,
-    has_qsa_budget: bool,
-    qsa_budget: u32,
-    out: *mut *mut ModelConfig,
-    err: *mut RsBuf,
-) -> bool {
-    let result = guard(|| {
-        let gguf = Gguf::parse(unsafe { file.bytes() }).map_err(|e| e.to_string())?;
-        let tensors: &[RsGgufTensor] = if count == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(tensors, count) }
-        };
-        let index: HashMap<&[u8], &RsGgufTensor> = tensors.iter().map(|t| (unsafe { t.name.bytes() }, t)).collect();
-        let lookup = |name: &str| {
-            index.get(name.as_bytes()).map(|t| TensorRef {
-                kind: t.kind,
-                dims: t.dims[..(t.n_dims as usize).min(4)].to_vec(),
-                data: unsafe { t.data.bytes() },
-            })
-        };
-        let options = Options {
-            qsa_budget: has_qsa_budget.then_some(qsa_budget),
-        };
-        let config = model_config::parse(&gguf, lookup, options)?;
-        unsafe { out.write(Box::into_raw(Box::new(config))) };
-        Ok(())
-    });
-    unsafe { finish(err, result) }
-}
-
-/// The configuration's fields; the arrays stay valid while the handle lives.
-///
-/// # Safety
-/// `h` must be a live handle, `out` writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_model_config_get(h: *const ModelConfig, out: *mut RsModelConfig) {
-    let c = unsafe { &*h };
-    unsafe {
-        out.write(RsModelConfig {
+/// The configuration's fields, the arrays borrowed from `c`.
+pub fn config_view(c: &ModelConfig) -> RsModelConfig {
+    {
+        RsModelConfig {
             architecture: c.architecture as u32,
             vocab_size: c.vocab_size,
             embedding_dim: c.embedding_dim,
@@ -230,15 +177,6 @@ pub unsafe extern "C" fn brisk_rs_model_config_get(h: *const ModelConfig, out: *
             ngram_vocab: u64s(&c.ngram_vocab),
             mtp: c.mtp,
             mtp_block: c.mtp_block,
-        })
-    };
-}
-
-/// # Safety
-/// `h` must be null or come from `brisk_rs_model_config_parse` and not have been freed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_model_config_free(h: *mut ModelConfig) {
-    if !h.is_null() {
-        drop(unsafe { Box::from_raw(h) });
+        }
     }
 }

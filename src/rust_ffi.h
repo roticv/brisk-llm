@@ -1,7 +1,8 @@
 #pragma once
-// The C ABI of brisk's Rust half (rust/src/ffi.rs): the GGUF parser and model
-// downloads (the model configuration, tokenizer, chat templates and server have their own headers). Strings cross as (pointer, length); a fallible function
-// returns true or fills `err`, which rust_check turns into std::runtime_error.
+// The C ABI of brisk's Rust half (rust/src/ffi.rs): the GGUF parser (the
+// tokenizer, kernels, model view and entry point have their own headers).
+// Strings cross as (pointer, length); a fallible function returns true or
+// fills `err`, which rust_check turns into std::runtime_error.
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -49,18 +50,6 @@ void brisk_rs_gguf_metadata(const RsGgufHandle* h, std::size_t i, RsGgufKv* out)
 std::size_t brisk_rs_gguf_tensor_count(const RsGgufHandle* h);
 void brisk_rs_gguf_tensor(const RsGgufHandle* h, std::size_t i, RsGgufTensor* out);
 bool brisk_rs_gguf_strings(const void* data, std::size_t len, std::uint64_t count, RsStr* out, RsBuf* err);
-
-struct RsCatalogEntry {
-    RsStr name, file, url;
-    std::uint64_t bytes;
-    RsStr note;
-    const std::uint64_t* shard_bytes;
-    std::size_t shard_count;
-};
-std::size_t brisk_rs_catalog_len();
-void brisk_rs_catalog_entry(std::size_t i, RsCatalogEntry* out);
-bool brisk_rs_shard_name(RsStr first, std::size_t index, RsBuf* out, RsBuf* err);
-bool brisk_rs_pull(std::size_t i, RsStr dir, bool quiet, RsBuf* out, RsBuf* err);
 
 }  // extern "C"
 

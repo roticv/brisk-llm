@@ -4,14 +4,15 @@
 //! conversions, and the matrix-vector kernels with one implementation per
 //! instruction set, chosen at run time (`dispatch`).
 //!
-//! The C++ engine reaches all of this through `brisk`'s `ffi_quant` and
-//! `ffi_kernels`, so the functions take raw pointers as the C++ API does.
+//! The CPU engine (`brisk_engine`) calls these directly; the C++ (the Metal
+//! backend, the tests and benchmarks) through `brisk`'s `ffi_quant` and
+//! `ffi_kernels`. The functions take raw pointers, as the C++ API did.
 //! Every `unsafe fn` here has the same contract: pointers are valid for the
 //! number of elements or blocks the arguments describe (`count` floats, or
 //! `count / block size` blocks; `rows * cols / block size` weight blocks and
 //! `n` activation rows of `cols / block size` blocks for the kernels), and
-//! outputs do not overlap inputs. Shapes are the C++ caller's to check: these
-//! functions trust them, as the C++ did.
+//! outputs do not overlap inputs. Shapes are the caller's to check (the loader,
+//! `brisk::model`, checked every matrix's): these functions trust them.
 //!
 //! This is its own crate so that its release build can turn off overflow
 //! checks (see the workspace `Cargo.toml`): the kernels' integer arithmetic

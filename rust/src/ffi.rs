@@ -8,10 +8,9 @@
 //! way, C++ called from Rust: `server::engine`.)
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
 use std::ptr;
 
-use crate::{catalog, gguf};
+use crate::gguf;
 
 /// Borrowed bytes.
 #[repr(C)]
@@ -297,69 +296,6 @@ pub unsafe extern "C" fn brisk_rs_gguf_strings(
         for (i, s) in strings.into_iter().enumerate() {
             unsafe { out.add(i).write(RsStr::of(s)) };
         }
-        Ok(())
-    });
-    unsafe { finish(err, result) }
-}
-
-// ---- the catalog ----
-
-#[repr(C)]
-pub struct RsCatalogEntry {
-    pub name: RsStr,
-    pub file: RsStr,
-    pub url: RsStr,
-    pub bytes: u64,
-    pub note: RsStr,
-    pub shard_bytes: *const u64,
-    pub shard_count: usize,
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn brisk_rs_catalog_len() -> usize {
-    catalog::CATALOG.len()
-}
-
-/// # Safety
-/// `i` must be below `brisk_rs_catalog_len()`, `out` writable. The strings are static.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_catalog_entry(i: usize, out: *mut RsCatalogEntry) {
-    let e = &catalog::CATALOG[i];
-    unsafe {
-        out.write(RsCatalogEntry {
-            name: RsStr::of(e.name.as_bytes()),
-            file: RsStr::of(e.file.as_bytes()),
-            url: RsStr::of(e.url.as_bytes()),
-            bytes: e.bytes,
-            note: RsStr::of(e.note.as_bytes()),
-            shard_bytes: e.shard_bytes.as_ptr(),
-            shard_count: e.shard_bytes.len(),
-        })
-    };
-}
-
-/// # Safety
-/// `first` must be readable; `out` and `err` writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_shard_name(first: RsStr, index: usize, out: *mut RsBuf, err: *mut RsBuf) -> bool {
-    let result = guard(|| {
-        let name = catalog::shard_name(unsafe { first.text()? }, index)?;
-        unsafe { out.write(RsBuf::from_string(name)) };
-        Ok(())
-    });
-    unsafe { finish(err, result) }
-}
-
-/// Downloads catalog entry `i` into `dir`; `out` gets the path to give the other commands.
-///
-/// # Safety
-/// `dir` must be readable; `out` and `err` writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn brisk_rs_pull(i: usize, dir: RsStr, quiet: bool, out: *mut RsBuf, err: *mut RsBuf) -> bool {
-    let result = guard(|| {
-        let entry = catalog::CATALOG.get(i).ok_or("no such catalog entry")?;
-        let path = catalog::pull(entry, Path::new(unsafe { dir.text()? }), quiet)?;
-        unsafe { out.write(RsBuf::from_string(path.to_string_lossy().into_owned())) };
         Ok(())
     });
     unsafe { finish(err, result) }

@@ -330,7 +330,7 @@ pub unsafe extern "C" fn prepare_tq2_0x16(x: *const c_void, n: usize, blocks: us
     let prepared = out.cast::<PreparedBlock>();
     for i in 0..n * blocks {
         // SAFETY: n * blocks activation blocks and prepared blocks (the buffer is the
-        // C++ caller's allocation: malloc alignment, enough for the floats).
+        // caller's allocation: malloc alignment, enough for the floats).
         unsafe {
             let p = &mut *prepared.add(i);
             p.d = (*activations.add(i)).d;

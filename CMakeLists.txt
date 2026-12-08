@@ -22,28 +22,22 @@ endif()
 
 find_package(Threads REQUIRED)
 
+# The C++ half: the Metal backend (below) and the C++ wrappers of the Rust
+# parts it and the tests use (the GGUF index, the tokenizer, the kernels).
 add_library(brisk
-    src/engine.cpp
     src/gguf.cpp
-    src/mapped_file.cpp
-    src/model_files.cpp
-    src/model.cpp
-    src/model_qwen4.cpp
-    src/sampler.cpp
-    src/chat.cpp
-    src/memory.cpp
-    src/catalog.cpp
-    src/speculative.cpp
-    src/thread_pool.cpp
+    src/model_view.cpp
     src/tokenizer.cpp
 )
 target_include_directories(brisk PUBLIC src)
 target_link_libraries(brisk PUBLIC Threads::Threads)
 
-# The Rust half (rust/: the GGUF parser, downloads, tokenizer, chat templates
-# and HTTP server; rust/kernels: the quantised formats and the CPU kernels,
-# each instruction-set variant picked at runtime), built by cargo into the
-# build tree as a static library; src/rust_ffi*.h declare its C ABI. Cargo
+# The Rust half (rust/: the command line, the GGUF parser, model loading,
+# downloads, tokenizer, chat templates and HTTP server; rust/engine: the CPU
+# forward passes, threads, sampler and speculative decoding; rust/kernels: the
+# quantised formats and the CPU kernels, each instruction-set variant picked at
+# runtime), built by cargo into the build tree as a static library;
+# src/rust_ffi*.h declare its C ABI. Cargo
 # decides what to rebuild, so the target always runs (a no-op build takes a
 # fraction of a second).
 find_program(CARGO cargo HINTS $ENV{HOME}/.cargo/bin /opt/homebrew/opt/rustup/bin REQUIRED)
@@ -77,16 +71,17 @@ if(BRISK_METAL)
                 -DOUT=${CMAKE_BINARY_DIR}/generated/metal_shaders.inc -P ${CMAKE_SOURCE_DIR}/cmake/embed_text.cmake
         DEPENDS src/metal/kernels.metal cmake/embed_text.cmake
         COMMENT "Embedding Metal shaders")
-    target_sources(brisk PRIVATE src/metal/metal_session.mm ${CMAKE_BINARY_DIR}/generated/metal_shaders.inc)
+    target_sources(brisk PRIVATE src/metal/metal_session.mm src/metal/metal_engine.cpp
+                   ${CMAKE_BINARY_DIR}/generated/metal_shaders.inc)
     set_source_files_properties(src/metal/metal_session.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_include_directories(brisk PRIVATE ${CMAKE_BINARY_DIR}/generated)
     target_link_libraries(brisk PUBLIC "-framework Metal" "-framework Foundation")
     target_compile_definitions(brisk PUBLIC BRISK_METAL=1)
 endif()
 
-# The HTTP server is in the Rust library (rust/src/server.rs); src/engine_ffi.cpp
-# gives it the engine.
-add_executable(brisk-cli src/main.cpp src/engine_ffi.cpp)
+# The program is in the Rust library (rust/src/cli.rs); main hands it the
+# arguments and the Metal backend's table (src/metal/metal_engine.cpp).
+add_executable(brisk-cli src/main.cpp)
 set_target_properties(brisk-cli PROPERTIES OUTPUT_NAME brisk)
 target_link_libraries(brisk-cli PRIVATE brisk)
 if(BRISK_STATIC AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -126,15 +121,9 @@ if(BRISK_METAL)
     add_executable(gemv_bench bench/gemv_bench.cpp)
     target_link_libraries(gemv_bench PRIVATE brisk)
 endif()
-add_executable(thread_pool_test tests/thread_pool_test.cpp)
-target_link_libraries(thread_pool_test PRIVATE brisk)
-add_test(NAME thread_pool_test COMMAND thread_pool_test)
 add_executable(tokenizer_test tests/tokenizer_test.cpp)
 target_link_libraries(tokenizer_test PRIVATE brisk)
 add_test(NAME tokenizer_test COMMAND tokenizer_test)
-add_executable(speculative_test tests/speculative_test.cpp)
-target_link_libraries(speculative_test PRIVATE brisk)
-add_test(NAME speculative_test COMMAND speculative_test)
 
 if(BRISK_FUZZ)
     add_executable(gguf_fuzz tests/gguf_fuzz.cpp)

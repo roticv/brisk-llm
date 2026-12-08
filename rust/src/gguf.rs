@@ -228,6 +228,55 @@ pub fn block_layout(kind: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// A ggml tensor type's name ("unknown" for a type brisk does not recognise).
+pub fn tensor_type_name(kind: u32) -> &'static str {
+    match kind {
+        0 => "F32",
+        1 => "F16",
+        30 => "BF16",
+        28 => "F64",
+        24 => "I8",
+        25 => "I16",
+        26 => "I32",
+        27 => "I64",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        9 => "Q8_1",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        15 => "Q8_K",
+        34 => "TQ1_0",
+        35 => "TQ2_0",
+        20 => "IQ4_NL",
+        _ => "unknown",
+    }
+}
+
+/// A metadata type's name.
+pub fn type_name(kind: Type) -> &'static str {
+    match kind {
+        Type::U8 => "u8",
+        Type::I8 => "i8",
+        Type::U16 => "u16",
+        Type::I16 => "i16",
+        Type::U32 => "u32",
+        Type::I32 => "i32",
+        Type::F32 => "f32",
+        Type::Bool => "bool",
+        Type::String => "string",
+        Type::Array => "array",
+        Type::U64 => "u64",
+        Type::I64 => "i64",
+        Type::F64 => "f64",
+    }
+}
+
 /// Bounds-checked cursor over the file's bytes.
 #[derive(Clone)]
 struct Reader<'a> {
@@ -432,6 +481,19 @@ impl<'a> Gguf<'a> {
             info.data = &data[info.offset as usize..(info.offset + size) as usize];
         }
         Ok(file)
+    }
+
+    /// Adds the tensors of another shard of a split model (its metadata is
+    /// ignored: the first shard carries it). Fails on a tensor name both
+    /// shards hold.
+    pub fn add_split(&mut self, shard: Gguf<'a>) -> Result<()> {
+        for info in shard.tensors {
+            if self.tensor_index.insert(info.name, self.tensors.len()).is_some() {
+                return fail(format!("tensor '{}' is in more than one shard", lossy(info.name)));
+            }
+            self.tensors.push(info);
+        }
+        Ok(())
     }
 
     pub fn get(&self, key: &str) -> Option<Value<'a>> {

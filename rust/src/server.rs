@@ -6,8 +6,9 @@
 //!
 //! One session serves every request: requests take turns in arrival order
 //! (`queue`), and each reuses the prefix of its prompt that the session
-//! already holds. The engine stays C++ (`engine`); generation runs on a
-//! blocking thread, streaming its pieces to the response through a channel.
+//! already holds. The engine (`engine`) is the Rust CPU session or the C++
+//! Metal one; generation runs on a blocking thread, streaming its pieces to
+//! the response through a channel.
 //! SIGINT and SIGTERM stop the server cleanly: the answer in flight ends at its
 //! next token as a truncation, waiting requests are refused, and serving
 //! returns once every response is complete.
@@ -38,7 +39,8 @@ use crate::chat::{self, ChatFile, Format};
 use crate::gguf::Gguf;
 use crate::tokenizer::Tokenizer;
 
-use engine::{Engine, EngineApi};
+use crate::metal::MetalApi;
+use engine::Engine;
 use generate::{Generated, Session, tool_calls_of};
 use queue::{Queue, Turn};
 use request::{Fail, Request, object, string};
@@ -104,8 +106,8 @@ fn basename_of(path: &[u8]) -> Vec<u8> {
 }
 
 /// Loads the model as the options say and serves until SIGINT or SIGTERM.
-pub fn serve(options: Options, api: EngineApi) -> Result<(), Fail> {
-    let mut engine = Engine::open(api, &options.model_path)?;
+pub fn serve(options: Options, metal: Option<MetalApi>) -> Result<(), Fail> {
+    let mut engine = Engine::open(metal, &options.model_path)?;
     let (tokenizer, template, architecture) = {
         let file = Gguf::parse(engine.gguf_bytes()).map_err(|e| e.to_string().into_bytes())?;
         let tokenizer = Tokenizer::new(&file).map_err(String::into_bytes)?;

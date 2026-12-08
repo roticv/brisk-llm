@@ -1,16 +1,20 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <span>
-
-#include "tokenizer.h"
+#include <stdexcept>
 
 namespace brisk {
 
-// One sequence being generated, on some device. Session (CPU) and
-// MetalSession (Apple GPU) implement it; the rest of the program only sees
-// this interface.
+using Token = std::int32_t;
+
+// One sequence being generated, as the Metal backend implements it
+// (MetalSession). The rest of the program is in Rust, where this is the
+// `Engine` trait (rust/engine/src/engine.rs) that the CPU session implements
+// too; src/metal/metal_engine.cpp exposes a MetalSession to it as a table of
+// C functions.
 class Engine {
 public:
     virtual ~Engine() = default;
@@ -44,11 +48,9 @@ public:
     // the trunk's (or the head's own) residual row from the position before it,
     // and returns the last token's logits, or nothing without `logits`. The
     // hidden sink gets the head's own rows.
-    virtual std::span<const float> eval_head(std::span<const Token> tokens, std::span<const float> hidden, bool logits);
-
-    // Appends tokens and returns the sum over i >= 1 of log p(tokens[i] | tokens[..i]),
-    // the model's log-likelihood of the text. exp(-result / (n - 1)) is the perplexity.
-    double log_likelihood(std::span<const Token> tokens);
+    virtual std::span<const float> eval_head(std::span<const Token>, std::span<const float>, bool) {
+        throw std::runtime_error("this session is not a prediction head's");
+    }
 
 protected:
     HiddenSink hidden_sink_;

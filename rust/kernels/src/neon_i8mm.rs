@@ -287,7 +287,7 @@ struct TokenPairBlock {
 }
 const _: () = assert!(size_of::<TokenPairBlock>() == 96);
 
-// The prepared buffers are the C++ caller's (malloc alignment, 16 bytes), but
+// The prepared buffers are the caller's (malloc alignment, 16 bytes), but
 // they are read and written through vector loads and stores of the fields'
 // addresses, which need no alignment.
 

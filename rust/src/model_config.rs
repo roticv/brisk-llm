@@ -1,10 +1,10 @@
-//! A model's configuration from its GGUF metadata (the C++ `ModelConfig`,
-//! filled through `ffi_model`), then checked against everything the engine
-//! assumes of it.
+//! A model's configuration from its GGUF metadata (`brisk_engine`'s
+//! `ModelConfig`; the Metal backend's C++ copy is filled through `ffi_model`),
+//! then checked against everything the engine assumes of it.
 //!
-//! The file comes from the internet: its numbers size the C++ engine's
-//! allocations and drive its indexing (src/model.cpp, src/model_qwen4.cpp,
-//! src/memory.cpp, src/speculative.cpp, src/metal/metal_session.mm). The
+//! The file comes from the internet: its numbers size the engine's
+//! allocations and drive its indexing (rust/engine: the CPU session, `memory`,
+//! speculative decoding; src/metal/metal_session.mm on the GPU). The
 //! tensors are checked against the shapes the configuration implies when they
 //! load, but nothing there makes the configuration itself sane, so `validate`
 //! does: every value the engine relies on is in range and consistent, and every
@@ -16,29 +16,8 @@
 
 use crate::gguf::{Array, Gguf, Type, Value};
 
-/// The model families, numbered as the C++ `brisk::Architecture`.
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Architecture {
-    Qwen3 = 0,
-    Qwen2 = 1,
-    Llama = 2,
-    Gemma3 = 3,
-    Gemma4 = 4,
-    BitNet = 5,
-    Phi3 = 6,
-    LFM2 = 7,
-    SmolLM3 = 8,
-    Qwen35 = 9,
-    Qwen4 = 10,
-}
+pub use brisk_engine::config::{Architecture, MAX_HEADS_PER_KV, MAX_SSM_STATE, ModelConfig};
 
-/// Query heads per key/value head, at most (the C++ `kMaxHeadsPerKv`: the
-/// attention tiles size their query arrays by it, model.cpp forward_attention).
-pub const MAX_HEADS_PER_KV: u32 = 16;
-/// The widest DeltaNet state (the C++ `Session::kMaxSsmState`: forward_recurrent
-/// keeps q, k and d on the stack in arrays of it).
-pub const MAX_SSM_STATE: u32 = 256;
 /// Experts per token, at most (model_qwen4.cpp `kMaxExpertsUsed`).
 pub const MAX_EXPERTS_USED: u32 = 32;
 /// Qwen4's rotary width, at most: qsa_select rotates the pooled keys through a
@@ -85,232 +64,6 @@ pub const MAX_INDEXER_DIM: u32 = 1 << 10;
 pub const MAX_QSA_BLOCK: u32 = 1 << 16;
 /// [160003584 table rows, Qwen4]; an n-gram head's last row (offset + rows).
 pub const MAX_NGRAM_ROWS: u64 = 1 << 40;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ModelConfig {
-    pub architecture: Architecture,
-    /// The metadata keys' prefix, the file's architecture name and a dot.
-    pub prefix: String,
-    pub vocab_size: u32,
-    pub embedding_dim: u32,
-    pub layer_count: u32,
-    pub head_count: u32,
-    pub kv_head_count: u32,
-    pub head_dim: u32,
-    pub feed_forward_dim: u32,
-    pub context_length: u32,
-    pub rope_base: f32,
-    pub rms_epsilon: f32,
-    pub rope_neox: bool,
-    pub rope_factors: Vec<f32>,
-    pub rope_factors_short: Vec<f32>,
-    pub rope_factors_long: Vec<f32>,
-    pub rope_original_context: u32,
-    pub rope_dim: u32,
-    pub rope_attn_factor: f32,
-    pub sliding_window: u32,
-    pub rope_base_local: f32,
-    pub rope_scale: f32,
-    pub embedding_scale: f32,
-    pub final_softcap: f32,
-    pub gelu: bool,
-    pub sliding_pattern: Vec<u8>,
-    pub kv_head_counts: Vec<u32>,
-    pub head_dim_local: u32,
-    pub kv_from_start: u32,
-    pub ff_dims: Vec<u32>,
-    pub ple_dim: u32,
-    pub attention_scale: f32,
-    pub value_norm: bool,
-    pub conv_taps: u32,
-    pub no_rope_step: u32,
-    pub attention_gate: bool,
-    pub ssm_state: u32,
-    pub ssm_k_heads: u32,
-    pub ssm_v_heads: u32,
-    pub ssm_inner: u32,
-    pub ssm_conv: u32,
-    pub ssm_sigmoid_gate: bool,
-    pub hc_count: u32,
-    pub hc_rank: u32,
-    pub expert_count: u32,
-    pub expert_used: u32,
-    pub expert_ff: u32,
-    pub shared_ff: u32,
-    pub indexer_heads: u32,
-    pub indexer_dim: u32,
-    pub qsa_budget: u32,
-    pub qsa_block: u32,
-    pub ngram_layer: u32,
-    pub ngram_size: u32,
-    pub ngram_heads: u32,
-    pub ngram_dim: u32,
-    pub ngram_conv: u32,
-    pub ngram_eos: i32,
-    pub ngram_multipliers: Vec<u64>,
-    pub ngram_offsets: Vec<u64>,
-    pub ngram_vocab: Vec<u64>,
-    pub mtp: bool,
-    pub mtp_block: u32,
-}
-
-impl ModelConfig {
-    /// The defaults of the C++ struct's members.
-    fn new(architecture: Architecture, prefix: String) -> ModelConfig {
-        ModelConfig {
-            architecture,
-            prefix,
-            vocab_size: 0,
-            embedding_dim: 0,
-            layer_count: 0,
-            head_count: 0,
-            kv_head_count: 0,
-            head_dim: 0,
-            feed_forward_dim: 0,
-            context_length: 0,
-            rope_base: 0.0,
-            rms_epsilon: 0.0,
-            rope_neox: true,
-            rope_factors: Vec::new(),
-            rope_factors_short: Vec::new(),
-            rope_factors_long: Vec::new(),
-            rope_original_context: 0,
-            rope_dim: 0,
-            rope_attn_factor: 1.0,
-            sliding_window: 0,
-            rope_base_local: 10000.0,
-            rope_scale: 1.0,
-            embedding_scale: 1.0,
-            final_softcap: 0.0,
-            gelu: false,
-            sliding_pattern: Vec::new(),
-            kv_head_counts: Vec::new(),
-            head_dim_local: 0,
-            kv_from_start: 0,
-            ff_dims: Vec::new(),
-            ple_dim: 0,
-            attention_scale: 0.0,
-            value_norm: false,
-            conv_taps: 0,
-            no_rope_step: 0,
-            attention_gate: false,
-            ssm_state: 0,
-            ssm_k_heads: 0,
-            ssm_v_heads: 0,
-            ssm_inner: 0,
-            ssm_conv: 0,
-            ssm_sigmoid_gate: false,
-            hc_count: 0,
-            hc_rank: 0,
-            expert_count: 0,
-            expert_used: 0,
-            expert_ff: 0,
-            shared_ff: 0,
-            indexer_heads: 0,
-            indexer_dim: 0,
-            qsa_budget: 0,
-            qsa_block: 0,
-            ngram_layer: 0,
-            ngram_size: 0,
-            ngram_heads: 0,
-            ngram_dim: 0,
-            ngram_conv: 0,
-            ngram_eos: -1,
-            ngram_multipliers: Vec::new(),
-            ngram_offsets: Vec::new(),
-            ngram_vocab: Vec::new(),
-            mtp: false,
-            mtp_block: 0,
-        }
-    }
-
-    // The C++ struct's helpers, for the checks (same definitions).
-
-    pub fn rope_dim_of(&self) -> u32 {
-        if self.rope_dim != 0 {
-            self.rope_dim
-        } else {
-            self.head_dim
-        }
-    }
-
-    pub fn layer_slides(&self, layer: usize) -> bool {
-        if !self.sliding_pattern.is_empty() {
-            return self.sliding_pattern[layer] != 0;
-        }
-        self.sliding_window != 0 && layer % 6 != 5
-    }
-
-    pub fn kv_head_count_of(&self, layer: usize) -> u32 {
-        if self.kv_head_counts.is_empty() {
-            self.kv_head_count
-        } else {
-            self.kv_head_counts[layer]
-        }
-    }
-
-    pub fn layer_is_conv(&self, layer: usize) -> bool {
-        self.kv_head_count_of(layer) == 0
-    }
-
-    pub fn has_recurrent(&self) -> bool {
-        matches!(self.architecture, Architecture::Qwen35 | Architecture::Qwen4) && !self.mtp
-    }
-
-    pub fn layer_is_recurrent(&self, layer: usize) -> bool {
-        self.has_recurrent() && self.kv_head_count_of(layer) == 0
-    }
-
-    pub fn ssm_qkv_dim(&self) -> u64 {
-        2 * u64::from(self.ssm_k_heads) * u64::from(self.ssm_state) + u64::from(self.ssm_inner)
-    }
-
-    pub fn ssm_v_dim(&self) -> u32 {
-        self.ssm_inner.checked_div(self.ssm_v_heads).unwrap_or(0)
-    }
-
-    pub fn residual_dim(&self) -> u64 {
-        u64::from(self.embedding_dim) * u64::from(if self.hc_count == 0 { 1 } else { self.hc_count })
-    }
-
-    pub fn has_ngram(&self) -> bool {
-        self.ngram_heads != 0
-    }
-
-    pub fn layer_has_rope(&self, layer: usize) -> bool {
-        self.no_rope_step == 0 || (layer + 1) % self.no_rope_step as usize != 0
-    }
-
-    pub fn head_dim_of(&self, layer: usize) -> u32 {
-        if self.head_dim_local != 0 && self.layer_slides(layer) {
-            self.head_dim_local
-        } else {
-            self.head_dim
-        }
-    }
-
-    pub fn kv_layer_of(&self, layer: usize) -> usize {
-        let start = self.kv_from_start as usize;
-        if start == 0 || layer < start {
-            return layer;
-        }
-        start - if self.layer_slides(layer) { 2 } else { 1 }
-    }
-
-    pub fn ff_dim_of(&self, layer: usize) -> u32 {
-        if self.ff_dims.is_empty() {
-            self.feed_forward_dim
-        } else {
-            self.ff_dims[layer]
-        }
-    }
-
-    /// Whether the engine treats the layer as full attention (not LFM2's
-    /// convolution or a Qwen3.5/4 DeltaNet layer).
-    pub fn layer_is_attention(&self, layer: usize) -> bool {
-        self.kv_head_count_of(layer) != 0
-    }
-}
 
 /// A tensor's entry as the configuration needs it: its type, shape and bytes.
 /// For a split model it may come from any shard, so the caller supplies it.
@@ -897,10 +650,17 @@ fn parse_qwen4<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(
     Ok(c)
 }
 
-impl ModelConfig {
+/// The checks of a parsed configuration (a trait: the type is the engine's).
+pub trait Validate {
+    fn validate(&self) -> Result<()>;
+    /// Qwen4's own invariants (part of `validate`).
+    fn validate_qwen4(&self) -> Result<()>;
+}
+
+impl Validate for ModelConfig {
     /// The invariants the engine relies on, beyond what parsing checked. Each
     /// names the metadata key at fault. Called by `parse`.
-    pub fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         let p = &self.prefix;
         let at_most = |key: &str, value: u64, max: u64| -> Result<()> {
             if value > max {

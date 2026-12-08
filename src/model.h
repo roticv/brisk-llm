@@ -1,19 +1,19 @@
 #pragma once
 
+// The loaded model as the Metal backend reads it: a view of the model the
+// Rust side loaded and owns (rust/src/model.rs, rust/engine/src/model.rs),
+// filled from the descriptors it hands over (rust_ffi_engine.h). The weights
+// are the Rust model's bytes, in the file's layout (the GPU's model is loaded
+// without repacking).
+
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <string>
-#include <unordered_map>
 #include <span>
-#include <string_view>
 #include <vector>
 
-#include "engine.h"
-#include "gguf.h"
 #include "quant.h"
-#include "thread_pool.h"
-#include "tokenizer.h"
+
+struct RsModelView;
 
 namespace brisk {
 
@@ -181,8 +181,8 @@ struct Matrix {
     const std::byte* row(std::size_t r) const { return bytes.data() + r * row_bytes(); }
 };
 
-// Weights of a Qwen3 model. Float32 and Q4_0 tensors are used directly from
-// the file; 16-bit float tensors are widened into memory owned by the model.
+// A model's weights: views into the Rust model (float32 and quantised tensors
+// in the mapped files, 16-bit float tensors widened into memory it owns).
 
 class Model {
 public:
@@ -234,11 +234,8 @@ public:
         std::span<const float> ngram_norm_key, ngram_norm_query, ngram_norm_conv, ngram_conv;
     };
 
-    // The buffer `file` was parsed from must outlive the model. Throws
-    // std::runtime_error if the architecture or a tensor type is unsupported.
-    // With `repack`, quantised matrices are rearranged at load for the CPU
-    // kernels where that helps; the Metal backend wants them as in the file.
-    explicit Model(const GgufFile& file, bool repack = true);
+    // A view of the Rust model; it (and the files it maps) must outlive this.
+    explicit Model(const RsModelView& view);
 
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
@@ -263,25 +260,7 @@ public:
     std::size_t ngram_rows() const { return ngram_table_.size() / (ngram_row_bytes_ == 0 ? 1 : ngram_row_bytes_); }
     const std::vector<Layer>& layers() const { return layers_; }
 
-    // The configuration alone, before any weight is loaded (for the memory
-    // estimate). Parsed and validated in Rust (rust/src/model_config.rs): a
-    // file whose metadata breaks an assumption of the engine fails here.
-    static ModelConfig parse_config(const GgufFile& file);
-
 private:
-    std::span<const float> load(const GgufFile& file, std::string_view name, std::size_t expected_elements);
-
-    Matrix load_matrix(const GgufFile& file, std::string_view name, std::size_t rows, std::size_t cols);
-    // Rows [row0, row0 + rows) of a tensor of total_rows rows (a fused QKV or gate/up tensor).
-    Matrix load_matrix_rows(const GgufFile& file, std::string_view name, std::size_t row0, std::size_t rows,
-                            std::size_t total_rows, std::size_t cols);
-
-    void load_qwen4(const GgufFile& file);
-    Layer::HcMixer load_mixer(const GgufFile& file, const std::string& prefix, bool inject);
-    // Expert `count` slices of a [count][rows][cols] tensor, used in place.
-    std::vector<Matrix> load_experts(const GgufFile& file, std::string_view name, std::size_t count, std::size_t rows,
-                                     std::size_t cols);
-
     ModelConfig config_;
     Layer::HcMixer output_hc_;
     Matrix mtp_eh_proj_;
@@ -295,148 +274,6 @@ private:
     std::span<const float> ple_proj_norm_;
     std::span<const float> output_norm_;
     std::vector<Layer> layers_;
-    bool repack_ = true;
-    std::deque<std::vector<float>> owned_;  // widened tensors; deque keeps them at stable addresses
-    std::unordered_map<std::string, std::span<const float>> widened_;  // by tensor name
-    std::deque<std::vector<std::byte>> packed_;                        // repacked quantised tensors
-};
-
-// One sequence being generated on the CPU: the key/value cache plus scratch
-// space. The model must outlive the session.
-class Session : public Engine {
-public:
-    // `threads` is the number of CPU threads to use, the caller included.
-    // `max_context` bounds the sequence length (and the cache memory); 0 means
-    // the model's trained context length.
-    Session(const Model& model, std::size_t threads, std::size_t max_context = 0);
-
-    // Appends tokens to the sequence and returns the logits for the token
-    // after the last one. Several tokens at once (a prompt) are processed in
-    // batches, which is much faster than one at a time. The span is valid
-    // until the next call. Throws std::runtime_error past the model's context
-    // length.
-    using Engine::eval;
-    std::span<const float> eval(std::span<const Token> tokens) override;
-    std::span<const float> eval_all(std::span<const Token> tokens) override;
-    std::span<const float> eval_head(std::span<const Token> tokens, std::span<const float> hidden,
-                                     bool logits) override;
-    void rollback(std::size_t position) override;
-    std::size_t position() const override { return position_; }
-
-    // Seconds spent in each phase of the forward pass so far, for profiling.
-    struct Profile {
-        double matmul = 0, quantize = 0, attention = 0, norm_rope = 0, activation = 0;
-    };
-    const Profile& profile() const { return profile_; }
-
-private:
-    // Processes up to kMaxBatch tokens starting at position_. With
-    // `all_logits` set, logits_ receives one row per token instead of only
-    // the last token's.
-    void eval_batch(std::span<const Token> tokens, bool all_logits);
-    // The token mixers, reading their input from normed_ (already normalised)
-    // and writing the projected output to projected_.
-    void forward_recurrent(std::size_t layer, std::size_t n);  // Qwen3.5: a Gated DeltaNet layer's attention part
-    void forward_attention(std::size_t layer, std::size_t n);
-    // Qwen4: the whole forward pass, and its parts (model_qwen4.cpp).
-    void init_qwen4();
-    void eval_batch_qwen4(std::span<const Token> tokens, bool all_logits);
-    void hc_mix(const Model::Layer::HcMixer& mixer,
-                std::size_t n);                            // hidden_ -> normed_ (and hc_inject_ with an inject matrix)
-    void hc_combine(std::size_t n);                        // hidden_ += 2 sigmoid(hc_inject_) projected_, per stream
-    void forward_moe(std::size_t layer, std::size_t n);    // normed_ -> projected_
-    void forward_ngram(std::size_t layer, std::size_t n);  // hidden_ += the n-gram embedding's contribution
-    void head_input(std::span<const Token> tokens);        // a prediction head's hidden_ from head_hidden_
-    void qsa_select(std::size_t layer, std::size_t n);     // fills qsa_keep_ for the batch, or leaves qsa_sparse_ false
-    // Matrices each applied to their own activation rows, in one pool dispatch
-    // (the experts). out has stride matrix->rows.
-    struct GroupedTarget {
-        const Matrix* matrix;
-        const float* x;
-        std::size_t n;
-        float* out;
-    };
-    void multiply_grouped(std::span<const GroupedTarget> targets);
-    static constexpr std::size_t kMaxSsmState = 256;
-    // out = x * m^T for `n` rows of x (stride m.cols); out has stride m.rows.
-    void multiply(const Matrix& m, const float* x, std::size_t n, float* out);
-    // Several matrices applied to the same x in one pass (one activation
-    // quantisation, one pool dispatch). All must have the same cols.
-    struct Target {
-        const Matrix* matrix;
-        float* out;
-    };
-    void multiply(std::span<const Target> targets, const float* x, std::size_t n);
-
-    const Model& model_;
-    ThreadPool pool_;
-    std::size_t position_ = 0;
-    Profile profile_;
-
-    // Per layer, head-major: [kv head][position][head_dim], so a head's rows
-    // are contiguous and stream well. Allocated for max_context_ positions on
-    // a layer's first use.
-    std::size_t max_context_ = 0;
-    // The caches hold half-precision values: half the bytes of float, and the
-    // attention kernels widen as they read (llama.cpp's default too).
-    std::vector<std::vector<std::uint16_t>> key_cache_;
-    std::vector<std::vector<std::uint16_t>> value_cache_;
-    std::vector<std::vector<std::uint16_t>> conv_cache_;  // LFM2: per conv layer, b*x per position (the conv's state)
-    std::vector<float> conv_;                             // [token][3 * embd]: the in_proj output
-    // Qwen3.5 recurrent layers: per layer the delta-rule state (v heads x state x
-    // state) and the conv's last ssm_conv - 1 inputs; snapshots of both (and of
-    // Qwen4's n-gram ring) from before each of the latest batch's last
-    // kSnapshotSteps tokens, so a rollback can step back over them (a
-    // speculative round's rejected guesses).
-    std::vector<std::vector<float>> ssm_state_, ssm_ring_;
-    static constexpr std::size_t kSnapshotSteps = 8;
-    struct Snapshot {
-        std::size_t first = 0;  // the position of snapshot 0 (the states before token `first`)
-        std::size_t count = 0;  // snapshots held, for positions first .. first + count - 1
-        std::vector<std::vector<std::vector<float>>> state, ring;  // [snapshot][layer]
-        std::vector<std::vector<float>> ngram_ring;                // [snapshot] (Qwen4: the n-gram conv's inputs)
-    } snapshot_;
-    std::vector<float> ssm_qkv_, ssm_z_, ssm_ab_, ssm_conv_out_, attention_gate_, query_gate_;
-    void reset_recurrent();
-    // Qwen4 scratch and state.
-    std::vector<float> hc_xn_, hc_low_, hc_gate_,
-            hc_inject_;  // mixer: normalised streams, low-rank and inject rows, gates
-    std::vector<float> router_, moe_x_, moe_gate_, moe_up_, moe_out_, shared_scale_;
-    std::vector<std::uint32_t> moe_token_;  // the token of each (token, expert) assignment, grouped by expert
-    std::vector<float> moe_weight_;
-    std::vector<std::vector<std::byte>> grouped_activations_;  // per distinct input of multiply_grouped
-    std::vector<Token> history_;  // every token of the sequence (the n-gram window looks back)
-    std::vector<float> ngram_emb_, ngram_key_, ngram_value_, ngram_gated_, ngram_ring_;  // ring: the conv's last inputs
-    std::vector<std::vector<float>> index_raw_,
-            index_pooled_;  // per QSA layer: raw indexer keys per position, pooled keys per block
-    std::vector<float> index_query_;
-    // A prediction head's batch: the residual rows given with its tokens, whether
-    // logits are wanted, and the [norm(embedding) ; norm(stream)] rows of one stream.
-    const float* head_hidden_ = nullptr;
-    bool head_logits_ = true;
-    std::vector<float> head_x_, head_out_;
-    std::vector<std::uint8_t> qsa_keep_;  // [token][block]: 1 where the token attends to the block
-    bool qsa_sparse_ = false;             // some token of the batch attends sparsely
-    std::vector<float> kv_staging_;       // this batch's new keys or values, [token][kv_dim], before copying in
-
-    // Scratch, with one row per token of the current batch.
-    std::vector<float> hidden_;
-    std::vector<float> normed_;
-    std::vector<float> query_;
-    std::vector<float> attended_;
-    std::vector<float> projected_;
-    std::vector<float> gate_;
-    std::vector<float> up_;
-    std::vector<float> scores_;
-    std::vector<float> rope_factors_;  // the RoPE angle divisors this session uses (see ModelConfig)
-    std::vector<float> rope_;          // cos, sin pairs per position in the batch
-    std::vector<float> rope_local_;    // the same with the sliding-window layers' base (Gemma)
-    std::vector<float> ple_;           // Gemma 4: per-layer embedding inputs, [token][layer][ple_dim]
-    std::vector<float> ple_gate_;      // and the gated values of one layer, [token][ple_dim]
-    std::vector<float> logits_;
-    std::vector<BlockQ8_0> q8_0_;         // activations quantised for the 32-block formats
-    std::vector<BlockQ8_K> q8_k_;         // and for the K-quants
-    std::vector<std::byte> prepared_[2];  // activations rearranged for a batched kernel, per kernel set
 };
 
 }  // namespace brisk
