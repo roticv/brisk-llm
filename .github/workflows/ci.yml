@@ -28,12 +28,13 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      # The workspace: the program (rust/), the CPU engine (rust/engine) and the kernels (rust/kernels).
       - name: Rust format, lints and tests
         working-directory: rust
         run: |
           cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
 
       - name: Sanitizer build and unit tests
         run: |

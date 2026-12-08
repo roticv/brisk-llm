@@ -59,11 +59,20 @@ name = "brisk"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "brisk-engine",
  "brisk-kernels",
  "bytes",
  "http-body",
  "libc",
  "tokio",
+]
+
+[[package]]
+name = "brisk-engine"
+version = "0.1.0"
+dependencies = [
+ "brisk-kernels",
+ "libc",
 ]
 
 [[package]]

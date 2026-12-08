@@ -1,0 +1,15 @@
+[package]
+name = "brisk-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "brisk-llm's CPU engine: the loaded model's layout, the forward passes of every architecture, the thread pool, the sampler and speculative decoding"
+license = "MIT"
+publish = false
+
+[lib]
+name = "brisk_engine"
+
+[dependencies]
+brisk-kernels = { path = "../kernels" }
+libc = "0.2"

@@ -3,7 +3,7 @@ name = "brisk"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "brisk-llm's Rust half: the GGUF parser and model configuration, model downloads, tokenizer, chat templates, HTTP server, and (through brisk-kernels) the quantised formats and CPU kernels, linked into the C++ binary"
+description = "brisk-llm's program: the command line, the GGUF parser, model configuration and loading, model downloads, tokenizer, chat templates and HTTP server, with the CPU engine (brisk-engine) and the quantised formats and CPU kernels (brisk-kernels), linked into the binary with the C++ Metal backend"
 license = "MIT"
 publish = false
 
@@ -12,6 +12,7 @@ name = "brisk_rs"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+brisk-engine = { path = "engine" }
 brisk-kernels = { path = "kernels" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 bytes = "1.12.2"
@@ -24,14 +25,18 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt", "net",
 overflow-checks = true
 debug = "line-tables-only"
 
-# Except in the kernels: they handle no untrusted sizes (the C++ loader checks
-# the shapes before any kernel runs), and checks in their inner loops would
-# cost. This is why they are a crate of their own (Cargo profiles do not reach
-# modules). Their debug builds, which the tests use, keep the checks.
+# Except in the kernels and the engine: they handle no untrusted sizes (the
+# loader, `model`, checks the shapes and `model_config` the configuration
+# before any of it runs), and checks in their inner loops would cost. This is
+# why they are crates of their own (Cargo profiles do not reach modules).
+# Their debug builds, which the tests use, keep the checks.
 [profile.release.package.brisk-kernels]
 overflow-checks = false
 
+[profile.release.package.brisk-engine]
+overflow-checks = false
+
 [workspace]
-members = ["kernels"]
-default-members = [".", "kernels"]
+members = ["kernels", "engine"]
+default-members = [".", "kernels", "engine"]
 exclude = ["fuzz"]
