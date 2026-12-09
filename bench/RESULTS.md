@@ -62,6 +62,26 @@ Reading: prompt processing is level at 512 tokens and ahead at long context (att
 
 Faster one-token gemvs (2026-12-06, on top of `f3297ee`; brisk only, medians of 3, `caffeinate -dims`, Chrome using about half a core throughout): generation 20.8 to 22.7 tokens/s, at depth 4,872 17.4 to 19.5 (2 runs), the code answer with the head 27.0 to 29.3, the 497-token prompt 294.4 (unchanged within noise). From short-row gemvs (`matmul_short`: 256- and 512-column rows, a lane per row sub-block; the mixers' up and the experts' down projections), routing that writes the expert assignments directly for a few tokens (no sort or gather), the columns of few-row gemvs split over four simdgroups, and the mixers' down and inject in one dispatch. llama.cpp was not re-run: against its figures above, generation is 3% behind (was 11%) and 3% behind at depth (was 13%), the head 1% behind (was 9%).
 
+### Qwen4-35B-A3B Q4_K_M on the M4, re-measured (2026-12-08)
+
+brisk `a74877c` (before) and the working tree after it (after) against llama.cpp `230c2d5d`, all three alternating in each round, medians of 3 (the head's prompts: 5), 20 s pauses, `caffeinate -dims`, Chrome open (about 0.4 of a core). Depth is now 4,096 for both (a 4,098-token prefix of `bench/long4872.txt` for brisk; llama-bench `-d 4096` fills its cache with 4,096 random tokens and generates after them). The head's prompts: the code answer as before (160 tokens), "Once" (128, plain text), and the chat prompts "请介绍一下中国的长城的历史。" and "Расскажите кратко об истории России." (128). llama.cpp's CPU runs use `-nopo 1`: by default llama-bench offloads large-batch operations to the GPU even with `-ngl 0`. Raw: `bench/results/MacBook-Air-qwen4-2026-12-08.md` (every comparison of the day, including the experiments in the roadmap's Qwen4 entry).
+
+| | brisk before | brisk after | llama.cpp |
+|---|---:|---:|---:|
+| GPU prompt, 497 / 512 tokens | 288.7 | 288.6 | 314.0 |
+| GPU generation, 128 tokens | 22.5 | 22.5 | 23.6 |
+| GPU generation at depth 4,096, 64 tokens | 19.5 | 20.9 | 23.1 |
+| GPU code answer, prediction head | 28.8 (1 guess a round) | 29.8 | 30.3 (3 a round, 57% accepted) |
+| GPU "Once", prediction head | 24.7 | 26.3 | 21.0 (3 a round, 31% accepted) |
+| GPU Chinese answer, prediction head (medians of 5) | 26.5 | 27.6 | |
+| GPU Russian answer, prediction head (medians of 5) | 27.2 | 27.8 | |
+| CPU prompt, 4 threads | 45.8 | 56.9 | 66.9 |
+| CPU prompt, 10 threads | 75.0 | 89.0 | 72.9 |
+| CPU generation, 4 threads (warm cache) | 16.4 | 17.7 | 11.3 |
+| CPU generation, 10 threads (warm cache) | 19.9 | 21.7 | 7.2 |
+
+Reading: the CPU's prompt processing gained 19-24% from an i8mm kernel for the experts' Q4_K rows as stored (bit-identical to the dot-product kernel it replaces): 15% behind llama.cpp at 4 threads (was 26-38%), 22% ahead at 10; its generation 8-9% from reading the BF16 mixers as BF16 instead of a widened float copy (also bit-identical; 0.35 GB less memory). On the GPU, generation at depth gained 7% from scoring the sparse-attention blocks in many threadgroups and skipping the hidden positions' keys and values (bit-identical); the prediction head 3-6% from scoring only the first 131,072 token ids while the generated text stays among them, and from taking the first token from the prompt's logits. One-token generation and the prompt did not move: llama.cpp leads by 5% and 9%. The CPU generation numbers are taken without llama.cpp runs in between: its CPU path copies the experts into 18 GB of repacked memory, which evicts brisk's mapped experts, and a brisk run right after one measured 8.3 tokens/s, paging them back from disk. llama.cpp's own CPU figures varied by 20-40% with the machine's temperature (83 at 4 threads in a cool morning run with op offload, 58-62 later).
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |
