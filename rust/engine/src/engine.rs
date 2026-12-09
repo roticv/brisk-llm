@@ -51,6 +51,11 @@ pub trait Engine {
 
     fn set_hidden_sink(&mut self, sink: Option<HiddenSink>);
 
+    /// A prediction head: score only the first `rows` token ids (a multiple of
+    /// 64; 0 or the vocabulary size: all of them). eval_head's logits are then
+    /// `rows` long.
+    fn set_head_vocab(&mut self, _rows: usize) {}
+
     /// The CPU session's phase timings (BRISK_PROFILE).
     fn profile(&self) -> Option<Profile> {
         None

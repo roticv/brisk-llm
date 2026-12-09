@@ -125,6 +125,8 @@ pub struct Session {
     /// of one stream.
     pub(crate) head_hidden: *const f32,
     pub(crate) head_logits: bool,
+    /// A prediction head's scored rows (0: all; set_head_vocab).
+    pub(crate) head_vocab: usize,
     pub(crate) head_x: Vec<f32>,
     pub(crate) head_out: Vec<f32>,
     /// [token][block]: 1 where the token attends to the block.
@@ -313,6 +315,7 @@ impl Session {
             index_query: Vec::new(),
             head_hidden: std::ptr::null(),
             head_logits: true,
+            head_vocab: 0,
             head_x: Vec::new(),
             head_out: Vec::new(),
             qsa_keep: Vec::new(),
@@ -1461,6 +1464,10 @@ impl Engine for Session {
 
     fn position(&self) -> usize {
         self.position
+    }
+
+    fn set_head_vocab(&mut self, rows: usize) {
+        self.head_vocab = rows / 64 * 64;
     }
 
     fn set_hidden_sink(&mut self, sink: Option<HiddenSink>) {

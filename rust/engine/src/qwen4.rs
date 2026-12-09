@@ -135,7 +135,12 @@ impl Session {
         }
         self.head_hidden = std::ptr::null();
         self.head_logits = true;
-        Ok(if logits { &self.logits[..vocab] } else { &[] })
+        let rows = if self.head_vocab != 0 {
+            vocab.min(self.head_vocab)
+        } else {
+            vocab
+        };
+        Ok(if logits { &self.logits[..rows] } else { &[] })
     }
 
     /// A prediction head's residual for the batch: per token and stream s,
@@ -1019,13 +1024,17 @@ impl Session {
         }
         // The final mixer is the output norm.
         self.hc_mix(&model.output_hc, n)?;
+        let mut output = model.output_projection;
+        if c.mtp && self.head_vocab != 0 {
+            output.rows = output.rows.min(self.head_vocab); // the first rows (set_head_vocab)
+        }
         if all_logits {
-            self.logits.resize(n * c.vocab_size as usize, 0.0);
+            self.logits.resize(n * output.rows, 0.0);
             let (normed, logits) = (self.normed.as_ptr(), self.logits.as_mut_ptr());
-            self.multiply_one(&model.output_projection, normed, n, logits)?;
+            self.multiply_one(&output, normed, n, logits)?;
         } else {
             let (normed, logits) = (self.normed[(n - 1) * embd..].as_ptr(), self.logits.as_mut_ptr());
-            self.multiply_one(&model.output_projection, normed, 1, logits)?;
+            self.multiply_one(&output, normed, 1, logits)?;
         }
         self.position += n;
         Ok(())

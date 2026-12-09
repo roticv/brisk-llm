@@ -560,6 +560,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
                     &mut *session,
                     head,
                     config.residual_dim() as usize,
+                    config.vocab_size as usize,
                 )));
                 // Its first guess lands ~95% of the time, the ones chained after it ~45%: on both
                 // backends one guess per round was fastest (Qwen4: GPU 21.5 to 25.3 tokens/s).

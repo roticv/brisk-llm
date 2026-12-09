@@ -90,6 +90,7 @@ struct HeadState {
     before_batch: Vec<f32>,
     /// The last observed token: the one the target evaluates next.
     last: Token,
+    vocab: usize,
 }
 
 impl HeadState {
@@ -156,14 +157,31 @@ pub struct HeadDrafter {
     state: Arc<Mutex<HeadState>>,
     /// The head's residual from its latest step.
     step_row: Arc<Mutex<Vec<f32>>>,
+    /// The latest RECENT tokens generated (the text the head scores its rows for).
+    recent: std::collections::VecDeque<Token>,
+    prompt_seen: bool,
 }
+
+/// The head's output covers the whole vocabulary (Qwen4's: 248,320 rows, 0.54 GB
+/// in Q8_0, most of a draft step's time); it scores only the first HEAD_VOCAB ids
+/// (the earlier BPE merges) while at most one of the latest RECENT generated
+/// tokens lies beyond them. Guesses are checked by the target, so this changes only which
+/// guesses are made: English, code and Chinese text stayed below it (0-0.6% of
+/// tokens), Russian, Hindi or Korean text did not, and gets the whole vocabulary.
+const HEAD_VOCAB: usize = 131_072;
+const RECENT: usize = 64;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl HeadDrafter {
-    pub fn new(target: &mut dyn Engine, mut head: Box<dyn Engine + Send>, residual: usize) -> HeadDrafter {
+    pub fn new(
+        target: &mut dyn Engine,
+        mut head: Box<dyn Engine + Send>,
+        residual: usize,
+        vocab: usize,
+    ) -> HeadDrafter {
         let step_row = Arc::new(Mutex::new(Vec::new()));
         {
             let step_row = Arc::clone(&step_row);
@@ -183,6 +201,7 @@ impl HeadDrafter {
             batch_rows: Vec::new(),
             before_batch: Vec::new(),
             last: 0,
+            vocab,
         }));
         {
             let state = Arc::clone(&state);
@@ -190,12 +209,27 @@ impl HeadDrafter {
                 lock(&state).follow(tokens, position, rows, target_position)
             })));
         }
-        HeadDrafter { state, step_row }
+        HeadDrafter {
+            state,
+            step_row,
+            recent: std::collections::VecDeque::with_capacity(RECENT),
+            prompt_seen: false,
+        }
     }
 }
 
 impl Drafter for HeadDrafter {
     fn observe(&mut self, target: &dyn Engine, tokens: &[Token]) -> Result<()> {
+        // The generated text only: a prompt's chat-template tokens lie beyond HEAD_VOCAB.
+        if self.prompt_seen {
+            for &t in tokens {
+                if self.recent.len() == RECENT {
+                    self.recent.pop_front();
+                }
+                self.recent.push_back(t);
+            }
+        }
+        self.prompt_seen = true;
         let mut s = lock(&self.state);
         if let Some(&last) = tokens.last() {
             s.last = last;
@@ -213,6 +247,9 @@ impl Drafter for HeadDrafter {
         let mut guesses = Vec::new();
         let mut h = s.pending.clone();
         let mut token = s.last;
+        // The head scores the first HEAD_VOCAB ids unless the recent text uses others.
+        let capped = s.vocab > HEAD_VOCAB && self.recent.iter().filter(|&&t| t as usize >= HEAD_VOCAB).count() <= 1;
+        s.head.set_head_vocab(if capped { HEAD_VOCAB } else { 0 });
         for _ in 0..count {
             token = argmax(s.head.eval_head(&[token], &h, true)?) as Token;
             guesses.push(token);

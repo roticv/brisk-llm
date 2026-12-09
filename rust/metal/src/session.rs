@@ -721,6 +721,8 @@ pub struct Session {
     hnorm: Buf,
     head_rows: *const f32,
     head_logits: bool,
+    /// A prediction head's scored rows (0: all; set_head_vocab).
+    head_vocab: usize,
     /// Gemma 4's per-layer embeddings (the projection quantised to Q8_0).
     ple_table: Buf,
     ple_model_proj: Buf,
@@ -825,6 +827,7 @@ impl Session {
             hnorm: Buf::default(),
             head_rows: std::ptr::null(),
             head_logits: true,
+            head_vocab: 0,
             ple_table: Buf::default(),
             ple_model_proj: Buf::default(),
             ple_proj_norm: Buf::default(),
@@ -1618,6 +1621,16 @@ impl Session {
             WeightFormat::Q5_0 => &k.embed_q50,
             WeightFormat::Q8_0 => &k.embed_q80,
             _ => &k.embed,
+        }
+    }
+
+    /// The output rows computed: the vocabulary, or a prediction head's first `head_vocab`.
+    fn output_rows(&self) -> usize {
+        let vocab = self.model.config.vocab_size as usize;
+        if self.model.config.mtp && self.head_vocab != 0 {
+            self.head_vocab.min(vocab)
+        } else {
+            vocab
         }
     }
 
@@ -3345,7 +3358,7 @@ impl Session {
             p.checkpoint("matmul");
         }
 
-        let vocab = c.vocab_size as usize;
+        let vocab = self.output_rows();
         let output = Target {
             w: &self.output,
             rows: vocab,
@@ -3506,7 +3519,7 @@ impl Session {
             report("gate", &self.s.gate, n * ff);
         }
         if !c.mtp || self.head_logits {
-            let count = if all_logits { n } else { 1 } * c.vocab_size as usize;
+            let count = if all_logits { n } else { 1 } * self.output_rows();
             self.logits_out.resize(count, 0.0);
             // SAFETY: the logits buffer holds MAX_SCORED_TOKENS rows; count is at most that.
             unsafe {
@@ -3818,6 +3831,10 @@ impl Engine for Session {
 
     fn position(&self) -> usize {
         self.position
+    }
+
+    fn set_head_vocab(&mut self, rows: usize) {
+        self.head_vocab = rows / 64 * 64;
     }
 
     fn set_hidden_sink(&mut self, sink: Option<HiddenSink>) {
