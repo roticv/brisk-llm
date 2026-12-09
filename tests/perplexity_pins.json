@@ -116,5 +116,10 @@
     "model": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
     "text": "bench/prompt512.txt",
     "perplexity": 1.4966
+  },
+  {
+    "model": "Inkling-2-Mini-NVFP4.gguf",
+    "text": "tests/perplexity_text.txt",
+    "perplexity": 3.8869
   }
 ]

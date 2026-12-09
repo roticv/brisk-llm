@@ -181,8 +181,17 @@ impl Session {
             let piece = piece_of(next)?;
             // Qwen3/DeepSeek: <think>...</think>. Gemma 4: <|channel>thought\n...<channel|> (the name after
             // the opening token is dropped up to its newline).
-            let think_tag =
-                r.separate_reasoning && matches!(piece, b"<think>" | b"</think>" | b"<|channel>" | b"<channel|>");
+            // Inkling: <|content_thinking|>...<|end_message|> (its other block headers are control tokens).
+            let think_tag = r.separate_reasoning
+                && matches!(
+                    piece,
+                    b"<think>"
+                        | b"</think>"
+                        | b"<|channel>"
+                        | b"<channel|>"
+                        | b"<|content_thinking|>"
+                        | b"<|end_message|>"
+                );
             let call_tag = r.tools
                 && matches!(
                     piece,
@@ -198,7 +207,7 @@ impl Session {
                     pending.clear();
                 }
                 if think_tag {
-                    reasoning = piece == b"<think>" || piece == b"<|channel>";
+                    reasoning = piece == b"<think>" || piece == b"<|channel>" || piece == b"<|content_thinking|>";
                     skip_channel_name = piece == b"<|channel>";
                 }
                 if call_tag {

@@ -62,10 +62,11 @@ pub enum Format {
     SmolLM3,
     Qwen35,
     Qwen4,
+    Inkling,
 }
 
 impl Format {
-    pub const ALL: [Format; 12] = [
+    pub const ALL: [Format; 13] = [
         Format::ChatML,
         Format::Qwen3,
         Format::Llama3,
@@ -78,6 +79,7 @@ impl Format {
         Format::SmolLM3,
         Format::Qwen35,
         Format::Qwen4,
+        Format::Inkling,
     ];
 
     pub fn from_u32(v: u32) -> Option<Format> {
@@ -88,7 +90,13 @@ impl Format {
     pub fn has_tools(self) -> bool {
         matches!(
             self,
-            Format::ChatML | Format::Qwen3 | Format::Llama3 | Format::Gemma4 | Format::Qwen35 | Format::Qwen4
+            Format::ChatML
+                | Format::Qwen3
+                | Format::Llama3
+                | Format::Gemma4
+                | Format::Qwen35
+                | Format::Qwen4
+                | Format::Inkling
         )
     }
 }
@@ -108,8 +116,12 @@ pub struct Options<'a> {
     pub default_system: Vec<u8>,
     /// Gemma 4 12B: the template prefills an empty thought block (thinking off).
     pub empty_thought: bool,
-    /// Qwen4: xhigh, high, low or off (empty: high, or off when `think` is false).
+    /// Qwen4: xhigh, high, low or off (empty: high, or off when `think` is false);
+    /// OpenAI's names none, minimal and medium are mapped to off, low and high.
+    /// Inkling: the template's names (none, minimal, low, medium, high, xhigh, max).
     pub reasoning_effort: Vec<u8>,
+    /// Inkling: the effort given as a number (0 to 0.99) rather than a name.
+    pub reasoning_effort_number: Option<f64>,
 }
 
 impl Default for Options<'_> {
@@ -122,6 +134,7 @@ impl Default for Options<'_> {
             default_system: Vec::new(),
             empty_thought: false,
             reasoning_effort: Vec::new(),
+            reasoning_effort_number: None,
         }
     }
 }
@@ -1265,7 +1278,7 @@ fn render_qwen4(messages: &[Message], o: &Options) -> Result<Vec<u8>> {
     let effort: &[u8] = match o.reasoning_effort.as_slice() {
         b"" if o.think => b"high",
         b"" => b"off",
-        e => e,
+        e => qwen4_effort(e),
     };
     if !matches!(effort, b"xhigh" | b"high" | b"low" | b"off") {
         let mut e = b"chat: Qwen4 takes reasoning effort xhigh, high, low or off, not '".to_vec();
@@ -1340,6 +1353,174 @@ fn render_qwen4(messages: &[Message], o: &Options) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Qwen4's names for OpenAI's reasoning efforts.
+pub fn qwen4_effort(effort: &[u8]) -> &[u8] {
+    match effort {
+        b"none" => b"off",
+        b"minimal" => b"low",
+        b"medium" => b"high",
+        e => e,
+    }
+}
+
+/// Inkling's effort as its template prints it: a name from its table (or a
+/// number in [0, 0.99]; empty: 0.9, "high"), 0 as "0", others as Python
+/// prints a float.
+fn inkling_effort(o: &Options) -> Result<Vec<u8>> {
+    let number = match (o.reasoning_effort_number, o.reasoning_effort.as_slice()) {
+        (Some(v), _) => v,
+        (None, b"") => 0.9,
+        (None, name) => match trim(name) {
+            b"none" => 0.0,
+            b"minimal" => 0.1,
+            b"low" => 0.2,
+            b"medium" => 0.7,
+            b"high" => 0.9,
+            b"xhigh" | b"max" => 0.99,
+            _ => {
+                let mut e = b"chat: Unknown reasoning_effort: ".to_vec();
+                put!(e, name);
+                return Err(e);
+            }
+        },
+    };
+    if !(0.0..=0.99).contains(&number) {
+        return fail("chat: reasoning_effort must be in [0.0, 0.99]");
+    }
+    if number == 0.0 {
+        return Ok(b"0".to_vec());
+    }
+    let mut text = format!("{number}");
+    if !text.contains('.') && !text.contains('e') {
+        text.push_str(".0"); // Python's float repr
+    }
+    Ok(text.into_bytes())
+}
+
+/// Inkling 2: one block per message part, each `<role><|content_*|>...<|end_message|>`;
+/// a system turn stating the thinking effort before the first message that is
+/// not a system one (or at the end); tools declared first as sorted, compact
+/// JSON; an assistant's reasoning as a thinking block, its calls as
+/// `<|message_model|>name<|content_invoke_tool_json|>{"name":..,"args":{..}}`,
+/// and `<|content_model_end_sampling|>` closing its turn. The template has no
+/// generation prompt: the model writes its own headers.
+fn render_inkling(messages: &[Message], o: &Options) -> Result<Vec<u8>> {
+    let effort = inkling_effort(o)?;
+    let mut out = Vec::new();
+    if !o.tools.is_empty() {
+        let mut specs = Vec::new();
+        for t in &o.tools {
+            let Some(tool) = json::parse(t) else {
+                return fail("chat: a tool definition is not JSON");
+            };
+            let f = tool.get("function").unwrap_or(&tool);
+            let text_or = |key: &str, empty: Json| match f.get(key) {
+                Some(v) if !v.is_empty() && !matches!(v, Json::Null) => v.clone(),
+                _ => empty,
+            };
+            let Some(name) = f.get("name") else {
+                return fail("chat: each tool needs a function name");
+            };
+            let kind = match tool.get("type") {
+                Some(v) if !v.is_empty() => v.clone(),
+                _ => Json::Str(b"function".to_vec()),
+            };
+            specs.push(Json::Object(vec![
+                (b"description".to_vec(), text_or("description", Json::Str(Vec::new()))),
+                (b"name".to_vec(), name.clone()),
+                (b"parameters".to_vec(), text_or("parameters", Json::Object(Vec::new()))),
+                (b"type".to_vec(), kind),
+            ]));
+        }
+        put!(
+            out,
+            "<|message_system|>tool_declare<|content_xml|>",
+            dump(&Json::Array(specs).sorted())?,
+            "<|end_message|>"
+        );
+    }
+    let emit_effort = |out: &mut Vec<u8>| {
+        put!(
+            out,
+            "<|message_system|><|content_text|>Thinking effort level: ",
+            effort,
+            "<|end_message|>"
+        );
+    };
+    let mut effort_emitted = false;
+    for m in messages {
+        let role_token: &[u8] = match m.role {
+            b"user" => b"<|message_user|>",
+            b"assistant" => b"<|message_model|>",
+            b"system" => b"<|message_system|>",
+            b"tool" => b"<|message_tool|>",
+            other => {
+                let mut e = b"chat: Unknown message role: ".to_vec();
+                put!(e, other);
+                return Err(e);
+            }
+        };
+        if !effort_emitted && m.role != b"system" {
+            emit_effort(&mut out);
+            effort_emitted = true;
+        }
+        let mut header = role_token.to_vec();
+        if m.role == b"tool" && !m.tool_call_id.is_empty() {
+            // the name of the call it answers (the last one with that id)
+            for prev in messages {
+                if prev.role == b"assistant" {
+                    for c in &prev.tool_calls {
+                        if c.id == m.tool_call_id {
+                            header = role_token.to_vec();
+                            put!(header, c.name);
+                        }
+                    }
+                }
+            }
+        }
+        let assistant = m.role == b"assistant";
+        if assistant && !m.reasoning.is_empty() {
+            put!(out, header, "<|content_thinking|>", m.reasoning, "<|end_message|>");
+        }
+        if !m.content.is_empty() || !(assistant && (!m.tool_calls.is_empty() || !m.reasoning.is_empty())) {
+            put!(out, header, "<|content_text|>", m.content, "<|end_message|>");
+        }
+        if assistant {
+            for c in &m.tool_calls {
+                let args = match json::parse(c.arguments) {
+                    Some(Json::Object(entries)) => entries,
+                    _ if trim(c.arguments).is_empty() => Vec::new(),
+                    Some(Json::Null) => Vec::new(),
+                    _ => return fail("chat: tool call arguments must be an object"),
+                };
+                let mut sorted = args;
+                sorted.sort_by(|a, b| a.0.cmp(&b.0));
+                put!(
+                    out,
+                    "<|message_model|>",
+                    c.name,
+                    "<|content_invoke_tool_json|>{\"name\":"
+                );
+                json::dump_string(c.name, &mut out).map_err(String::into_bytes)?;
+                put!(out, ",\"args\":{");
+                for (i, (key, value)) in sorted.iter().enumerate() {
+                    if i > 0 {
+                        put!(out, ",");
+                    }
+                    json::dump_string(key, &mut out).map_err(String::into_bytes)?;
+                    put!(out, ":", dump(value)?);
+                }
+                put!(out, "}}<|end_message|>");
+            }
+            put!(out, "<|content_model_end_sampling|>");
+        }
+    }
+    if !effort_emitted {
+        emit_effort(&mut out);
+    }
+    Ok(out)
+}
+
 /// The conversation in the format, without the BOS token (the tokenizer adds that).
 pub fn render(format: Format, messages: &[Message], options: &Options) -> Result<Vec<u8>> {
     if !options.tools.is_empty() && !format.has_tools() {
@@ -1364,6 +1545,7 @@ pub fn render(format: Format, messages: &[Message], options: &Options) -> Result
         Format::SmolLM3 => render_smollm3(messages, options),
         Format::Qwen35 => render_qwen35(messages, options),
         Format::Qwen4 => render_qwen4(messages, options),
+        Format::Inkling => render_inkling(messages, options),
     }
 }
 
@@ -1393,6 +1575,9 @@ impl<'a> ChatFile<'a> {
 pub fn format_of(file: &ChatFile) -> Result<Format> {
     let tmpl = file.template;
     let has = |s: &str| contains(tmpl, s.as_bytes());
+    if has("<|message_user|>") && has("<|content_image|>") {
+        return Ok(Format::Inkling); // llama.cpp's is_inkling_template
+    }
     if has("<|im_start|>") {
         if has("Reasoning Mode:") {
             return Ok(Format::SmolLM3);
@@ -1439,12 +1624,14 @@ pub fn format_of(file: &ChatFile) -> Result<Format> {
         b"smollm3" => Format::SmolLM3,
         b"qwen35" => Format::Qwen35,
         b"qwen4exp" => Format::Qwen4,
+        b"inkling2_loop" => Format::Inkling,
         other => {
             let mut e = b"model: unsupported architecture '".to_vec();
             put!(
                 e,
                 if architecture.is_some() { other } else { b"(none)" },
-                "'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, qwen35 and qwen4exp are supported"
+                "'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, qwen35, qwen4exp and inkling2_loop \
+                 are supported"
             );
             return Err(e);
         }
@@ -1815,7 +2002,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(format_of(&file("", None)).unwrap_err()).unwrap(),
             "model: unsupported architecture '(none)'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, \
-             qwen35 and qwen4exp are supported"
+             qwen35, qwen4exp and inkling2_loop are supported"
         );
         let smollm2 = file("<|im_start|>system\nYou are SmolLM.<|im_end|>", Some("llama"));
         assert!(!template_has_tools(&smollm2).unwrap());
@@ -1826,6 +2013,71 @@ mod tests {
         assert_eq!(
             String::from_utf8(render_file(&smollm2, &[Message::new("user", "Hi")], options).unwrap_err()).unwrap(),
             "chat: this model's template has no tool format (Qwen, Llama 3.x and Gemma 4 files take tools)"
+        );
+    }
+
+    /// Inkling: the effort turn before the first non-system message (0.9 by
+    /// default, a name from the template's table, or a number), each message a
+    /// block, reasoning kept, no generation prompt.
+    #[test]
+    fn inkling_blocks_and_effort() {
+        let messages = [
+            Message::new("system", "Be brief."),
+            Message::new("user", "Hi"),
+            Message {
+                reasoning: b"Greet.",
+                ..Message::new("assistant", "Hello.")
+            },
+            Message::new("user", "Bye"),
+        ];
+        assert_eq!(
+            render_str(Format::Inkling, &messages, &Options::default()),
+            "<|message_system|><|content_text|>Be brief.<|end_message|>\
+             <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+             <|message_user|><|content_text|>Hi<|end_message|>\
+             <|message_model|><|content_thinking|>Greet.<|end_message|>\
+             <|message_model|><|content_text|>Hello.<|end_message|><|content_model_end_sampling|>\
+             <|message_user|><|content_text|>Bye<|end_message|>"
+        );
+        let effort = |name: &str, number: Option<f64>| {
+            let o = Options {
+                reasoning_effort: name.as_bytes().to_vec(),
+                reasoning_effort_number: number,
+                ..Options::default()
+            };
+            render(Format::Inkling, &[Message::new("user", "x")], &o)
+        };
+        let level = |r: Result<Vec<u8>>| {
+            let text = String::from_utf8(r.unwrap()).unwrap();
+            let start = text.find("level: ").unwrap() + 7;
+            text[start..text.find("<|end_message|>").unwrap()].to_string()
+        };
+        assert_eq!(level(effort("none", None)), "0");
+        assert_eq!(level(effort("minimal", None)), "0.1");
+        assert_eq!(level(effort(" medium ", None)), "0.7");
+        assert_eq!(level(effort("max", None)), "0.99");
+        assert_eq!(level(effort("", Some(0.5))), "0.5");
+        assert_eq!(level(effort("", Some(0.0))), "0");
+        assert_eq!(
+            error_of(effort("extreme", None)),
+            "chat: Unknown reasoning_effort: extreme"
+        );
+        assert_eq!(
+            error_of(effort("", Some(1.0))),
+            "chat: reasoning_effort must be in [0.0, 0.99]"
+        );
+        // only system messages: the effort comes last
+        assert!(
+            render_str(Format::Inkling, &[Message::new("system", "S")], &Options::default())
+                .ends_with("Thinking effort level: 0.9<|end_message|>")
+        );
+        assert_eq!(
+            error_of(render(
+                Format::Inkling,
+                &[Message::new("developer", "x")],
+                &Options::default()
+            )),
+            "chat: Unknown message role: developer"
         );
     }
 }

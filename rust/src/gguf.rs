@@ -224,6 +224,7 @@ pub fn block_layout(kind: u32) -> Option<(u64, u64)> {
         20 => (32, 18),   // IQ4_NL
         34 => (256, 54),  // TQ1_0
         35 => (256, 66),  // TQ2_0
+        40 => (64, 36),   // NVFP4
         _ => return None,
     })
 }
@@ -254,6 +255,7 @@ pub fn tensor_type_name(kind: u32) -> &'static str {
         34 => "TQ1_0",
         35 => "TQ2_0",
         20 => "IQ4_NL",
+        40 => "NVFP4",
         _ => "unknown",
     }
 }

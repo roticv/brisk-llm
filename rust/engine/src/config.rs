@@ -24,6 +24,71 @@ pub enum Architecture {
     SmolLM3 = 8,
     Qwen35 = 9,
     Qwen4 = 10,
+    /// Thinking Machines' Inkling 2 (GGUF "inkling2_loop").
+    Inkling2 = 11,
+}
+
+/// Inkling 2's own hyperparameters (`inkling` in `ModelConfig`; see the
+/// engine's `inkling2` module for what each does). The physical layers are
+/// `layer_count`; the loop core [loop_start, loop_end) runs `loop_count`
+/// passes, each pass after the first in cache slots of its own after the
+/// physical layers'.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct InklingConfig {
+    /// Rows of the token embedding and output matrices (the vocabulary padded).
+    pub vocab_padded: u32,
+    /// The L2 bound of each query (after its per-channel scale) and key head.
+    pub qk_clip: f32,
+    /// The relative-position bias: rel_length features per head, a table of
+    /// rel_extent distances on the full-attention layers (sliding_window on
+    /// the sliding ones), each head's features clipped to rel_clip.
+    pub rel_length: u32,
+    pub rel_extent: u32,
+    pub rel_clip: f32,
+    /// Log-scaled positions on the full-attention layers: q and r are
+    /// multiplied by 1 + alpha log(max(1, (pos + 1) / floor)).
+    pub log_scale_floor: u32,
+    pub log_scale_alpha: f32,
+    /// Taps of the short convolutions (the current input and conv_taps - 1 earlier ones).
+    pub conv_taps: u32,
+    /// Layers per block of the attention residuals.
+    pub block_size: u32,
+    /// The SITU activation's beta and linear beta.
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    /// The routed experts' weights are renormalised and multiplied by this (0: by 1).
+    pub expert_weights_scale: f32,
+    pub loop_start: u32,
+    pub loop_end: u32,
+    pub loop_count: u32,
+    /// The rank of the loop controllers' gates.
+    pub gate_rank: u32,
+}
+
+impl InklingConfig {
+    /// Cache slots: the physical layers, then one per core layer for each pass after the first.
+    pub fn slots(&self, layers: u32) -> u32 {
+        layers + (self.loop_count.max(1) - 1) * (self.loop_end - self.loop_start)
+    }
+
+    /// The physical layer cache slot `slot` evaluates.
+    pub fn layer_of_slot(&self, layers: usize, slot: usize) -> usize {
+        if slot < layers {
+            slot
+        } else {
+            let core = (self.loop_end - self.loop_start) as usize;
+            self.loop_start as usize + (slot - layers) % core
+        }
+    }
+
+    /// The slot of physical core layer `layer` in pass `pass` (0: the layer's own).
+    pub fn slot_of(&self, layers: usize, layer: usize, pass: usize) -> usize {
+        if pass == 0 {
+            return layer;
+        }
+        let core = (self.loop_end - self.loop_start) as usize;
+        layers + (pass - 1) * core + (layer - self.loop_start as usize)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +157,7 @@ pub struct ModelConfig {
     pub ngram_vocab: Vec<u64>,
     pub mtp: bool,
     pub mtp_block: u32,
+    pub inkling: InklingConfig,
 }
 
 impl ModelConfig {
@@ -161,6 +227,7 @@ impl ModelConfig {
             ngram_vocab: Vec::new(),
             mtp: false,
             mtp_block: 0,
+            inkling: InklingConfig::default(),
         }
     }
 

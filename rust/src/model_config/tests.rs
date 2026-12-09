@@ -524,7 +524,7 @@ fn messages_of_the_cpp_parser() {
     assert_error(
         &qwen3().set("general.architecture", Val::Str("gpt2")),
         "model: unsupported architecture 'gpt2'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, \
-         qwen35 and qwen4exp are supported",
+         qwen35, qwen4exp and inkling2_loop are supported",
     );
     assert_error(
         &qwen3().unset("general.architecture"),
@@ -1143,4 +1143,171 @@ fn real_models_validate() {
             c.vocab_size
         );
     }
+}
+
+/// An Inkling 2 shaped model: 64 wide, 6 layers (the last of each three full
+/// attention), 2 query heads of 32 over 1 key/value head, a loop core of
+/// layers 2-3 run 3 times, 10 embedding rows for 8 tokens.
+fn inkling2() -> Builder {
+    let p = |k: &str| format!("inkling2_loop.{k}");
+    Builder::new("inkling2_loop")
+        .set(&p("embedding_length"), u(64))
+        .set(&p("block_count"), u(6))
+        .set(&p("context_length"), u(1 << 20))
+        .set(&p("attention.head_count"), Val::ArrI32(vec![2; 6]))
+        .set(&p("attention.head_count_kv"), Val::ArrI32(vec![1; 6]))
+        .set(&p("attention.key_length"), u(32))
+        .set(&p("attention.value_length"), u(32))
+        .set(&p("attention.layer_norm_rms_epsilon"), f(1e-6))
+        .set(&p("expert_count"), u(4))
+        .set(&p("expert_used_count"), u(2))
+        .set(&p("expert_feed_forward_length"), u(64))
+        .set(&p("vocab_size"), u(10))
+        .set(&p("vocab_size_unpadded"), u(8))
+        .set(&p("rope.dimension_count"), u(0))
+        .set(&p("attention.sliding_window"), u(16))
+        .set(
+            &p("attention.sliding_window_pattern"),
+            Val::ArrBool(vec![true, true, false, true, true, false]),
+        )
+        .set(&p("shortconv.l_cache"), u(4))
+        .set(&p("expert_weights_scale"), f(8.0))
+        .set(&p("activation.situ_beta"), f(4.0))
+        .set(&p("activation.situ_linear_beta"), f(25.0))
+        .set(&p("attn_res.block_size"), u(2))
+        .set(&p("final_logit_softcapping"), f(30.0))
+        .set(&p("attention.relative_length"), u(16))
+        .set(&p("attention.relative_extent"), u(32))
+        .set(&p("attention.qk_clip"), f(22.6))
+        .set(&p("attention.relative_clip"), f(8.0))
+        .set(&p("attention.log_scale_floor"), u(8192))
+        .set(&p("attention.log_scale_alpha"), f(0.1))
+        .set(&p("loop.start"), u(2))
+        .set(&p("loop.end"), u(4))
+        .set(&p("loop.count"), u(3))
+        .set(&p("loop.gate_rank"), u(8))
+        .tensor("token_embd.weight", &[64, 10])
+}
+
+#[test]
+fn parses_inkling2() {
+    let c = inkling2().parse().unwrap();
+    assert_eq!(c.architecture, Architecture::Inkling2);
+    assert_eq!((c.vocab_size, c.inkling.vocab_padded), (8, 10));
+    assert_eq!((c.head_count, c.kv_head_count, c.head_dim), (2, 1, 32));
+    assert_eq!((c.expert_count, c.expert_used, c.expert_ff), (4, 2, 64));
+    assert_eq!(c.final_softcap, 30.0);
+    assert!(c.layer_slides(0) && !c.layer_slides(2) && !c.layer_slides(5));
+    let k = &c.inkling;
+    assert_eq!(k.slots(c.layer_count), 10);
+    // slots 6-7 repeat layers 2-3 for pass 1, 8-9 for pass 2
+    let layers: Vec<usize> = (0..10).map(|s| k.layer_of_slot(6, s)).collect();
+    assert_eq!(layers, vec![0, 1, 2, 3, 4, 5, 2, 3, 2, 3]);
+    assert_eq!((k.slot_of(6, 3, 0), k.slot_of(6, 2, 1), k.slot_of(6, 3, 2)), (3, 6, 9));
+    // a fixed loop needs two passes
+    let c = inkling2().set("inkling2_loop.loop.count", u(1));
+    assert_error(
+        &c,
+        "inkling2_loop: invalid loop core [2, 4) with block size 2, 1 passes",
+    );
+}
+
+#[test]
+fn inkling2_messages() {
+    let k = |key: &str, v: Val| inkling2().set(&format!("inkling2_loop.{key}"), v);
+    let dims = "inkling2: invalid dimensions, vocabulary, or layer pattern";
+    for (key, v) in [
+        ("attention.relative_length", u(0)),
+        ("attention.relative_extent", u(0)),
+        ("attention.sliding_window", u(0)),
+        ("attn_res.block_size", u(0)),
+        ("attention.log_scale_floor", u(0)),
+        ("shortconv.l_cache", u(1)),
+        ("shortconv.l_cache", u(65)),
+        ("vocab_size_unpadded", u(0)),
+        ("vocab_size_unpadded", u(11)),
+        ("attention.sliding_window_pattern", Val::ArrBool(vec![true; 5])),
+    ] {
+        assert_error(&k(key, v), dims);
+    }
+    let positive = "inkling2: normalization, clipping and scaling parameters must be finite and positive";
+    for key in [
+        "attention.qk_clip",
+        "attention.relative_clip",
+        "activation.situ_beta",
+        "activation.situ_linear_beta",
+        "attention.layer_norm_rms_epsilon",
+    ] {
+        for v in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_error(&k(key, f(v)), positive);
+        }
+    }
+    assert_error(
+        &k("attention.log_scale_alpha", f(-0.5)),
+        "inkling2: invalid logarithmic scale",
+    );
+    assert_error(
+        &k("expert_weights_scale", f(f32::NAN)),
+        "inkling2: the expert weights scale is not finite",
+    );
+    let core = "inkling2_loop: invalid loop core";
+    for (key, v) in [
+        ("loop.start", u(0)),
+        ("loop.start", u(1)),
+        ("loop.start", u(4)),
+        ("loop.end", u(5)),
+        ("loop.end", u(8)),
+        ("loop.count", u(1)),
+        ("loop.gate_rank", u(0)),
+        ("nextn_predict_layers", u(1)),
+    ] {
+        assert_error(&k(key, v), core);
+    }
+    assert_error(
+        &k("loop.count", u(300)),
+        "inkling2_loop: 604 cache slots exceed the maximum of 512",
+    );
+    assert_error(
+        &k("attention.head_count", Val::ArrI32(vec![2, 2, 2, 2, 2, 4])),
+        "inkling2: per-layer attention.head_count values that differ are not supported",
+    );
+    assert_error(
+        &k("attention.head_count_kv", Val::ArrI32(vec![1; 5])),
+        "inkling2_loop.attention.head_count_kv: 5 entries for 6 layers",
+    );
+    assert_error(
+        &k("attention.head_count", Val::ArrI32(vec![3; 6]))
+            .set("inkling2_loop.attention.head_count_kv", Val::ArrI32(vec![2; 6])),
+        "inkling2: unsupported query heads per key/value head",
+    );
+    assert_error(
+        &k("attention.key_length", u(48)).set("inkling2_loop.attention.value_length", u(48)),
+        "head size must be a non-zero multiple of 32",
+    );
+    assert_error(
+        &k("attention.value_length", u(64)),
+        "inkling2: the key and value head sizes differ",
+    );
+    assert_error(
+        &k("rope.dimension_count", u(32)),
+        "inkling2: rotary embeddings are not expected",
+    );
+    assert_error(&k("expert_used_count", u(5)), "inkling2: unsupported expert shape");
+    assert_error(&k("expert_count", u(0)), "inkling2: unsupported expert shape");
+    assert_error(
+        &k("vocab_size", u(12)),
+        "inkling2: missing or misshapen token_embd.weight",
+    );
+    assert_error(
+        &inkling2().unset("inkling2_loop.attention.qk_clip"),
+        "missing metadata 'inkling2_loop.attention.qk_clip'",
+    );
+    assert_error(
+        &k("attention.relative_length", u(1 << 11)),
+        "inkling2_loop.attention.relative_length: 2048 is more than the supported 1024",
+    );
+    assert_error(
+        &k("loop.gate_rank", u(1 << 20)),
+        "inkling2_loop.loop.gate_rank: 1048576 is more than the supported 16384",
+    );
 }

@@ -301,7 +301,7 @@ impl Session {
 
     /// Matrices each applied to their own activation rows, in one pool
     /// dispatch (the experts).
-    fn multiply_grouped(&mut self, targets: &[GroupedTarget]) {
+    pub(crate) fn multiply_grouped(&mut self, targets: &[GroupedTarget]) {
         #[derive(Clone, Copy)]
         struct Input {
             activations: *const u8,
@@ -354,7 +354,7 @@ impl Session {
                 self.grouped_activations.push(Default::default());
             }
             let buffer = &mut self.grouped_activations[buffers];
-            let blocks = m.cols / m.format.block_elements();
+            let blocks = m.format.activation_blocks(m.cols);
             let block = if m.format.takes_q8_k() {
                 size_of::<BlockQ8_K>()
             } else {
@@ -383,7 +383,7 @@ impl Session {
                 let t = &targets[quantise[q].0];
                 let m = t.matrix;
                 let row = r - row_start[q];
-                let blocks = m.cols / m.format.block_elements();
+                let blocks = m.format.activation_blocks(m.cols);
                 let buffer = buffer_ptrs[quantise[q].1].0;
                 if m.format.takes_q8_k() {
                     quant::quantize_q8_k(
@@ -418,7 +418,7 @@ impl Session {
             }
             let buffer = &mut self.grouped_activations[buffers];
             buffers += 1;
-            let blocks = m.cols / m.format.block_elements();
+            let blocks = m.format.activation_blocks(m.cols);
             // SAFETY: the kernel set's own size and preparation of its quantised rows.
             unsafe {
                 buffer.resize((kernels.prepared_bytes.unwrap_unchecked())(targets[i].n, blocks));

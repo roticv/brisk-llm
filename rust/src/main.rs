@@ -22,6 +22,9 @@ fn metal() -> Option<MetalBackend> {
     use std::sync::Arc;
 
     Some(|model, files, max_context| {
+        if model.config.architecture == brisk_rs::model_config::Architecture::Inkling2 {
+            return Err("model: inkling2 runs on the CPU only for now (drop --gpu)".into());
+        }
         let shards = files.shards();
         let keep_alive = Arc::clone(files) as Arc<dyn std::any::Any + Send + Sync>;
         // SAFETY: the shards are `files`' mappings, which `keep_alive` keeps mapped

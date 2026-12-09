@@ -55,6 +55,7 @@ fn weight_format(kind: u32) -> Option<WeightFormat> {
         13 => WeightFormat::Q5_K,
         14 => WeightFormat::Q6_K,
         35 => WeightFormat::TQ2_0,
+        40 => WeightFormat::NVFP4,
         _ => return None,
     })
 }
@@ -180,6 +181,9 @@ impl<'f> Loader<'f> {
         let data = &info.data[row0 * row_bytes..(row0 + rows) * row_bytes];
         // SAFETY: inside the tensor's bytes, in the mapping the model keeps alive.
         m.bytes = unsafe { Bytes::new(data.as_ptr(), data.len()) };
+        if let Some(scales) = self.weight_scales(name, 1, format)? {
+            m.scale = scales[0];
+        }
         let grouped = self.repack && dispatch::prefers_q4_0x4();
         let src = data.as_ptr();
         // Interleave rows into the CPU kernels' grouped layouts (or, without
@@ -276,6 +280,28 @@ impl<'f> Loader<'f> {
         Ok(m)
     }
 
+    /// A weight's scale tensor (`<name>.scale`: one value, or one per expert),
+    /// applied to its products as ggml does; required for NVFP4, as in ggml.
+    fn weight_scales(&mut self, name: &str, count: usize, format: WeightFormat) -> Result<Option<Vec<f32>>> {
+        let scale_name = format!("{}.scale", name.strip_suffix(".weight").unwrap_or(name));
+        let Some(info) = self.file.tensor(&scale_name) else {
+            if format == WeightFormat::NVFP4 {
+                return fail(format!(
+                    "tensor '{name}' of type NVFP4 requires a weight scale, but '{scale_name}' is missing"
+                ));
+            }
+            return Ok(None);
+        };
+        if info.kind != F32 || info.n_elements() != count as u64 {
+            return fail(format!("tensor '{scale_name}' is not float32 with {count} values"));
+        }
+        let values = self.load(&scale_name, count)?.as_slice().to_vec();
+        if values.iter().any(|v| !v.is_finite()) {
+            return fail(format!("tensor '{scale_name}' holds a scale that is not finite"));
+        }
+        Ok(Some(values))
+    }
+
     /// Expert `count` slices of a [count][rows][cols] tensor, used in place:
     /// the experts are most of the file, and a copy would hold them in memory
     /// rather than in the page cache.
@@ -307,10 +333,12 @@ impl<'f> Loader<'f> {
         if info.data.len() != count * bytes || info.data.as_ptr() as usize % 4 != 0 {
             return fail(format!("tensor '{name}' has unexpected quantised data"));
         }
+        let scales = self.weight_scales(name, count, format)?;
         Ok((0..count)
             .map(|e| Matrix {
                 // SAFETY: expert e's slice of the tensor, in the mapping the model keeps alive.
                 bytes: unsafe { Bytes::new(info.data.as_ptr().add(e * bytes), bytes) },
+                scale: scales.as_ref().map_or(1.0, |s| s[e]),
                 ..m
             })
             .collect())
@@ -337,6 +365,8 @@ pub fn load(files: &Arc<ModelFiles>, repack: bool) -> Result<Model> {
         ple_model_proj: Matrix::default(),
         ple_proj_norm: Floats::EMPTY,
         output_norm: Floats::EMPTY,
+        embedding_norm: Floats::EMPTY,
+        output_res_query: Floats::EMPTY,
         output_hc: HcMixer::default(),
         mtp_eh_proj: Matrix::default(),
         mtp_enorm: Floats::EMPTY,
@@ -351,6 +381,8 @@ pub fn load(files: &Arc<ModelFiles>, repack: bool) -> Result<Model> {
     };
     if config.architecture == Architecture::Qwen4 {
         load_qwen4(&mut l, &config, &mut model)?;
+    } else if config.architecture == Architecture::Inkling2 {
+        load_inkling2(&mut l, &config, &mut model)?;
     } else {
         load_general(&mut l, &mut config, &mut model)?;
     }
@@ -626,6 +658,81 @@ fn load_qwen4(l: &mut Loader, c: &ModelConfig, model: &mut Model) -> Result<()> 
         layer.up = l.matrix(&name("ffn_up_shexp.weight"), shared_ff, embd)?;
         layer.down = l.matrix(&name("ffn_down_shexp.weight"), embd, shared_ff)?;
         layer.shared_gate = l.load(&name("ffn_gate_inp_shexp.weight"), embd)?;
+    }
+    Ok(())
+}
+
+fn load_inkling2(l: &mut Loader, c: &ModelConfig, model: &mut Model) -> Result<()> {
+    let k = &c.inkling;
+    let embd = c.embedding_dim as usize;
+    let heads = c.head_count as usize;
+    let query_dim = heads * c.head_dim as usize;
+    let kv_heads = c.kv_head_count as usize;
+    let kv_dim = kv_heads * c.head_dim as usize;
+    let (rel, taps) = (k.rel_length as usize, k.conv_taps as usize);
+    let (vocab, padded) = (c.vocab_size as usize, k.vocab_padded as usize);
+
+    // The real vocabulary's rows of the padded embedding and output matrices.
+    model.token_embedding = l.matrix_rows("token_embd.weight", 0, vocab, padded, embd)?;
+    model.output_projection = l.matrix_rows("output.weight", 0, vocab, padded, embd)?;
+    model.embedding_norm = l.load("token_embd_norm.weight", embd)?;
+    model.output_norm = l.load("output_norm.weight", embd)?;
+    model.output_res_query = l.load("output_res_query.weight", embd)?;
+
+    let layers = c.layer_count as usize;
+    model.layers = (0..layers).map(|_| Layer::default()).collect();
+    for (i, layer) in model.layers.iter_mut().enumerate() {
+        let block = format!("blk.{i}.");
+        let name = |n: &str| format!("{block}{n}");
+        let slides = c.layer_slides(i);
+        let extent = if slides { c.sliding_window } else { k.rel_extent } as usize;
+        let ink = &mut layer.inkling;
+        if slides {
+            layer.attention_norm = l.load(&name("attn_norm.weight"), embd)?;
+        } else {
+            ink.q_input_norm = l.load(&name("attn_q_inp_norm.weight"), embd)?;
+            ink.k_input_norm = l.load(&name("attn_k_inp_norm.weight"), embd)?;
+            ink.v_input_norm = l.load(&name("attn_v_inp_norm.weight"), embd)?;
+            ink.k_conv_proj = l.matrix(&name("attn_k_conv_proj.weight"), taps * kv_heads, embd)?;
+            ink.v_conv_proj = l.matrix(&name("attn_v_conv_proj.weight"), taps * kv_heads, embd)?;
+        }
+        layer.query = l.matrix(&name("attn_q.weight"), query_dim, embd)?;
+        layer.key = l.matrix(&name("attn_k.weight"), kv_dim, embd)?;
+        layer.value = l.matrix(&name("attn_v.weight"), kv_dim, embd)?;
+        layer.attention_output = l.matrix(&name("attn_output.weight"), embd, query_dim)?;
+        ink.gate = l.matrix(&name("attn_gate.weight"), query_dim, embd)?;
+        ink.q_clip = l.load(&name("attn_q_clip.weight"), query_dim)?;
+        ink.rel = l.matrix(&name("attn_rel.weight"), rel * heads, embd)?;
+        ink.rel_clip = l.load(&name("attn_rel_clip.weight"), rel * heads)?;
+        ink.rel_bias = l.load(&name("attn_rel_bias.weight"), rel * extent)?;
+        ink.sink = l.matrix(&name("attn_sink_proj.weight"), heads, embd)?;
+        ink.k_conv = l.load(&name("attn_k_conv.weight"), taps * kv_dim)?;
+        ink.v_conv = l.load(&name("attn_v_conv.weight"), taps * kv_dim)?;
+        ink.attn_post_conv = l.load(&name("attn_post_conv.weight"), taps * embd)?;
+        ink.ffn_post_conv = l.load(&name("ffn_post_conv.weight"), taps * embd)?;
+        if i > 0 {
+            ink.attn_res_query = l.load(&name("attn_res_query.weight"), embd * if slides { 1 } else { 3 })?;
+        }
+        ink.ffn_res_query = l.load(&name("ffn_res_query.weight"), embd)?;
+
+        let (experts, ff) = (c.expert_count as usize, c.expert_ff as usize);
+        layer.feed_forward_norm = l.load(&name("ffn_norm.weight"), embd)?;
+        layer.router = l.matrix(&name("ffn_gate_inp.weight"), experts, embd)?;
+        if l.file.tensor(&name("exp_probs_b.bias")).is_some() {
+            ink.expert_bias = l.load(&name("exp_probs_b.bias"), experts)?;
+        }
+        ink.gate_up_exps = l.experts(&name("ffn_gate_up_exps.weight"), experts, 2 * ff, embd)?;
+        layer.down_exps = l.experts(&name("ffn_down_exps.weight"), experts, embd, ff)?;
+
+        if (k.loop_start as usize..k.loop_end as usize).contains(&i) {
+            let rank = k.gate_rank as usize;
+            ink.msg_query = l.load(&name("loop_msg_query.weight"), 4 * embd)?;
+            for (j, input) in ["q", "k", "v", "ffn"].iter().enumerate() {
+                ink.ctrl_down[j] = l.matrix(&name(&format!("loop_{input}_ctrl_down.weight")), rank, 2 * embd)?;
+                ink.ctrl_gain[j] = l.matrix(&name(&format!("loop_{input}_ctrl_gain.weight")), embd, rank)?;
+                ink.ctrl_forget[j] = l.matrix(&name(&format!("loop_{input}_ctrl_forget.weight")), embd, rank)?;
+            }
+        }
     }
     Ok(())
 }

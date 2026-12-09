@@ -19,6 +19,12 @@ pub use brisk_engine::config::{Architecture, MAX_HEADS_PER_KV, MAX_SSM_STATE, Mo
 
 /// Experts per token, at most (model_qwen4.cpp `kMaxExpertsUsed`).
 pub const MAX_EXPERTS_USED: u32 = 32;
+/// Inkling 2's cache slots (physical layers plus the loop's later passes), at
+/// most: llama.cpp's LLAMA_MAX_LAYERS.
+pub const MAX_INKLING_SLOTS: u32 = 512;
+/// Inkling 2's relative-position features per head [16], and short-convolution taps [4] (llama.cpp's bound).
+pub const MAX_REL_LENGTH: u32 = 1 << 10;
+pub const MAX_CONV_TAPS: u32 = 64;
 /// Qwen4's rotary width, at most: qsa_select rotates the pooled keys through a
 /// `float rope[512]` on the stack.
 pub const MAX_QWEN4_ROPE_DIM: u32 = 512;
@@ -219,11 +225,12 @@ pub fn architecture_of(file: &Gguf) -> Result<(Architecture, String)> {
         Some(b"smollm3") => Architecture::SmolLM3,
         Some(b"qwen35") => Architecture::Qwen35,
         Some(b"qwen4exp") => Architecture::Qwen4,
+        Some(b"inkling2_loop") => Architecture::Inkling2,
         _ => {
             let shown = name.map_or_else(|| "(none)".to_string(), |n| String::from_utf8_lossy(n).into_owned());
             return fail(format!(
                 "unsupported architecture '{shown}'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, \
-                 qwen35 and qwen4exp are supported"
+                 qwen35, qwen4exp and inkling2_loop are supported"
             ));
         }
     };
@@ -243,6 +250,8 @@ pub fn parse<'a>(
     let (architecture, name) = architecture_of(file)?;
     let config = if architecture == Architecture::Qwen4 {
         parse_qwen4(&meta, options)?
+    } else if architecture == Architecture::Inkling2 {
+        parse_inkling2(&meta)?
     } else {
         parse_general(&meta, architecture, format!("{name}."))?
     };
@@ -649,11 +658,181 @@ fn parse_qwen4<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(
     Ok(c)
 }
 
+/// Inkling 2 (`inkling2_loop`, after llama.cpp's src/models/inkling2.cpp and
+/// inkling2-loop.cpp): every check llama.cpp's loader makes, plus uniform head
+/// counts and one head size.
+fn parse_inkling2<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(meta: &Meta<'_, 'a, F>) -> Result<ModelConfig> {
+    let key = |k: &str| format!("inkling2_loop.{k}");
+    let mut c = ModelConfig::new(Architecture::Inkling2, "inkling2_loop.".to_string());
+    c.embedding_dim = meta.require_u32(&key("embedding_length"))?;
+    c.layer_count = meta.require_u32(&key("block_count"))?;
+    layer_bound("inkling2_loop.", c.layer_count)?;
+    let layers = c.layer_count as usize;
+    // A per-layer value as one number or an array of equal values (the files store arrays).
+    let uniform = |name: &str| -> Result<u32> {
+        let k = key(name);
+        if meta.array(&k).is_none() {
+            return meta.require_u32(&k);
+        }
+        let values = meta.integers(&k)?;
+        if values.len() != layers {
+            return fail(format!("{k}: {} entries for {layers} layers", values.len()));
+        }
+        match values.first() {
+            Some(&v) if values.iter().all(|&w| w == v) => {
+                u32::try_from(v).or_else(|_| fail(format!("{k}: {v} is out of range")))
+            }
+            _ => fail(format!(
+                "inkling2: per-layer {name} values that differ are not supported"
+            )),
+        }
+    };
+    c.head_count = uniform("attention.head_count")?;
+    c.kv_head_count = uniform("attention.head_count_kv")?;
+    c.head_dim = meta.require_u32(&key("attention.key_length"))?;
+    c.context_length = meta.require_u32(&key("context_length"))?;
+    c.rms_epsilon = meta.require_f32(&key("attention.layer_norm_rms_epsilon"))?;
+    c.rope_base = 10000.0; // no RoPE: the relative-position bias carries the positions (unused)
+    if meta.u32(&key("rope.dimension_count")).unwrap_or(0) != 0 {
+        return fail("inkling2: rotary embeddings are not expected");
+    }
+    for k in [
+        "attention.value_length",
+        "attention.key_length_swa",
+        "attention.value_length_swa",
+    ] {
+        if meta.u32(&key(k)).unwrap_or(c.head_dim) != c.head_dim {
+            return fail("inkling2: the key and value head sizes differ");
+        }
+    }
+    if c.embedding_dim == 0 || c.head_count == 0 || c.kv_head_count == 0 || c.context_length == 0 {
+        return fail("inkling2: a model dimension is zero");
+    }
+    if c.head_dim == 0 || c.head_dim % 32 != 0 {
+        return fail("head size must be a non-zero multiple of 32");
+    }
+    if c.head_count % c.kv_head_count != 0 || c.head_count / c.kv_head_count > MAX_HEADS_PER_KV {
+        return fail("inkling2: unsupported query heads per key/value head");
+    }
+
+    c.expert_count = meta.require_u32(&key("expert_count"))?;
+    c.expert_used = uniform("expert_used_count")?;
+    c.expert_ff = uniform("expert_feed_forward_length")?;
+    if c.expert_count == 0
+        || c.expert_used == 0
+        || c.expert_used > c.expert_count
+        || c.expert_used > MAX_EXPERTS_USED
+        || c.expert_ff == 0
+    {
+        return fail("inkling2: unsupported expert shape");
+    }
+    c.feed_forward_dim = c.expert_ff;
+
+    c.sliding_window = meta.require_u32(&key("attention.sliding_window"))?;
+    let Some(pattern) = meta.array(&key("attention.sliding_window_pattern")) else {
+        return fail(format!(
+            "missing metadata '{}'",
+            key("attention.sliding_window_pattern")
+        ));
+    };
+    if pattern.elem_type != Type::Bool {
+        return fail("sliding_window_pattern is not a bool array");
+    }
+    c.sliding_pattern = pattern
+        .data
+        .iter()
+        .take(pattern.count as usize)
+        .map(|&b| u8::from(b != 0))
+        .collect();
+    c.final_softcap = meta.f32(&key("final_logit_softcapping")).unwrap_or(0.0);
+
+    let k = &mut c.inkling;
+    k.qk_clip = meta.require_f32(&key("attention.qk_clip"))?;
+    k.block_size = meta.require_u32(&key("attn_res.block_size"))?;
+    k.conv_taps = meta.require_u32(&key("shortconv.l_cache"))?;
+    k.rel_length = meta.require_u32(&key("attention.relative_length"))?;
+    k.rel_extent = meta.require_u32(&key("attention.relative_extent"))?;
+    k.rel_clip = meta.require_f32(&key("attention.relative_clip"))?;
+    k.log_scale_floor = meta.require_u32(&key("attention.log_scale_floor"))?;
+    k.log_scale_alpha = meta.require_f32(&key("attention.log_scale_alpha"))?;
+    k.vocab_padded = meta.require_u32(&key("vocab_size"))?;
+    let unpadded = meta.require_u32(&key("vocab_size_unpadded"))?;
+    k.situ_beta = meta.require_f32(&key("activation.situ_beta"))?;
+    k.situ_linear_beta = meta.require_f32(&key("activation.situ_linear_beta"))?;
+    k.expert_weights_scale = meta.f32(&key("expert_weights_scale")).unwrap_or(0.0);
+    k.loop_start = meta.require_u32(&key("loop.start"))?;
+    k.loop_end = meta.require_u32(&key("loop.end"))?;
+    k.loop_count = meta.require_u32(&key("loop.count"))?;
+    k.gate_rank = meta.require_u32(&key("loop.gate_rank"))?;
+    let varying = meta.file.get_bool(&key("loop.varying")).unwrap_or(false);
+
+    // llama.cpp's checks (llama_model_inkling2::load_arch_hparams).
+    if c.sliding_pattern.len() != layers
+        || k.rel_length == 0
+        || k.rel_extent == 0
+        || c.sliding_window == 0
+        || k.block_size == 0
+        || k.log_scale_floor == 0
+        || !(2..=MAX_CONV_TAPS).contains(&k.conv_taps)
+        || unpadded == 0
+        || unpadded > k.vocab_padded
+    {
+        return fail("inkling2: invalid dimensions, vocabulary, or layer pattern");
+    }
+    for v in [c.rms_epsilon, k.qk_clip, k.rel_clip, k.situ_beta, k.situ_linear_beta] {
+        if !(v.is_finite() && v > 0.0) {
+            return fail("inkling2: normalization, clipping and scaling parameters must be finite and positive");
+        }
+    }
+    if !(k.log_scale_alpha.is_finite() && k.log_scale_alpha >= 0.0) {
+        return fail("inkling2: invalid logarithmic scale");
+    }
+    if !k.expert_weights_scale.is_finite() {
+        return fail("inkling2: the expert weights scale is not finite");
+    }
+    // (llama_model_inkling2_loop::load_arch_hparams)
+    let block = k.block_size;
+    if k.loop_count < if varying { 1 } else { 2 }
+        || k.gate_rank == 0
+        || k.loop_start == 0
+        || k.loop_start >= k.loop_end
+        || k.loop_end > c.layer_count
+        || k.loop_start % block != 0
+        || k.loop_end % block != 0
+        || meta.u32(&key("nextn_predict_layers")).unwrap_or(0) != 0
+    {
+        return fail(format!(
+            "inkling2_loop: invalid loop core [{}, {}) with block size {block}, {} passes or gate rank {} for {layers} layers",
+            k.loop_start, k.loop_end, k.loop_count, k.gate_rank
+        ));
+    }
+    let slots = u64::from(c.layer_count) + u64::from(k.loop_count - 1) * u64::from(k.loop_end - k.loop_start);
+    if slots > u64::from(MAX_INKLING_SLOTS) {
+        return fail(format!(
+            "inkling2_loop: {slots} cache slots exceed the maximum of {MAX_INKLING_SLOTS}"
+        ));
+    }
+
+    let embedding = (meta.tensor)("token_embd.weight");
+    let Some(embedding) = embedding.filter(|e| {
+        e.dims.len() == 2 && e.dims[0] == u64::from(c.embedding_dim) && e.dims[1] == u64::from(c.inkling.vocab_padded)
+    }) else {
+        return fail("inkling2: missing or misshapen token_embd.weight");
+    };
+    if embedding.dims[1] > MAX_VOCAB {
+        return fail("invalid vocabulary size");
+    }
+    c.vocab_size = unpadded; // the logits stop at the real vocabulary, as llama.cpp's do
+    Ok(c)
+}
+
 /// The checks of a parsed configuration (a trait: the type is the engine's).
 pub trait Validate {
     fn validate(&self) -> Result<()>;
     /// Qwen4's own invariants (part of `validate`).
     fn validate_qwen4(&self) -> Result<()>;
+    /// Inkling 2's own invariants (part of `validate`).
+    fn validate_inkling2(&self) -> Result<()>;
 }
 
 impl Validate for ModelConfig {
@@ -846,6 +1025,48 @@ impl Validate for ModelConfig {
         if self.architecture == Architecture::Qwen4 {
             self.validate_qwen4()?;
         }
+        if self.architecture == Architecture::Inkling2 {
+            self.validate_inkling2()?;
+        }
+        Ok(())
+    }
+
+    fn validate_inkling2(&self) -> Result<()> {
+        let p = &self.prefix;
+        let at_most = |key: &str, value: u64, max: u64| -> Result<()> {
+            if value > max {
+                return fail(format!("{p}{key}: {value} is more than the supported {max}"));
+            }
+            Ok(())
+        };
+        let k = &self.inkling;
+        // Sizes: the session's scratch (experts, the bias table rows, the loop
+        // controllers), its caches (sliding window and relative extent bound the
+        // ring and bias tables) and the memory estimate are products of these.
+        at_most("expert_count", self.expert_count.into(), MAX_EXPERTS.into())?;
+        at_most(
+            "expert_feed_forward_length",
+            self.expert_ff.into(),
+            MAX_EXPERT_FF.into(),
+        )?;
+        at_most("attention.relative_length", k.rel_length.into(), MAX_REL_LENGTH.into())?;
+        at_most("attention.relative_extent", k.rel_extent.into(), MAX_CONTEXT.into())?;
+        at_most(
+            "attention.sliding_window",
+            self.sliding_window.into(),
+            MAX_CONTEXT.into(),
+        )?;
+        at_most("loop.gate_rank", k.gate_rank.into(), MAX_HC_RANK.into())?;
+        at_most("vocab_size", k.vocab_padded.into(), MAX_VOCAB)?;
+        at_most("shortconv.l_cache", k.conv_taps.into(), MAX_CONV_TAPS.into())?;
+        if k.loop_end > self.layer_count || k.loop_start >= k.loop_end || k.loop_count == 0 {
+            return fail(format!("{p}loop: an invalid loop core"));
+        }
+        at_most(
+            "loop.count",
+            u64::from(k.slots(self.layer_count)),
+            MAX_INKLING_SLOTS.into(),
+        )?;
         Ok(())
     }
 

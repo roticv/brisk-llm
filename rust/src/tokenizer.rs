@@ -708,6 +708,8 @@ impl Tokenizer {
                     Some(b"qwen4") => (PreTokenizer::Qwen35, true),
                     Some(b"gpt-2") => (PreTokenizer::Gpt2, false),
                     Some(b"gpt-4o") => (PreTokenizer::Gpt4o, false),
+                    // GPT-4o's pattern with whole-piece lookup before BPE, as llama.cpp's inkling2
+                    Some(b"inkling2") => (PreTokenizer::Gpt4o, true),
                     // the Qwen2 pattern, as in llama.cpp
                     Some(b"deepseek-r1-qwen") => (PreTokenizer::Qwen2, false),
                     _ => {

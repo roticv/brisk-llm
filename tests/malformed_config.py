@@ -131,6 +131,13 @@ class Gguf:
         header = struct.pack("<4sIQQ", b"GGUF", self.version, self.n_tensors, len(self.entries))
         header += b"".join(string(k) + raw for k, raw in self.entries) + self.tensor_index
         header += b"\0" * (-len(header) % self.alignment)
+        if len(header) == self.data_start and sys.platform == "darwin":
+            # The data does not move: a copy-on-write clone (APFS) with the header rewritten
+            # in place takes no time or space, which a 17 GB model needs.
+            if subprocess.run(["cp", "-c", str(self.path), str(out_path)], capture_output=True).returncode == 0:
+                with open(out_path, "r+b") as dst:
+                    dst.write(header)
+                return
         with open(self.path, "rb") as src, open(out_path, "wb") as dst:
             dst.write(header)
             src.seek(self.data_start)
@@ -209,6 +216,10 @@ QWEN35 = "Qwen3.5-0.8B-Q4_0.gguf"
 LFM2 = "LFM2-1.2B-Q4_0.gguf"
 GEMMA4 = "gemma-4-E2B-it-Q4_0.gguf"
 PHI = "Phi-4-mini-instruct-Q4_K_M.gguf"
+# Inkling's cases keep every value's width, so the header keeps its length and
+# the 17 GB file is cloned rather than copied (see Gguf.write).
+INKLING = "Inkling-2-Mini-NVFP4.gguf"
+I2 = "inkling2_loop."
 
 CASES = [
     (QWEN3, "architecture gpt2", [("general.architecture", string_value("gpt2"))]),
@@ -288,6 +299,55 @@ CASES = [
     (PHI, "rope.dimension_count 256 (past the head)", [("phi3.rope.dimension_count", u32(256))]),
     (PHI, "rope.dimension_count 0", [("phi3.rope.dimension_count", u32(0))]),
     (PHI, "rope.scaling.attn_factor NaN", [("phi3.rope.scaling.attn_factor", f32(NAN))]),
+    (INKLING, "relative_length 0", [(I2 + "attention.relative_length", u32(0))]),
+    (INKLING, "relative_length 2^31", [(I2 + "attention.relative_length", u32(2**31))]),
+    (INKLING, "relative_extent 0", [(I2 + "attention.relative_extent", u32(0))]),
+    (INKLING, "relative_extent 2^32-1", [(I2 + "attention.relative_extent", u32(2**32 - 1))]),
+    (INKLING, "sliding_window 2^32-1", [(I2 + "attention.sliding_window", u32(2**32 - 1))]),
+    (INKLING, "shortconv.l_cache 1", [(I2 + "shortconv.l_cache", u32(1))]),
+    (INKLING, "shortconv.l_cache 65", [(I2 + "shortconv.l_cache", u32(65))]),
+    (INKLING, "attn_res.block_size 0", [(I2 + "attn_res.block_size", u32(0))]),
+    (INKLING, "attn_res.block_size 5 (loop core misaligned)", [(I2 + "attn_res.block_size", u32(5))]),
+    (INKLING, "log_scale_floor 0", [(I2 + "attention.log_scale_floor", u32(0))]),
+    (INKLING, "log_scale_alpha -1", [(I2 + "attention.log_scale_alpha", f32(-1.0))]),
+    (INKLING, "log_scale_alpha NaN", [(I2 + "attention.log_scale_alpha", f32(NAN))]),
+    (INKLING, "qk_clip NaN", [(I2 + "attention.qk_clip", f32(NAN))]),
+    (INKLING, "qk_clip 0", [(I2 + "attention.qk_clip", f32(0.0))]),
+    (INKLING, "relative_clip -8", [(I2 + "attention.relative_clip", f32(-8.0))]),
+    (INKLING, "situ_beta inf", [(I2 + "activation.situ_beta", f32(INF))]),
+    (INKLING, "situ_linear_beta 0", [(I2 + "activation.situ_linear_beta", f32(0.0))]),
+    (INKLING, "expert_weights_scale NaN", [(I2 + "expert_weights_scale", f32(NAN))]),
+    (INKLING, "final_logit_softcapping NaN", [(I2 + "final_logit_softcapping", f32(NAN))]),
+    (INKLING, "rms_epsilon 0", [(I2 + "attention.layer_norm_rms_epsilon", f32(0.0))]),
+    (INKLING, "vocab_size_unpadded 0", [(I2 + "vocab_size_unpadded", u32(0))]),
+    (INKLING, "vocab_size_unpadded past the padding", [(I2 + "vocab_size_unpadded", u32(201025))]),
+    (INKLING, "vocab_size not the embedding's rows", [(I2 + "vocab_size", u32(201023))]),
+    (INKLING, "expert_count 0", [(I2 + "expert_count", u32(0))]),
+    (INKLING, "expert_count 2^32-1", [(I2 + "expert_count", u32(2**32 - 1))]),
+    (INKLING, "expert_used_count 129", [(I2 + "expert_used_count", u32(129))]),
+    (INKLING, "expert_used_count 0", [(I2 + "expert_used_count", u32(0))]),
+    (INKLING, "expert_feed_forward_length 2^31", [(I2 + "expert_feed_forward_length", u32(2**31))]),
+    (INKLING, "head_count differs on one layer", [(I2 + "attention.head_count", element(7, 16))]),
+    (INKLING, "head_count_kv 7 (non-dividing)", [(I2 + "attention.head_count_kv", arr(I32, [7] * 24))]),
+    (INKLING, "head_count_kv 0", [(I2 + "attention.head_count_kv", arr(I32, [0] * 24))]),
+    (INKLING, "head_count_kv -1", [(I2 + "attention.head_count_kv", arr(I32, [-1] * 24))]),
+    (INKLING, "key_length 96", [(I2 + "attention.key_length", u32(96)), (I2 + "attention.value_length", u32(96)),
+                                (I2 + "attention.key_length_swa", u32(96)), (I2 + "attention.value_length_swa", u32(96))]),
+    (INKLING, "value_length_swa differs", [(I2 + "attention.value_length_swa", u32(64))]),
+    (INKLING, "rope.dimension_count 128", [(I2 + "rope.dimension_count", u32(128))]),
+    (INKLING, "loop.start 0", [(I2 + "loop.start", u32(0))]),
+    (INKLING, "loop.start 7 (not a block start)", [(I2 + "loop.start", u32(7))]),
+    (INKLING, "loop.start past the end", [(I2 + "loop.start", u32(18))]),
+    (INKLING, "loop.end 30 (past the layers)", [(I2 + "loop.end", u32(30))]),
+    (INKLING, "loop.count 1 (fixed loop)", [(I2 + "loop.count", u32(1))]),
+    (INKLING, "loop.count 2^32-1 (slots)", [(I2 + "loop.count", u32(2**32 - 1))]),
+    (INKLING, "loop.count 42 (516 slots)", [(I2 + "loop.count", u32(42))]),
+    (INKLING, "loop.gate_rank 0", [(I2 + "loop.gate_rank", u32(0))]),
+    (INKLING, "loop.gate_rank 2^31", [(I2 + "loop.gate_rank", u32(2**31))]),
+    (INKLING, "block_count 23 (pattern length)", [(I2 + "block_count", u32(23))]),
+    (INKLING, "block_count 2^32-1", [(I2 + "block_count", u32(2**32 - 1))]),
+    (INKLING, "context_length 0", [(I2 + "context_length", u32(0))]),
+    (INKLING, "embedding_length 2^31", [(I2 + "embedding_length", u32(2**31))]),
 ]
 
 

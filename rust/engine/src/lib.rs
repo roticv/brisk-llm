@@ -21,6 +21,7 @@
 pub mod config;
 mod cxx;
 pub mod engine;
+mod inkling2;
 pub mod model;
 pub mod pool;
 mod qwen4;

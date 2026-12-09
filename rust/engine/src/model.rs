@@ -126,6 +126,9 @@ pub struct Matrix {
     pub bytes: Bytes,
     pub rows: usize,
     pub cols: usize,
+    /// Multiplies every product (ggml's per-tensor or per-expert weight scale:
+    /// Inkling's NVFP4 experts); 1 elsewhere.
+    pub scale: f32,
 }
 
 impl Default for Matrix {
@@ -137,6 +140,7 @@ impl Default for Matrix {
             bytes: Bytes::EMPTY,
             rows: 0,
             cols: 0,
+            scale: 1.0,
         }
     }
 }
@@ -182,6 +186,53 @@ impl Default for Floats {
     fn default() -> Floats {
         Floats::EMPTY
     }
+}
+
+/// Inkling 2's own weights of a layer (see the engine's `inkling2` module).
+/// The layer's query, key, value, attention output, norms, router and down
+/// experts are `Layer`'s.
+#[derive(Clone, Debug, Default)]
+pub struct InklingLayer {
+    /// The full-attention layers' separate Q, K and V input norms (the sliding
+    /// ones have `Layer::attention_norm`).
+    pub q_input_norm: Floats,
+    pub k_input_norm: Floats,
+    pub v_input_norm: Floats,
+    /// Full-attention layers: the input-dependent taps of the K and V convolutions
+    /// (conv_taps per key/value head).
+    pub k_conv_proj: Matrix,
+    pub v_conv_proj: Matrix,
+    /// The attention output's sigmoid gate (query_dim x embd).
+    pub gate: Matrix,
+    /// Per head: the query's channel scales before the clip (head_dim each), the
+    /// relative-position features' projection and clip scales (rel_length each),
+    /// and the bias table (rel_length per distance).
+    pub q_clip: Floats,
+    pub rel: Matrix,
+    pub rel_clip: Floats,
+    pub rel_bias: Floats,
+    /// The attention sinks' projection (one logit per head).
+    pub sink: Matrix,
+    /// The short convolutions' taps per channel, oldest first: on K, V, the
+    /// attention output and the MoE output.
+    pub k_conv: Floats,
+    pub v_conv: Floats,
+    pub attn_post_conv: Floats,
+    pub ffn_post_conv: Floats,
+    /// The attention residuals' learned queries: one (sliding layers) or three
+    /// (full ones: Q, K, V) before the attention, empty on layer 0; one before the MoE.
+    pub attn_res_query: Floats,
+    pub ffn_res_query: Floats,
+    /// The router's selection bias (may be empty).
+    pub expert_bias: Floats,
+    /// Per expert, the gate rows then the up rows (2 x expert_ff).
+    pub gate_up_exps: Vec<Matrix>,
+    /// Loop core layers: the message queries (q, k, v, ffn) and, per input,
+    /// the controller's down (gate_rank x 2 embd), gain and forget (embd x gate_rank).
+    pub msg_query: Floats,
+    pub ctrl_down: [Matrix; 4],
+    pub ctrl_gain: [Matrix; 4],
+    pub ctrl_forget: [Matrix; 4],
 }
 
 /// One layer's weights; which are present depends on the architecture and the
@@ -256,6 +307,8 @@ pub struct Layer {
     pub ngram_norm_query: Floats,
     pub ngram_norm_conv: Floats,
     pub ngram_conv: Floats,
+    /// Inkling 2's own.
+    pub inkling: InklingLayer,
 }
 
 impl Default for Layer {
@@ -312,6 +365,7 @@ impl Default for Layer {
             ngram_norm_query: Floats::EMPTY,
             ngram_norm_conv: Floats::EMPTY,
             ngram_conv: Floats::EMPTY,
+            inkling: InklingLayer::default(),
         }
     }
 }
@@ -367,6 +421,9 @@ pub struct Model {
     pub ple_model_proj: Matrix,
     pub ple_proj_norm: Floats,
     pub output_norm: Floats,
+    /// Inkling 2: the norm of the token embeddings, and the output's attention-residual query.
+    pub embedding_norm: Floats,
+    pub output_res_query: Floats,
     /// Qwen4: the final hyper-connection mixer (the head's own for a prediction head).
     pub output_hc: HcMixer,
     /// A multi-token prediction head (config.mtp): [norm(embedding) ; norm(stream)] -> stream.

@@ -494,9 +494,17 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
 
     let mut text = o.prompt.clone();
     if o.chat {
+        let chat_file = ChatFile::of(file);
+        let inkling = matches!(chat::format_of(&chat_file), Ok(chat::Format::Inkling));
         let options = chat::Options {
             think: o.think,
             think_requested: o.think_requested,
+            // Inkling's template has no switch: --no-think asks for the lowest effort.
+            reasoning_effort: if inkling && !o.think {
+                b"none".to_vec()
+            } else {
+                Vec::new()
+            },
             ..chat::Options::default()
         };
         let user = Message {
@@ -504,7 +512,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
             content: &o.prompt,
             ..Message::default()
         };
-        text = chat::render_file(&ChatFile::of(file), &[user], options)?;
+        text = chat::render_file(&chat_file, &[user], options)?;
     }
     let mut prompt = tokenizer.encode(&text, true);
     if tokenizer.bos() >= 0 {

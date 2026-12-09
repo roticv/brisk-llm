@@ -135,6 +135,8 @@ pub struct Session {
     pub(crate) qsa_sparse: bool,
     /// This batch's new keys, [token][kv_dim], before copying in.
     pub(crate) kv_staging: Vec<f32>,
+    /// Inkling 2's caches and scratch (see `inkling2`).
+    pub(crate) inkling: Option<Box<crate::inkling2::State>>,
 
     // Scratch, with one row per token of the current batch.
     pub(crate) hidden: Vec<f32>,
@@ -254,6 +256,14 @@ pub(crate) unsafe fn multiply_rows(
                 m.rows,
             );
         }
+        if m.scale != 1.0 {
+            // a per-tensor (per-expert) weight scale, applied to the product as ggml does
+            for t in 0..n {
+                for r in begin..end {
+                    *out.add(t * m.rows + r) *= m.scale;
+                }
+            }
+        }
     }
 }
 
@@ -320,6 +330,7 @@ impl Session {
             head_out: Vec::new(),
             qsa_keep: Vec::new(),
             qsa_sparse: false,
+            inkling: None,
             kv_staging: filled(MAX_BATCH * c.kv_head_count as usize * c.head_dim as usize, 0.0),
             hidden: filled(MAX_BATCH * embd, 0.0),
             normed: filled(MAX_BATCH * embd, 0.0),
@@ -389,6 +400,9 @@ impl Session {
         if c.architecture == Architecture::Qwen4 {
             s.init_qwen4();
         }
+        if c.architecture == Architecture::Inkling2 {
+            s.inkling = Some(Box::new(crate::inkling2::State::new(&model, s.max_context)));
+        }
         Ok(s)
     }
 
@@ -455,7 +469,7 @@ impl Session {
             if format == WeightFormat::F32 {
                 continue;
             }
-            let blocks = cols / format.block_elements();
+            let blocks = format.activation_blocks(cols);
             if format.takes_q8_k() && !have_q8_k {
                 // The targets sharing this quantisation must want the same width (a BitNet layer's matrices all do).
                 let bits = format.activation_bits();
@@ -520,7 +534,7 @@ impl Session {
                     if prepared_used == 2 {
                         return fail("fused multiply supports at most two kernel sets");
                     }
-                    let blocks = cols / m.format.block_elements();
+                    let blocks = m.format.activation_blocks(cols);
                     let buffer = &mut self.prepared[prepared_used];
                     prepared_used += 1;
                     // SAFETY: the kernel set's own size function and preparation, of
@@ -1074,6 +1088,9 @@ impl Session {
         if self.model.config.architecture == Architecture::Qwen4 {
             return self.eval_batch_qwen4(tokens, all_logits);
         }
+        if self.model.config.architecture == Architecture::Inkling2 {
+            return self.eval_batch_inkling(tokens, all_logits);
+        }
         let model = Arc::clone(&self.model);
         let c = &model.config;
         let n = tokens.len();
@@ -1439,6 +1456,10 @@ impl Engine for Session {
     fn rollback(&mut self, mut position: usize) -> Result<()> {
         if position > self.position {
             return fail("cannot roll forward");
+        }
+        if self.model.config.architecture == Architecture::Inkling2 {
+            self.rollback_inkling(position);
+            return Ok(());
         }
         if self.model.config.has_recurrent() && position != self.position {
             // The recurrent layers' states absorb every token: they can step back to

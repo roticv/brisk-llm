@@ -80,6 +80,10 @@ pub fn estimate_memory(file: &Gguf, c: &ModelConfig, repack: bool, max_context: 
     let context = (if max_context == 0 { context_length } else { max_context }).min(context_length);
     let f = size_of::<f32>();
     let embd = c.embedding_dim as usize;
+    if c.architecture == Architecture::Inkling2 {
+        inkling2(&mut e, c, context);
+        return e;
+    }
     for l in 0..c.layer_count as usize {
         // The caches hold halves.
         if c.layer_is_recurrent(l) {
@@ -155,6 +159,35 @@ pub fn estimate_memory(file: &Gguf, c: &ModelConfig, repack: bool, max_context: 
         }
     }
     e
+}
+
+/// Inkling 2's caches and scratch (the CPU session's, `brisk_engine`'s
+/// inkling2 module): per cache slot half-precision keys and values for the
+/// context (a ring of the window plus a batch on the sliding layers) and the
+/// convolution history; per batch of 256 tokens the activation rows.
+fn inkling2(e: &mut MemoryEstimate, c: &ModelConfig, context: usize) {
+    let k = &c.inkling;
+    let f = size_of::<f32>();
+    let embd = c.embedding_dim as usize;
+    let layers = c.layer_count as usize;
+    let kvdim = c.kv_head_count as usize * c.head_dim as usize;
+    let qdim = c.head_count as usize * c.head_dim as usize;
+    let ring = context.min(c.sliding_window as usize + 256);
+    let history = (k.conv_taps as usize - 1 + 8) * (2 * kvdim + 2 * embd) * f;
+    for slot in 0..k.slots(c.layer_count) as usize {
+        let rows = if c.layer_slides(k.layer_of_slot(layers, slot)) {
+            ring
+        } else {
+            context
+        };
+        e.cache += 2 * kvdim * rows * 2 + history;
+    }
+    let batch = 256;
+    let used = c.expert_used as usize;
+    let rel = k.rel_length as usize * c.head_count as usize;
+    e.scratch += batch * (25 * embd + 5 * qdim + 6 * kvdim + rel + c.expert_count as usize) * f;
+    e.scratch += batch * used * (2 * embd + 3 * c.expert_ff as usize) * f;
+    e.scratch += 64 * c.vocab_size as usize * f; // logits for scored tokens
 }
 
 #[cfg(target_vendor = "apple")]

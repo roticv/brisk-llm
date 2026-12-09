@@ -133,16 +133,6 @@ pub struct ChatRequest {
     pub tools: Vec<Vec<u8>>,
 }
 
-/// Qwen4's names for OpenAI's reasoning efforts.
-fn qwen4_effort(effort: Vec<u8>) -> Vec<u8> {
-    match effort.as_slice() {
-        b"none" => b"off".to_vec(),
-        b"minimal" => b"low".to_vec(),
-        b"medium" => b"high".to_vec(),
-        _ => effort,
-    }
-}
-
 /// Renders an OpenAI chat request (messages, tools, enable_thinking, ...) into the model's prompt.
 pub fn render_chat_request(file: &ChatFile, body: &Json) -> Result<ChatRequest, Fail> {
     let Some(items) = array_of(body, "messages") else {
@@ -224,20 +214,40 @@ pub fn render_chat_request(file: &ChatFile, body: &Json) -> Result<ChatRequest, 
         co.think = value_str(r, "effort", b"medium")? != b"none";
     }
     // Qwen4's reasoning effort: reasoning_effort at the top level or in chat_template_kwargs, or reasoning.effort.
-    if let Some(Json::Str(e)) = kwargs.and_then(|k| k.get("reasoning_effort")) {
-        co.reasoning_effort = qwen4_effort(e.clone());
-    }
-    if let Some(Json::Str(e)) = body.get("reasoning_effort") {
-        co.reasoning_effort = qwen4_effort(e.clone());
+    // (Inkling's template also takes a number.)
+    let inkling = matches!(chat::format_of(file), Ok(chat::Format::Inkling));
+    for e in [
+        kwargs.and_then(|k| k.get("reasoning_effort")),
+        body.get("reasoning_effort"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match e {
+            Json::Str(e) => {
+                co.reasoning_effort = e.clone();
+                co.reasoning_effort_number = None;
+            }
+            Json::Int(_) | Json::UInt(_) | Json::Float(_) if inkling => {
+                co.reasoning_effort_number = Some(match *e {
+                    Json::Int(i) => i as f64,
+                    Json::UInt(u) => u as f64,
+                    Json::Float(f) => f,
+                    _ => unreachable!(),
+                });
+            }
+            _ => {}
+        }
     }
     if let Some(r) = reasoning.filter(|r| r.get("effort").is_some()) {
-        co.reasoning_effort = qwen4_effort(value_str(r, "effort", b"high")?);
+        co.reasoning_effort = value_str(r, "effort", b"high")?;
+        co.reasoning_effort_number = None;
     }
-    // Only Qwen4's template reads the effort; others ignore it, as llama.cpp's Jinja does, so the
-    // conflict with thinking turned off is refused there alone.
+    // Only Qwen4's template reads the effort with enable_thinking; others ignore one of them, as
+    // llama.cpp's Jinja does, so the conflict with thinking turned off is refused there alone.
     if !co.think
         && !co.reasoning_effort.is_empty()
-        && co.reasoning_effort != b"off"
+        && chat::qwen4_effort(&co.reasoning_effort) != b"off"
         && matches!(chat::format_of(file), Ok(chat::Format::Qwen4))
     {
         return Err(b"thinking is disabled but a reasoning effort is set".to_vec());
