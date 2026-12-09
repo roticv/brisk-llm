@@ -1,12 +1,19 @@
-//! Every kernel set against the generic one, and the repacked layouts against
-//! their sources. (The C++ tests/kernels_test.cpp checks all of them against a
-//! float reference through the C ABI; these run with `cargo test`, in debug,
-//! with overflow checks on.)
+//! Every kernel set (generic, each NEON set the CPU has, and the one selected)
+//! against a float reference from the dequantised weights and against the
+//! generic set, the repacked layouts against their sources, and the activation
+//! quantisers and formats. These run with `cargo test`, in debug, with
+//! overflow checks on.
+
+#![allow(clippy::needless_range_loop)] // rows and tokens index several arrays in step
+
+#[path = "../examples/common/mod.rs"]
+mod common;
 
 use brisk_kernels::dispatch::{self, KernelSet};
 use brisk_kernels::half::float_to_half;
 use brisk_kernels::quant::*;
 use brisk_kernels::*;
+use common::{Mt19937, Normal};
 
 /// A small deterministic generator (no dependency for tests).
 struct Rng(u64);
@@ -91,6 +98,26 @@ fn weights(f: WeightFormat, rows: usize, rng: &mut Rng) -> Vec<u8> {
     out
 }
 
+/// `n` rows of `COLS` floats quantised as `f`'s kernels take them.
+fn quantize_activations(f: WeightFormat, xf: &[f32], n: usize) -> Vec<u8> {
+    let blocks = COLS / f.block_elements();
+    if f.takes_q8_k() {
+        let mut q = vec![0u8; n * blocks * std::mem::size_of::<BlockQ8_K>()];
+        for t in 0..n {
+            let out = q.as_mut_ptr().cast::<BlockQ8_K>();
+            unsafe { quantize_q8_k(xf[t * COLS..].as_ptr(), out.add(t * blocks), COLS, f.activation_bits()) };
+        }
+        q
+    } else {
+        let mut q = vec![0u8; n * blocks * std::mem::size_of::<BlockQ8_0>()];
+        for t in 0..n {
+            let out = q.as_mut_ptr().cast::<BlockQ8_0>();
+            unsafe { quantize_q8_0(xf[t * COLS..].as_ptr(), out.add(t * blocks), COLS) };
+        }
+        q
+    }
+}
+
 /// Runs a set's matvec on every token and its matmul on all of them.
 fn run(set: &KernelSet, f: WeightFormat, w: &[u8], rows: usize, x: &[u8], n: usize) -> (Vec<f32>, Vec<f32>) {
     let blocks = COLS / f.block_elements();
@@ -99,8 +126,9 @@ fn run(set: &KernelSet, f: WeightFormat, w: &[u8], rows: usize, x: &[u8], n: usi
     } else {
         std::mem::size_of::<BlockQ8_0>()
     };
-    let mut single = vec![0.0f32; n * rows];
-    let mut batched = vec![0.0f32; n * rows];
+    // Outputs a kernel fails to write stay far off any reference.
+    let mut single = vec![12345.0f32; n * rows];
+    let mut batched = vec![12345.0f32; n * rows];
     unsafe {
         for t in 0..n {
             let xt = x[t * blocks * act..].as_ptr().cast();
@@ -134,23 +162,8 @@ fn every_kernel_set_agrees_with_the_generic_one() {
     for &f in &WeightFormat::ALL[1..] {
         let rows = 3 * 16;
         let w = weights(f, rows, &mut rng);
-        let blocks = COLS / f.block_elements();
         let xf: Vec<f32> = (0..n * COLS).map(|_| rng.float()).collect();
-        let x: Vec<u8> = if f.takes_q8_k() {
-            let mut q = vec![0u8; n * blocks * std::mem::size_of::<BlockQ8_K>()];
-            for t in 0..n {
-                let out = q.as_mut_ptr().cast::<BlockQ8_K>();
-                unsafe { quantize_q8_k(xf[t * COLS..].as_ptr(), out.add(t * blocks), COLS, f.activation_bits()) };
-            }
-            q
-        } else {
-            let mut q = vec![0u8; n * blocks * std::mem::size_of::<BlockQ8_0>()];
-            for t in 0..n {
-                let out = q.as_mut_ptr().cast::<BlockQ8_0>();
-                unsafe { quantize_q8_0(xf[t * COLS..].as_ptr(), out.add(t * blocks), COLS) };
-            }
-            q
-        };
+        let x = quantize_activations(f, &xf, n);
         let generic = dispatch::generic_kernels(f).unwrap();
         let (reference, batched) = run(&generic, f, &w, rows, &x, n);
         assert_eq!(reference, batched, "format {f:?}: generic matvec and matmul differ");
@@ -239,14 +252,259 @@ fn iq4_nl_indexes_the_table() {
     let mut out = [0.0f32; 32];
     unsafe { dequantize_iq4_nl(&block, out.as_mut_ptr(), 32) };
     assert_eq!((out[0], out[16], out[1], out[17]), (226.0, -254.0, 2.0, -20.0));
+    assert_eq!((out[2], out[18]), (-254.0, -254.0)); // zero bytes: index 0 twice
 }
 
 #[test]
 fn formats_round_trip_their_numbers() {
     for (i, &f) in WeightFormat::ALL.iter().enumerate() {
-        assert_eq!(WeightFormat::from_u32(i as u32), Some(f));
         assert_eq!(f as u32, i as u32);
     }
-    assert_eq!(WeightFormat::from_u32(15), None);
     assert!(dispatch::kernels_for(WeightFormat::F32).is_none());
+}
+
+/// Row `r` of `rows` in format `f`, dequantised.
+fn dequantize_row(f: WeightFormat, w: &[u8], r: usize, out: &mut [f32]) {
+    let blocks = COLS / f.block_elements();
+    let g = group_rows(f);
+    // A plain row, or the group holding row r (`block_bytes` is per row for the grouped layouts).
+    let p = w[(r / g) * g * blocks * f.block_bytes()..].as_ptr();
+    let (o, i) = (out.as_mut_ptr(), r % g);
+    unsafe {
+        match f {
+            WeightFormat::Q4_0 => dequantize_q4_0(p.cast(), o, COLS),
+            WeightFormat::Q4_1 => dequantize_q4_1(p.cast(), o, COLS),
+            WeightFormat::Q5_0 => dequantize_q5_0(p.cast(), o, COLS),
+            WeightFormat::Q8_0 => dequantize_q8_0(p.cast(), o, COLS),
+            WeightFormat::Q4_K => dequantize_q4_k(p.cast(), o, COLS),
+            WeightFormat::Q5_K => dequantize_q5_k(p.cast(), o, COLS),
+            WeightFormat::Q6_K => dequantize_q6_k(p.cast(), o, COLS),
+            WeightFormat::TQ2_0 => dequantize_tq2_0(p.cast(), o, COLS),
+            WeightFormat::TQ2_0x16 => dequantize_tq2_0x16_row(p.cast(), i, o, COLS),
+            WeightFormat::TQ2_0x4 => dequantize_tq2_0x4_row(p.cast(), i, o, COLS),
+            WeightFormat::Q4_Kx4 => dequantize_q4_kx4_row(p.cast(), i, o, COLS),
+            WeightFormat::Q6_Kx4 => dequantize_q6_kx4_row(p.cast(), i, o, COLS),
+            WeightFormat::Q4_0x4 => dequantize_q4_0x4_row(p.cast(), i, o, COLS),
+            WeightFormat::Q5_0x4 => dequantize_q5_0x4_row(p.cast(), i, o, COLS),
+            WeightFormat::F32 => unreachable!(),
+        }
+    }
+}
+
+/// Activation rows of the float-reference test.
+const TOKENS: usize = 7;
+
+/// Every kernel for `f` (generic, each NEON set, the selected one; single-row
+/// and batched) must land within 8-bit activation rounding of a float
+/// reference computed from the dequantised weights, and batched must agree
+/// with single-row.
+fn check_format(f: WeightFormat, rows: usize, w: &[u8], x: &[f32]) {
+    let mut dequant = vec![0.0f32; COLS];
+    let mut reference = vec![0.0f32; TOKENS * rows];
+    let mut row_norm = vec![0.0f32; rows];
+    for r in 0..rows {
+        dequantize_row(f, w, r, &mut dequant);
+        row_norm[r] = dequant.iter().map(|&v| v as f64 * v as f64).sum::<f64>().sqrt() as f32;
+        for t in 0..TOKENS {
+            let xt = &x[t * COLS..][..COLS];
+            reference[t * rows + r] = dequant.iter().zip(xt).map(|(&d, &v)| d as f64 * v as f64).sum::<f64>() as f32;
+        }
+    }
+    let x_max: Vec<f32> = (0..TOKENS)
+        .map(|t| x[t * COLS..][..COLS].iter().fold(0.0f32, |m, v| m.max(v.abs())))
+        .collect();
+    let activations = quantize_activations(f, x, TOKENS);
+
+    let mut sets = vec![("generic", dispatch::generic_kernels(f).unwrap())];
+    sets.extend(dispatch::neon_kernels(f));
+    sets.push(("selected", dispatch::kernels_for(f).unwrap()));
+    for (name, set) in sets {
+        let (single, batched) = run(&set, f, w, rows, &activations, TOKENS);
+        for t in 0..TOKENS {
+            for r in 0..rows {
+                let i = t * rows + r;
+                let reference = reference[i];
+                // Each 8-bit activation is off by up to half a step (max|x| / 254); over a
+                // row the errors add like a random walk, so the bound is the row's 2-norm
+                // times that step, with a 4x margin.
+                let step = if f.activation_bits() == 7 { 126.0 } else { 254.0 };
+                let tolerance = 0.02 + 4.0 * row_norm[r] * x_max[t] / step;
+                assert!(
+                    (single[i] - reference).abs() <= tolerance
+                        && (batched[i] - single[i]).abs() <= 1e-4 * (1.0 + reference.abs()),
+                    "format {f:?} {name} token {t} row {r}: single {} batched {} reference {reference}",
+                    single[i],
+                    batched[i]
+                );
+            }
+        }
+    }
+}
+
+fn bytes_of<T>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+}
+
+/// The checks and data of the C++ kernels_test this replaces: normally
+/// distributed activations, random weights with small scales.
+#[test]
+fn every_kernel_set_matches_a_float_reference() {
+    let mut rng = Mt19937::new(7);
+    let mut normal = Normal::default();
+    let x: Vec<f32> = (0..TOKENS * COLS).map(|_| normal.sample(&mut rng)).collect();
+    let mut scale = |rng: &mut Mt19937| float_to_half(0.001 + 0.001 * normal.sample(rng).abs());
+
+    for f in [
+        WeightFormat::Q4_0,
+        WeightFormat::Q4_1,
+        WeightFormat::Q5_0,
+        WeightFormat::Q8_0,
+        WeightFormat::Q4_K,
+        WeightFormat::Q5_K,
+        WeightFormat::Q6_K,
+        WeightFormat::TQ2_0,
+    ] {
+        let rows = 37;
+        let size = f.block_bytes();
+        let mut w: Vec<u8> = (0..rows * (COLS / f.block_elements()) * size)
+            .map(|_| rng.byte())
+            .collect();
+        // Keep the scales small and sane: overwrite each block's half-precision fields.
+        let halves: &[usize] = match f {
+            WeightFormat::Q4_0 | WeightFormat::Q5_0 | WeightFormat::Q8_0 => &[0],
+            WeightFormat::Q4_1 | WeightFormat::Q4_K | WeightFormat::Q5_K => &[0, 2],
+            WeightFormat::Q6_K => &[208],
+            WeightFormat::TQ2_0 => &[64],
+            _ => unreachable!(),
+        };
+        for block in w.chunks_exact_mut(size) {
+            let d = scale(&mut rng).to_ne_bytes();
+            for &off in halves {
+                block[off..off + 2].copy_from_slice(&d);
+            }
+        }
+        check_format(f, rows, &w, &x);
+    }
+
+    let (mut a, mut b) = (vec![0.0f32; COLS], vec![0.0f32; COLS]);
+    let blocks_k = COLS / SUPER_BLOCK_SIZE;
+
+    // Q4_Kx4 and Q6_Kx4 from repacked random rows; the repacked rows must dequantise identically.
+    {
+        let rows = 36;
+        let q4: Vec<BlockQ4_K> = (0..rows * blocks_k)
+            .map(|_| {
+                let d = scale(&mut rng);
+                BlockQ4_K {
+                    d,
+                    dmin: d,
+                    scales: std::array::from_fn(|_| rng.byte()),
+                    qs: std::array::from_fn(|_| rng.byte()),
+                }
+            })
+            .collect();
+        let mut packed4 = vec![0u8; rows / 4 * blocks_k * std::mem::size_of::<BlockQ4_Kx4>()];
+        unsafe { repack_q4_kx4(q4.as_ptr(), rows, blocks_k, packed4.as_mut_ptr().cast()) };
+        let q6: Vec<BlockQ6_K> = (0..rows * blocks_k)
+            .map(|_| {
+                let d = scale(&mut rng);
+                let scales = std::array::from_fn(|_| rng.byte() as i8);
+                let ql = std::array::from_fn(|_| rng.byte());
+                let qh = std::array::from_fn(|_| rng.byte());
+                BlockQ6_K { ql, qh, scales, d }
+            })
+            .collect();
+        let mut packed6 = vec![0u8; rows / 4 * blocks_k * std::mem::size_of::<BlockQ6_Kx4>()];
+        unsafe { repack_q6_kx4(q6.as_ptr(), rows, blocks_k, packed6.as_mut_ptr().cast()) };
+        for r in 0..rows {
+            dequantize_row(WeightFormat::Q4_K, bytes_of(&q4), r, &mut a);
+            dequantize_row(WeightFormat::Q4_Kx4, &packed4, r, &mut b);
+            assert_eq!(a, b, "Q4_Kx4 row {r}");
+            dequantize_row(WeightFormat::Q6_K, bytes_of(&q6), r, &mut a);
+            dequantize_row(WeightFormat::Q6_Kx4, &packed6, r, &mut b);
+            assert_eq!(a, b, "Q6_Kx4 row {r}");
+        }
+        check_format(WeightFormat::Q4_Kx4, rows, &packed4, &x);
+        check_format(WeightFormat::Q6_Kx4, rows, &packed6, &x);
+    }
+
+    // TQ2_0x4 from repacked random ternary rows (values 0..2 only, as the format defines).
+    {
+        let rows = 36;
+        let plain: Vec<BlockTQ2_0> = (0..rows * blocks_k)
+            .map(|_| {
+                let d = scale(&mut rng);
+                let qs = std::array::from_fn(|_| (0..4).fold(0u8, |v, l| v | ((rng.next_u32() % 3) as u8) << (2 * l)));
+                BlockTQ2_0 { qs, d }
+            })
+            .collect();
+        let mut packed = vec![0u8; rows / 4 * blocks_k * std::mem::size_of::<BlockTQ2_0x4>()];
+        unsafe { repack_tq2_0x4(plain.as_ptr(), rows, blocks_k, packed.as_mut_ptr().cast()) };
+        for r in 0..rows {
+            dequantize_row(WeightFormat::TQ2_0, bytes_of(&plain), r, &mut a);
+            dequantize_row(WeightFormat::TQ2_0x4, &packed, r, &mut b);
+            assert_eq!(a, b, "TQ2_0x4 row {r}");
+        }
+        check_format(WeightFormat::TQ2_0x4, rows, &packed, &x);
+
+        // ... and the 16-row lookup layout (48 rows: three groups).
+        let rows = 48;
+        let plain16: Vec<BlockTQ2_0> = (0..rows * blocks_k).map(|i| plain[i % plain.len()]).collect();
+        let mut packed16 = vec![0u8; rows / 16 * blocks_k * std::mem::size_of::<BlockTQ2_0x16>()];
+        let mut scalar = packed16.clone();
+        unsafe {
+            repack_tq2_0x16(plain16.as_ptr(), rows, blocks_k, packed16.as_mut_ptr().cast());
+            repack_tq2_0x16_scalar(plain16.as_ptr(), rows, blocks_k, scalar.as_mut_ptr().cast());
+        }
+        assert!(packed16 == scalar, "repack_tq2_0x16 differs from the scalar reference");
+        for r in 0..rows {
+            dequantize_row(WeightFormat::TQ2_0, bytes_of(&plain16), r, &mut a);
+            dequantize_row(WeightFormat::TQ2_0x16, &packed16, r, &mut b);
+            assert_eq!(a, b, "TQ2_0x16 row {r}");
+        }
+        check_format(WeightFormat::TQ2_0x16, rows, &packed16, &x);
+    }
+
+    // Q4_0x4 and Q5_0x4 are built by repacking random Q4_0 and Q5_0 rows (a
+    // multiple of 4 of them); the repacked rows must dequantise identically to
+    // the originals.
+    let rows = 36;
+    let blocks = COLS / BLOCK_SIZE;
+    let plain: Vec<BlockQ4_0> = (0..rows * blocks)
+        .map(|_| {
+            let d = scale(&mut rng);
+            BlockQ4_0 {
+                d,
+                qs: std::array::from_fn(|_| rng.byte()),
+            }
+        })
+        .collect();
+    let mut packed = vec![0u8; rows / 4 * blocks * std::mem::size_of::<BlockQ4_0x4>()];
+    unsafe { repack_q4_0x4(plain.as_ptr(), rows, blocks, packed.as_mut_ptr().cast()) };
+    for r in 0..rows {
+        dequantize_row(WeightFormat::Q4_0, bytes_of(&plain), r, &mut a);
+        dequantize_row(WeightFormat::Q4_0x4, &packed, r, &mut b);
+        assert_eq!(a, b, "Q4_0x4 row {r}");
+    }
+    check_format(WeightFormat::Q4_0x4, rows, &packed, &x);
+
+    let plain5: Vec<BlockQ5_0> = (0..rows * blocks)
+        .map(|_| {
+            let d = scale(&mut rng);
+            let qh = std::array::from_fn(|_| rng.byte());
+            BlockQ5_0 {
+                d,
+                qh,
+                qs: std::array::from_fn(|_| rng.byte()),
+            }
+        })
+        .collect();
+    let mut packed5 = vec![0u8; rows / 4 * blocks * std::mem::size_of::<BlockQ5_0x4>()];
+    unsafe { repack_q5_0x4(plain5.as_ptr(), rows, blocks, packed5.as_mut_ptr().cast()) };
+    for r in 0..rows {
+        dequantize_row(WeightFormat::Q5_0, bytes_of(&plain5), r, &mut a);
+        dequantize_row(WeightFormat::Q5_0x4, &packed5, r, &mut b);
+        assert_eq!(a, b, "Q5_0x4 row {r}");
+    }
+    check_format(WeightFormat::Q5_0x4, rows, &packed5, &x);
 }

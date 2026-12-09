@@ -94,6 +94,9 @@ dependencies = [
 [[package]]
 name = "brisk-kernels"
 version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "brisk-metal"

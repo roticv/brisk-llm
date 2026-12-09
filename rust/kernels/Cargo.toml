@@ -9,3 +9,7 @@ publish = false
 
 [lib]
 name = "brisk_kernels"
+
+# The memory-bandwidth example maps its buffers itself (examples/membw_variants.rs).
+[dev-dependencies]
+libc = "0.2"
