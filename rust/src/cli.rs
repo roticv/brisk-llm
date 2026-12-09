@@ -9,6 +9,7 @@ use std::ffi::CString;
 use std::sync::Arc;
 use std::time::Instant;
 
+use brisk_engine::argmax;
 use brisk_engine::engine::Engine;
 use brisk_engine::sampler::{Sampler, SamplerConfig};
 use brisk_engine::session::Session;
@@ -599,12 +600,22 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     if let Some(drafter) = drafter.as_deref_mut() {
         let generate_start = Instant::now();
         drafter.observe(&*session, &prompt).or_fail()?;
-        // The target has evaluated the whole prompt; step back one so the last
-        // token can be re-evaluated together with the guesses.
-        session.rollback(prompt.len() - 1).or_fail()?;
-        let mut speculator = Speculator::new(&mut *session, drafter, *prompt.last().unwrap(), draft_tokens, back_off);
-
-        let mut done = false;
+        // The first token comes from the prompt's logits, as without a drafter; it is
+        // the first round's carry. (Re-evaluating the prompt's last token with the
+        // guesses instead would take it through the small-batch kernels rather than
+        // the prompt's batch: other rounding, and at a near tie another output than
+        // greedy decoding's.)
+        // SAFETY: the logits of the prompt's eval; the session was not called since.
+        let first = argmax(unsafe { std::slice::from_raw_parts(first_logits.0, first_logits.1) }) as Token;
+        let mut done = o.max_tokens == 0 || (o.stop_at_end && tokenizer.is_end_of_generation(first));
+        if !done {
+            generated.push(first);
+            if !o.print_ids && !tokenizer.is_control(first) {
+                write_piece(&tokenizer, first)?;
+            }
+            drafter.observe(&*session, &[first]).or_fail()?;
+        }
+        let mut speculator = Speculator::new(&mut *session, drafter, first, draft_tokens, back_off);
         while !done && generated.len() < o.max_tokens {
             for next in speculator.step().or_fail()? {
                 if (o.stop_at_end && tokenizer.is_end_of_generation(next)) || generated.len() >= o.max_tokens {
