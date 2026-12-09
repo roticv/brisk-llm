@@ -508,3 +508,32 @@ fn every_kernel_set_matches_a_float_reference() {
     }
     check_format(WeightFormat::Q5_0x4, rows, &packed5, &x);
 }
+
+/// The i8mm Q4_K kernel on rows in place computes the dot-product kernel's
+/// float expression per block from exact integer sums: bit-identical, for
+/// every token count (the 8-, 4- and 2-token tiles and a token left over) and
+/// rows left over from the 4-row tiles.
+#[test]
+fn q4_k_in_place_i8mm_is_bit_identical_to_dotprod() {
+    let sets = dispatch::neon_kernels(WeightFormat::Q4_K);
+    let (Some(dot), Some(mm)) = (
+        sets.iter().find(|(name, _)| *name == "dotprod"),
+        sets.iter().find(|(name, _)| *name == "i8mm"),
+    ) else {
+        return; // this CPU has no i8mm
+    };
+    let mut rng = Rng(23);
+    let f = WeightFormat::Q4_K;
+    for (rows, n) in [(4 * 9 + 2, 1), (40, 2), (38, 7), (36, 16), (4 * 33 + 3, 21), (8, 13)] {
+        let w = weights(f, rows, &mut rng);
+        let xf: Vec<f32> = (0..n * COLS)
+            .map(|_| rng.float() * if rng.byte() < 8 { 40.0 } else { 1.0 })
+            .collect();
+        let x = quantize_activations(f, &xf, n);
+        let (a_single, a_batched) = run(&dot.1, f, &w, rows, &x, n);
+        let (b_single, b_batched) = run(&mm.1, f, &w, rows, &x, n);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&a_single), bits(&b_single), "rows {rows} n {n}: matvec");
+        assert_eq!(bits(&a_batched), bits(&b_batched), "rows {rows} n {n}: matmul");
+    }
+}

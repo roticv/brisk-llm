@@ -12,15 +12,15 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::addr_of;
 
-use crate::arch::{cvt_f32_f16, smmla4x2, usmmla, usmmla2x2, usmmla4x2};
+use crate::arch::{cvt_f32_f16, half_to_f32, smmla4x2, usmmla, usmmla2x2, usmmla4x2};
 use crate::neon_common::{self as nc, Q4_0, Q5_0, Q8_0, Unpack};
 use crate::neon_dotprod::{
-    Sdot, matvec_q4_0x4_dotprod, matvec_q4_kx4_dotprod, matvec_q5_0x4_dotprod, matvec_q6_kx4_dotprod,
-    matvec_tq2_0x4_dotprod, unpack_q6_kx4_group,
+    Sdot, matmul_q4_k_dotprod, matvec_q4_0x4_dotprod, matvec_q4_k_dotprod, matvec_q4_kx4_dotprod,
+    matvec_q5_0x4_dotprod, matvec_q6_kx4_dotprod, matvec_tq2_0x4_dotprod, unpack_q6_kx4_group,
 };
 use crate::{
-    BLOCK_SIZE, BlockQ4_0, BlockQ4_0x4, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ6_Kx4, BlockQ8_0, BlockQ8_K,
-    BlockTQ2_0x4, SUPER_BLOCK_SIZE,
+    BLOCK_SIZE, BlockQ4_0, BlockQ4_0x4, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ6_Kx4, BlockQ8_0,
+    BlockQ8_K, BlockTQ2_0x4, SUPER_BLOCK_SIZE,
 };
 
 /// Row groups (of 4 rows) handled together per token tile in the batched
@@ -1017,6 +1017,209 @@ pub unsafe extern "C" fn matmul_q4_kx4_i8mm(
 ) {
     // SAFETY: the caller's shapes.
     unsafe { grouped_k_matmul::<BlockQ4_Kx4>(w, rows, cols, x, n, out, out_stride) }
+}
+
+// ---- Q4_K rows in place ----------------------------------------------------
+
+/// 4 plain (not repacked) Q4_K rows x (2 * PAIRS) tokens: the smmla work of
+/// `q4_k_tile`, with each row pair's chunk vectors zipped from the rows'
+/// bytes, and per block the dot-product kernel's float step
+/// (`q4_k_block_value`: x.d * fma(d, weighted, -dmin * offsets), summed over
+/// the blocks in order). The integer sums are exact in any order, so every
+/// output is bit-identical to `matmul_q4_k_dotprod`'s.
+#[target_feature(enable = "dotprod,i8mm")]
+unsafe fn q4_k_plain_tile<const PAIRS: usize>(
+    w: *const BlockQ4_K,
+    blocks: usize,
+    pair_blocks: *const KTokenPairBlock,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    // SAFETY: 4 rows of `blocks` blocks from w, PAIRS token pairs' prepared blocks, the tile's outputs.
+    unsafe {
+        let low_mask = vdupq_n_u8(0x0F);
+        let mut accf = [[vdupq_n_f32(0.0); PAIRS]; 2];
+        for blk in 0..blocks {
+            let wb: [&BlockQ4_K; 4] = core::array::from_fn(|r| &*w.add(r * blocks + blk));
+            let scales_mins: [(u64, u64); 4] = core::array::from_fn(|r| scales_mins_swar(&wb[r].scales));
+            let scale_of = |r: usize, sb: usize| ((scales_mins[r].0 >> (8 * sb)) & 0xFF) as i32;
+            let mut acc = [[vdupq_n_s32(0); PAIRS]; 2];
+            for j in 0..4 {
+                // Bytes 32j.. of each row: low nibbles sub-block 2j, high nibbles 2j + 1.
+                // z[rp][c]: [row 2rp chunk c | row 2rp+1 chunk c] of those bytes.
+                let mut z = [[vdupq_n_u8(0); 4]; 2];
+                for (rp, zr) in z.iter_mut().enumerate() {
+                    let qa = wb[2 * rp].qs.as_ptr().add(32 * j);
+                    let qb = wb[2 * rp + 1].qs.as_ptr().add(32 * j);
+                    let (a0, a1) = (
+                        vreinterpretq_u64_u8(vld1q_u8(qa)),
+                        vreinterpretq_u64_u8(vld1q_u8(qa.add(16))),
+                    );
+                    let (b0, b1) = (
+                        vreinterpretq_u64_u8(vld1q_u8(qb)),
+                        vreinterpretq_u64_u8(vld1q_u8(qb.add(16))),
+                    );
+                    *zr = [
+                        vreinterpretq_u8_u64(vzip1q_u64(a0, b0)),
+                        vreinterpretq_u8_u64(vzip2q_u64(a0, b0)),
+                        vreinterpretq_u8_u64(vzip1q_u64(a1, b1)),
+                        vreinterpretq_u8_u64(vzip2q_u64(a1, b1)),
+                    ];
+                }
+                for high in 0..2 {
+                    let sb = 2 * j + high;
+                    let a: [[uint8x16_t; 4]; 2] = core::array::from_fn(|rp| {
+                        core::array::from_fn(|c| {
+                            if high == 0 {
+                                vandq_u8(z[rp][c], low_mask)
+                            } else {
+                                vshrq_n_u8::<4>(z[rp][c])
+                            }
+                        })
+                    });
+                    let scale = [
+                        vcombine_s32(vdup_n_s32(scale_of(0, sb)), vdup_n_s32(scale_of(1, sb))),
+                        vcombine_s32(vdup_n_s32(scale_of(2, sb)), vdup_n_s32(scale_of(3, sb))),
+                    ];
+                    for tp in 0..PAIRS {
+                        let b = k_pair_b(pair_blocks.add(tp * blocks + blk), 4 * sb);
+                        let bv = [
+                            vld1q_s8(b),
+                            vld1q_s8(b.add(16)),
+                            vld1q_s8(b.add(32)),
+                            vld1q_s8(b.add(48)),
+                        ];
+                        let sums = usmmla4x2(&a[0], &a[1], &bv);
+                        for (rp, sum) in [sums.0, sums.1].into_iter().enumerate() {
+                            acc[rp][tp] = vmlaq_s32(acc[rp][tp], sum, scale[rp]);
+                        }
+                    }
+                }
+            }
+            let d: [f32; 4] = core::array::from_fn(|r| half_to_f32(wb[r].d));
+            let dmin: [f32; 4] = core::array::from_fn(|r| half_to_f32(wb[r].dmin));
+            let rd = [
+                vld1q_f32([d[0], d[0], d[1], d[1]].as_ptr()),
+                vld1q_f32([d[2], d[2], d[3], d[3]].as_ptr()),
+            ];
+            // -dmin, as neg_mul's (-a) * b
+            let rmin = [
+                vld1q_f32([-dmin[0], -dmin[0], -dmin[1], -dmin[1]].as_ptr()),
+                vld1q_f32([-dmin[2], -dmin[2], -dmin[3], -dmin[3]].as_ptr()),
+            ];
+            for tp in 0..PAIRS {
+                let pair = pair_blocks.add(tp * blocks + blk);
+                let scales = k_pair_scales(pair);
+                let bsum32 = [
+                    vpaddq_s16(k_pair_bsums(pair, 0, 0), k_pair_bsums(pair, 0, 1)),
+                    vpaddq_s16(k_pair_bsums(pair, 1, 0), k_pair_bsums(pair, 1, 1)),
+                ];
+                for rp in 0..2 {
+                    let m0 = vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(scales_mins[2 * rp].1)));
+                    let m1 = vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(scales_mins[2 * rp + 1].1)));
+                    let o = [
+                        dot_s16x8(m0, bsum32[0]),
+                        dot_s16x8(m0, bsum32[1]),
+                        dot_s16x8(m1, bsum32[0]),
+                        dot_s16x8(m1, bsum32[1]),
+                    ];
+                    let offsets = vcvtq_f32_s32(vld1q_s32(o.as_ptr()));
+                    let inner = vfmaq_f32(vmulq_f32(rmin[rp], offsets), rd[rp], vcvtq_f32_s32(acc[rp][tp]));
+                    accf[rp][tp] = vaddq_f32(accf[rp][tp], vmulq_f32(scales, inner));
+                }
+            }
+        }
+        store_tile::<PAIRS>(&accf, out, out_stride);
+    }
+}
+
+/// Q4_K rows as stored (Qwen4's experts, used in place from the mapping):
+/// tiles of 4 rows by 8, 4 or 2 tokens; the rows and tokens left over take the
+/// dot-product kernels. Bit-identical to `matmul_q4_k_dotprod`.
+#[target_feature(enable = "dotprod,i8mm")]
+pub unsafe extern "C" fn matmul_q4_k_i8mm(
+    w: *const c_void,
+    rows: usize,
+    cols: usize,
+    x: *const c_void,
+    n: usize,
+    out: *mut f32,
+    out_stride: usize,
+) {
+    let weights = w.cast::<BlockQ4_K>();
+    let blocks = cols / SUPER_BLOCK_SIZE;
+    let pairs = x.cast::<KTokenPairBlock>();
+    // SAFETY: the prepared buffer holds the pairs, then the raw rows.
+    let activations = unsafe { pairs.add((n / 2) * blocks) }.cast::<BlockQ8_K>();
+    let groups = rows / 4;
+    let mut g0 = 0;
+    // SAFETY: the caller's shapes; i8mm per the module's contract.
+    unsafe {
+        while g0 < groups {
+            let g1 = groups.min(g0 + GROUP_BAND);
+            let mut t = 0;
+            while t + 8 <= n {
+                for g in g0..g1 {
+                    q4_k_plain_tile::<4>(
+                        weights.add(4 * g * blocks),
+                        blocks,
+                        pairs.add((t / 2) * blocks),
+                        out.add(t * out_stride + 4 * g),
+                        out_stride,
+                    );
+                }
+                t += 8;
+            }
+            if t + 4 <= n {
+                for g in g0..g1 {
+                    q4_k_plain_tile::<2>(
+                        weights.add(4 * g * blocks),
+                        blocks,
+                        pairs.add((t / 2) * blocks),
+                        out.add(t * out_stride + 4 * g),
+                        out_stride,
+                    );
+                }
+                t += 4;
+            }
+            if t + 2 <= n {
+                for g in g0..g1 {
+                    q4_k_plain_tile::<1>(
+                        weights.add(4 * g * blocks),
+                        blocks,
+                        pairs.add((t / 2) * blocks),
+                        out.add(t * out_stride + 4 * g),
+                        out_stride,
+                    );
+                }
+                t += 2;
+            }
+            if t < n {
+                for g in g0..g1 {
+                    matvec_q4_k_dotprod(
+                        weights.add(4 * g * blocks).cast(),
+                        4,
+                        cols,
+                        activations.add(t * blocks).cast(),
+                        out.add(t * out_stride + 4 * g),
+                    );
+                }
+            }
+            g0 += GROUP_BAND;
+        }
+        if rows % 4 != 0 {
+            let r = 4 * groups;
+            matmul_q4_k_dotprod(
+                weights.add(r * blocks).cast(),
+                rows - r,
+                cols,
+                activations.cast(),
+                n,
+                out.add(r),
+                out_stride,
+            );
+        }
+    }
 }
 
 #[target_feature(enable = "dotprod,i8mm")]

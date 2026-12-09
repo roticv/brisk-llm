@@ -142,6 +142,17 @@ pub fn neon_kernels(format: WeightFormat) -> Vec<(&'static str, KernelSet)> {
             WeightFormat::Q4_K => {
                 add(true, "neon", k(matvec_q4_k_neon, matmul_q4_k_neon));
                 add(dotprod, "dotprod", k(matvec_q4_k_dotprod, matmul_q4_k_dotprod));
+                // Rows in place (not repacked: Qwen4's experts); bit-identical to dotprod.
+                add(
+                    i8mm,
+                    "i8mm",
+                    KernelSet::prepared(
+                        matvec_q4_k_dotprod,
+                        matmul_q4_k_i8mm,
+                        prepare_k_i8mm,
+                        prepared_bytes_k_i8mm,
+                    ),
+                );
             }
             WeightFormat::Q5_K => {
                 add(true, "neon", k(matvec_q5_k_neon, matmul_q5_k_neon));
