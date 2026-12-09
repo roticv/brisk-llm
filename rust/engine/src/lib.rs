@@ -86,18 +86,53 @@ pub(crate) fn cxx_max(a: f32, b: f32) -> f32 {
 
 /// The index of the first largest value, as `std::max_element` finds it
 /// (`<` comparisons: a NaN is never larger, and a NaN first stays first).
+///
+/// That is the first index of the largest non-NaN value when the first value
+/// is not NaN, which is what this computes in `LANES` independent running
+/// maxima (each the first of its lane's largest), merged by value and then
+/// index. A single running maximum is a chain of dependent compare-selects
+/// whose speed over a vocabulary of logits (0.1-0.2 ms a token) depended on
+/// where the loop happened to sit in the binary.
 pub fn argmax(values: &[f32]) -> usize {
-    let Some((&first, rest)) = values.split_first() else {
+    const LANES: usize = 8;
+    let Some(&first) = values.first() else {
         return 0;
     };
-    let (mut best, mut best_value) = (0, first);
-    for (i, &v) in rest.iter().enumerate() {
-        if best_value < v {
-            best = i + 1;
+    if first.is_nan() {
+        return 0;
+    }
+    // Each lane keeps the first index of its largest value; -inf with no index
+    // until a larger value is seen (strictly larger: NaN and -inf never win).
+    let mut lane_value = [f32::NEG_INFINITY; LANES];
+    let mut lane_index = [usize::MAX; LANES];
+    let chunks = values.chunks_exact(LANES);
+    let tail = chunks.remainder();
+    for (c, chunk) in chunks.enumerate() {
+        for j in 0..LANES {
+            let v = chunk[j];
+            if lane_value[j] < v {
+                lane_value[j] = v;
+                lane_index[j] = c * LANES + j;
+            }
+        }
+    }
+    let base = values.len() - tail.len();
+    for (j, &v) in tail.iter().enumerate() {
+        if lane_value[j] < v {
+            lane_value[j] = v;
+            lane_index[j] = base + j;
+        }
+    }
+    let (mut best, mut best_value) = (usize::MAX, f32::NEG_INFINITY);
+    for j in 0..LANES {
+        let (v, i) = (lane_value[j], lane_index[j]);
+        if i != usize::MAX && (best_value < v || (best_value == v && i < best)) {
+            best = i;
             best_value = v;
         }
     }
-    best
+    // No value above -inf: the first (not NaN) is as large as any.
+    if best == usize::MAX { 0 } else { best }
 }
 
 /// A vector of `n` copies of `value`, written element by element as a C++
@@ -163,5 +198,61 @@ impl<T> Shared<T> {
     #[inline(always)]
     pub fn at(self, i: usize) -> *mut T {
         self.0.wrapping_add(i)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::argmax;
+
+    /// The sequential definition (`std::max_element`).
+    fn reference(values: &[f32]) -> usize {
+        let Some((&first, rest)) = values.split_first() else {
+            return 0;
+        };
+        let (mut best, mut best_value) = (0, first);
+        for (i, &v) in rest.iter().enumerate() {
+            if best_value < v {
+                best = i + 1;
+                best_value = v;
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn argmax_as_max_element() {
+        let specials = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            1.0e-40,
+        ];
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in 0..80 {
+            for _ in 0..400 {
+                let values: Vec<f32> = (0..len)
+                    .map(|_| {
+                        let r = next();
+                        if r % 4 == 0 {
+                            specials[(r >> 8) as usize % specials.len()]
+                        } else {
+                            ((r >> 16) % 7) as f32 - 3.0 // small range: many ties
+                        }
+                    })
+                    .collect();
+                assert_eq!(argmax(&values), reference(&values), "{values:?}");
+            }
+        }
     }
 }
