@@ -72,6 +72,42 @@ mod neon {
         }
     }
 
+    /// Four bfloat16 values (any alignment) widened to floats: exact.
+    #[inline(always)]
+    unsafe fn load_bf16x4(p: *const u16) -> float32x4_t {
+        // SAFETY: four values.
+        unsafe { vreinterpretq_f32_u32(vshll_n_u16::<16>(vld1_u16(p))) }
+    }
+
+    /// dot_f32 of a bfloat16 row (widened as it is read, which is exact) and a
+    /// float vector: the same operations in the same order, so the result is
+    /// bit-identical to dot_f32 of the widened row.
+    pub unsafe fn dot_bf16_f32(a: *const u16, b: *const f32, n: usize) -> f32 {
+        // SAFETY: n values of each.
+        unsafe {
+            let (mut acc0, mut acc1, mut acc2, mut acc3) =
+                (vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+            let mut i = 0;
+            while i + 16 <= n {
+                acc0 = vfmaq_f32(acc0, load_bf16x4(a.add(i)), vld1q_f32(b.add(i)));
+                acc1 = vfmaq_f32(acc1, load_bf16x4(a.add(i + 4)), vld1q_f32(b.add(i + 4)));
+                acc2 = vfmaq_f32(acc2, load_bf16x4(a.add(i + 8)), vld1q_f32(b.add(i + 8)));
+                acc3 = vfmaq_f32(acc3, load_bf16x4(a.add(i + 12)), vld1q_f32(b.add(i + 12)));
+                i += 16;
+            }
+            while i + 4 <= n {
+                acc0 = vfmaq_f32(acc0, load_bf16x4(a.add(i)), vld1q_f32(b.add(i)));
+                i += 4;
+            }
+            let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+            while i < n {
+                sum = fmadd(crate::half::bfloat_to_float(a.add(i).read_unaligned()), *b.add(i), sum);
+                i += 1;
+            }
+            sum
+        }
+    }
+
     /// out[i] += scale * x[i]
     pub unsafe fn axpy_f32(scale: f32, x: *const f32, out: *mut f32, n: usize) {
         // SAFETY: n values of each.
@@ -388,6 +424,33 @@ mod portable {
             let mut sum = 0.0f32;
             while i < n {
                 sum += *a.add(i) * *b.add(i);
+                i += 1;
+            }
+            for lane in lanes {
+                sum += lane;
+            }
+            sum
+        }
+    }
+
+    /// dot_f32 of a bfloat16 row, widened as it is read (exact): bit-identical
+    /// to dot_f32 of the widened row.
+    pub unsafe fn dot_bf16_f32(a: *const u16, b: *const f32, n: usize) -> f32 {
+        const LANES: usize = 16;
+        let mut lanes = [0.0f32; LANES];
+        let mut i = 0;
+        let w = |i: usize| crate::half::bfloat_to_float(unsafe { a.add(i).read_unaligned() });
+        // SAFETY: n values of each.
+        unsafe {
+            while i + LANES <= n {
+                for (j, lane) in lanes.iter_mut().enumerate() {
+                    *lane += w(i + j) * *b.add(i + j);
+                }
+                i += LANES;
+            }
+            let mut sum = 0.0f32;
+            while i < n {
+                sum += w(i) * *b.add(i);
                 i += 1;
             }
             for lane in lanes {

@@ -537,3 +537,22 @@ fn q4_k_in_place_i8mm_is_bit_identical_to_dotprod() {
         assert_eq!(bits(&a_batched), bits(&b_batched), "rows {rows} n {n}: matmul");
     }
 }
+
+/// A bfloat16 row dotted as read is the float row's dot product, bit for bit
+/// (widening is exact and the sums are the same), every length's tail included.
+#[test]
+fn bf16_dot_is_the_widened_rows_dot() {
+    let mut rng = Rng(31);
+    for n in [1usize, 3, 4, 15, 16, 17, 255, 256, 260, 8192] {
+        let w: Vec<u16> = (0..n).map(|_| (rng.float().to_bits() >> 16) as u16).collect();
+        let x: Vec<f32> = (0..n).map(|_| rng.float() * 3.0).collect();
+        let widened: Vec<f32> = w.iter().map(|&b| brisk_kernels::half::bfloat_to_float(b)).collect();
+        let (a, b) = unsafe {
+            (
+                brisk_kernels::f32::dot_f32(widened.as_ptr(), x.as_ptr(), n),
+                brisk_kernels::f32::dot_bf16_f32(w.as_ptr(), x.as_ptr(), n),
+            )
+        };
+        assert_eq!(a.to_bits(), b.to_bits(), "n {n}");
+    }
+}

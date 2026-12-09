@@ -116,11 +116,13 @@ unsafe impl Send for Bytes {}
 unsafe impl Sync for Bytes {}
 
 /// A weight matrix stored row by row: `rows` outputs, each over `cols`
-/// inputs. Quantised formats are `bytes`; F32 is `f32`.
+/// inputs. Quantised formats are `bytes`; F32 is `f32`, or `bf16` (bfloat16
+/// values used in place from the file, widened as they are read).
 #[derive(Clone, Copy, Debug)]
 pub struct Matrix {
     pub format: WeightFormat,
     pub f32: Floats,
+    pub bf16: Bytes,
     pub bytes: Bytes,
     pub rows: usize,
     pub cols: usize,
@@ -131,6 +133,7 @@ impl Default for Matrix {
         Matrix {
             format: WeightFormat::F32,
             f32: Floats::EMPTY,
+            bf16: Bytes::EMPTY,
             bytes: Bytes::EMPTY,
             rows: 0,
             cols: 0,
@@ -149,9 +152,18 @@ impl Matrix {
         self.bytes.ptr.wrapping_add(r * self.row_bytes())
     }
 
-    /// Row r of an F32 matrix.
-    pub fn f32_row(&self, r: usize) -> &[f32] {
-        &self.f32.as_slice()[r * self.cols..(r + 1) * self.cols]
+    /// Row r of an F32 matrix (a bfloat16 one's widened).
+    pub fn f32_row(&self, r: usize) -> std::borrow::Cow<'_, [f32]> {
+        if !self.bf16.is_empty() {
+            assert!(r < self.rows && self.bf16.len() >= self.rows * self.cols * 2);
+            let mut row = vec![0.0f32; self.cols];
+            // SAFETY: row r's cols bfloat16 values are within bf16 (checked above).
+            unsafe {
+                brisk_kernels::half::widen_bf16(self.bf16.as_ptr().add(r * self.cols * 2), row.as_mut_ptr(), self.cols)
+            };
+            return std::borrow::Cow::Owned(row);
+        }
+        std::borrow::Cow::Borrowed(&self.f32.as_slice()[r * self.cols..(r + 1) * self.cols])
     }
 }
 
@@ -400,7 +412,7 @@ pub fn embedding_row(m: &Matrix, r: usize, out: &mut [f32]) {
     // holds a row (cols values); r < rows is the caller's.
     unsafe {
         match m.format {
-            WeightFormat::F32 => out[..m.cols].copy_from_slice(m.f32_row(r)),
+            WeightFormat::F32 => out[..m.cols].copy_from_slice(&m.f32_row(r)),
             WeightFormat::Q4_0 => quant::dequantize_q4_0(m.row(r).cast::<BlockQ4_0>(), o, m.cols),
             WeightFormat::Q4_0x4 => {
                 quant::dequantize_q4_0x4_row(group_start(4).cast::<BlockQ4_0x4>(), r % 4, o, m.cols)

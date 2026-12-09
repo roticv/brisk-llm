@@ -216,6 +216,16 @@ pub(crate) unsafe fn multiply_rows(
     // SAFETY: the caller's contract; the matrix's shape was checked at load.
     unsafe {
         if m.format == WeightFormat::F32 {
+            if !m.bf16.is_empty() {
+                // bfloat16 in place: widened as read, the same sums as the float rows
+                let w = m.bf16.as_ptr().cast::<u16>();
+                for r in begin..end {
+                    for t in 0..n {
+                        *out.add(t * m.rows + r) = fk::dot_bf16_f32(w.add(r * m.cols), x.add(t * m.cols), m.cols);
+                    }
+                }
+                return;
+            }
             for r in begin..end {
                 for t in 0..n {
                     *out.add(t * m.rows + r) = fk::dot_f32(m.f32.as_ptr().add(r * m.cols), x.add(t * m.cols), m.cols);

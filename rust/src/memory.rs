@@ -70,7 +70,9 @@ pub fn estimate_memory(file: &Gguf, c: &ModelConfig, repack: bool, max_context: 
         {
             e.repacked += t.data.len();
         }
-        if t.kind == 1 || t.kind == 30 {
+        // F16 tensors and BF16 vectors are widened to float; BF16 matrices are used in place.
+        let bf16_matrix = t.kind == 30 && t.dims.len() == 2 && !t.name.ends_with(b"ple_conv1d.weight");
+        if t.kind == 1 || (t.kind == 30 && !bf16_matrix) {
             e.repacked += t.data.len(); // widened to float
         }
     }

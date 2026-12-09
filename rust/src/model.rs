@@ -153,6 +153,16 @@ impl<'f> Loader<'f> {
             ..Matrix::default()
         };
         let Some(format) = weight_format(info.kind) else {
+            if info.kind == BF16 {
+                // Used in place, widened as the kernels read it (half the bytes of floats).
+                if info.data.len() != total_rows * cols * 2 {
+                    return fail(format!("tensor '{name}' has unexpected data"));
+                }
+                let data = &info.data[row0 * cols * 2..(row0 + rows) * cols * 2];
+                // SAFETY: inside the tensor's bytes, in the mapping the model keeps alive.
+                m.bf16 = unsafe { Bytes::new(data.as_ptr(), data.len()) };
+                return Ok(m);
+            }
             let all = self.load(name, total_rows * cols)?;
             m.f32 = all.sub(row0 * cols, rows * cols);
             return Ok(m);
