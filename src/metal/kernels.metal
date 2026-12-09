@@ -1833,6 +1833,14 @@ kernel void attention_small(device const float* q [[buffer(0)]], device const ha
 
     // Scores: this simdgroup's positions are first + sg, + 4, + 8, ...
     for (uint pos = first + sg; pos < end; pos += 4) {
+        if (qsa_hidden(p, mask, t, visible, pos)) {  // sparse attention: not read (its weight is 0)
+            if (lane == 0) {
+                for (uint g = 0; g < group; ++g) {
+                    sc[g * kSmallChunk + pos - pos0] = -INFINITY;
+                }
+            }
+            continue;
+        }
         float4 k[4];
         for (uint j = 0; j < kD4; ++j) {
             k[j] = has_dim ? float4(*(device const half4*)(keys + pos * p.head_dim + d4 + 128 * j)) : float4(0.0f);
@@ -1844,7 +1852,7 @@ kernel void attention_small(device const float* q [[buffer(0)]], device const ha
             }
             const float s = simd_sum(dotp) * p.scale;
             if (lane == 0) {
-                sc[g * kSmallChunk + pos - pos0] = qsa_hidden(p, mask, t, visible, pos) ? -INFINITY : s;
+                sc[g * kSmallChunk + pos - pos0] = s;
             }
         }
     }
@@ -1878,6 +1886,9 @@ kernel void attention_small(device const float* q [[buffer(0)]], device const ha
         acc[i] = float4(0.0f);
     }
     for (uint pos = first + sg; pos < end; pos += 4) {
+        if (qsa_hidden(p, mask, t, visible, pos)) {
+            continue;  // weight 0: adding 0 * v changes nothing
+        }
         float4 v[4];
         for (uint j = 0; j < kD4; ++j) {
             v[j] = has_dim ? float4(*(device const half4*)(values + pos * p.head_dim + d4 + 128 * j)) : float4(0.0f);
@@ -2417,22 +2428,24 @@ kernel void qsa_pool(device const float* raw [[buffer(0)]], device float* pooled
     pooled[(ulong)b * p.dim + d] = v[d];
 }
 
-// One threadgroup of 256 threads per token of the batch; tokens that see no
-// more than `budget` complete blocks are left alone (their attention is dense).
-kernel void qsa_select(device const float* q [[buffer(0)]], device const float* pooled [[buffer(1)]],
-                       device const float* q_norm [[buffer(2)]], device float* scores [[buffer(3)]],
-                       device uchar* mask [[buffer(4)]], constant QsaParams& p [[buffer(5)]],
-                       uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+// Selection in three dispatches, so a token's blocks are scored by many
+// threadgroups instead of one (a one-token step was ~0.3 ms per layer in the
+// single threadgroup): qsa_qprep normalises and rotates each token's query
+// heads in place (one threadgroup of 256 threads per token), qsa_score scores
+// 64 blocks per threadgroup (one per thread, the same serial dot product), and
+// qsa_select finds the budget-th score and writes the mask row (one
+// threadgroup of 256 threads per token). Tokens that see no more than `budget`
+// complete blocks are left alone (their attention is dense).
+kernel void qsa_qprep(device float* q [[buffer(0)]], device const float* q_norm [[buffer(2)]],
+                      constant QsaParams& p [[buffer(5)]], uint t [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float qn[8 * 256];
     threadgroup float scratch[8];
-    threadgroup uint count_scratch[8];
     const uint position = p.position0 + t;
-    const uint blocks = (position + 1) / p.block;
-    if (blocks <= p.budget) {
+    if ((position + 1) / p.block <= p.budget) {
         return;
     }
-    // The query heads, normalised and rotated.
     for (uint h = 0; h < p.heads; ++h) {
         const float x = tid < p.dim ? q[((ulong)t * p.heads + h) * p.dim + tid] : 0.0f;
         const float ss = group_sum(x * x, scratch, lane, sg);
@@ -2447,25 +2460,75 @@ kernel void qsa_select(device const float* q [[buffer(0)]], device const float* 
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device float* sc = scores + (ulong)t * p.mask_stride;
-    for (uint b = tid; b < blocks; b += 256) {
-        device const float* k = pooled + (ulong)b * p.dim;
-        float s = 0.0f;
+    if (tid < p.dim) {
         for (uint h = 0; h < p.heads; ++h) {
-            float dotp = 0.0f;
-            for (uint i = 0; i < p.dim; ++i) {
-                dotp += qn[h * p.dim + i] * k[i];
-            }
-            s += max(dotp, 0.0f);
+            q[((ulong)t * p.heads + h) * p.dim + tid] = qn[h * p.dim + tid];
         }
-        sc[b] = s * p.scale;  // >= 0, so its bits order as unsigned integers
     }
-    threadgroup_barrier(mem_flags::mem_device);
+}
+
+constant uint kQsaScoreBlocks = 64;  // blocks per qsa_score threadgroup (its threads)
+
+kernel void qsa_score(device const float* q [[buffer(0)]], device const float* pooled [[buffer(1)]],
+                      device float* scores [[buffer(3)]], constant QsaParams& p [[buffer(5)]],
+                      constant uint& chunks [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float qn[8 * 256];
+    const uint t = tg / chunks, b = (tg % chunks) * kQsaScoreBlocks + tid;
+    const uint position = p.position0 + t;
+    const uint blocks = (position + 1) / p.block;
+    if (blocks <= p.budget) {
+        return;
+    }
+    for (uint i = tid; i < p.heads * p.dim; i += kQsaScoreBlocks) {
+        qn[i] = q[(ulong)t * p.heads * p.dim + i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (b >= blocks) {
+        return;
+    }
+    device const float* k = pooled + (ulong)b * p.dim;
+    float s = 0.0f;
+    for (uint h = 0; h < p.heads; ++h) {
+        float dotp = 0.0f;
+        for (uint i = 0; i < p.dim; ++i) {
+            dotp += qn[h * p.dim + i] * k[i];
+        }
+        s += max(dotp, 0.0f);
+    }
+    scores[(ulong)t * p.mask_stride + b] = s * p.scale;  // >= 0, so its bits order as unsigned integers
+}
+
+kernel void qsa_select(device const float* scores [[buffer(3)]], device uchar* mask [[buffer(4)]],
+                       constant QsaParams& p [[buffer(5)]], uint t [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint count_scratch[8];
+    const uint position = p.position0 + t;
+    const uint blocks = (position + 1) / p.block;
+    if (blocks <= p.budget) {
+        return;
+    }
+    device const float* sc = scores + (ulong)t * p.mask_stride;
+    // Up to 4,096 blocks the scores' bits are held in registers (16 a thread) for the 32 counting passes.
+    constexpr uint kHeld = 16;
+    const bool held = blocks <= kHeld * 256;
+    uint bits_of[kHeld];
+    for (uint i = 0; i < kHeld; ++i) {
+        const uint b = tid + 256 * i;
+        bits_of[i] = held && b < blocks ? as_type<uint>(sc[b]) : 0u;
+    }
     // The budget-th largest score's bits, a bit at a time from the top.
     auto count_at_least = [&](uint bits) -> uint {
         uint c = 0;
-        for (uint b = tid; b < blocks; b += 256) {
-            c += as_type<uint>(sc[b]) >= bits ? 1 : 0;
+        if (held) {
+            for (uint i = 0; i < kHeld; ++i) {
+                c += tid + 256 * i < blocks && bits_of[i] >= bits ? 1 : 0;
+            }
+        } else {
+            for (uint b = tid; b < blocks; b += 256) {
+                c += as_type<uint>(sc[b]) >= bits ? 1 : 0;
+            }
         }
         c = simd_sum(c);
         threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -322,6 +322,8 @@ struct Qwen4Kernels {
     ngram_conv: Retained<Pipeline>,
     qsa_store: Retained<Pipeline>,
     qsa_pool: Retained<Pipeline>,
+    qsa_qprep: Retained<Pipeline>,
+    qsa_score: Retained<Pipeline>,
     qsa_select: Retained<Pipeline>,
 }
 
@@ -2164,10 +2166,23 @@ impl Session {
             normed_a,
             n,
         );
-        p.pipeline(&k4.qsa_select);
+        // The queries normalised and rotated in place, the blocks scored by many
+        // threadgroups, then each token's selection.
+        p.pipeline(&k4.qsa_qprep);
+        p.set_b(s.idx_q.as_deref(), 0);
+        p.set(&g.index_q_norm, 2);
+        p.bytes(&qp, 5);
+        p.groups(n, 256);
+        const SCORE_BLOCKS: usize = 64; // kQsaScoreBlocks
+        let chunks = end_block.div_ceil(SCORE_BLOCKS) as u32;
+        p.pipeline(&k4.qsa_score);
         p.set_b(s.idx_q.as_deref(), 0);
         p.set_b(g.index_pooled.as_deref(), 1);
-        p.set(&g.index_q_norm, 2);
+        p.set_b(s.qsa_scores.as_deref(), 3);
+        p.bytes(&qp, 5);
+        p.bytes(&chunks, 6);
+        p.groups(n * chunks as usize, SCORE_BLOCKS);
+        p.pipeline(&k4.qsa_select);
         p.set_b(s.qsa_scores.as_deref(), 3);
         p.set_b(s.qsa_mask.as_deref(), 4);
         p.bytes(&qp, 5);
@@ -2385,6 +2400,7 @@ impl Session {
             p.bytes(&ap, 4);
             p.set_b(s.qsa_mask.as_deref().or(s.partial.as_deref()), 5);
             p.groups(n * kv_head_count * head_blocks * splits as usize, 128);
+            p.checkpoint("attention_small");
         } else {
             // Token chunks of at most ATTENTION_GROUPS threadgroups, each reusing the scores buffer.
             let per_block = kv_head_count * head_blocks;
@@ -2420,7 +2436,7 @@ impl Session {
             p.set_b(s.attended_h.as_deref(), 3);
             p.groups((n * c.head_count as usize).div_ceil(4), 128);
         }
-        p.checkpoint("attention");
+        p.checkpoint("attention_out");
 
         if bitnet {
             self.norm(p, s.attended.as_deref().unwrap(), &g.attn_sub_norm, attended_a, n, qdim);
@@ -3645,6 +3661,8 @@ fn compile(device: &Device, mc: &ModelConfig) -> Result<(Retained<Library>, Kern
             ngram_gate: pipeline("ngram_gate")?,
             qsa_store: pipeline("qsa_store")?,
             qsa_pool: pipeline("qsa_pool")?,
+            qsa_qprep: pipeline("qsa_qprep")?,
+            qsa_score: pipeline("qsa_score")?,
             qsa_select: pipeline("qsa_select")?,
             ngram_conv: pipeline("ngram_conv")?,
         })
