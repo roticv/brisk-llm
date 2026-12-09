@@ -43,11 +43,15 @@ mod neon_common;
 mod neon_dotprod;
 #[cfg(target_arch = "aarch64")]
 mod neon_i8mm;
+#[cfg(target_arch = "aarch64")]
+mod neon_nvfp4;
 
 /// Weights per block for Q4_0, Q4_1, Q5_0 and Q8_0.
 pub const BLOCK_SIZE: usize = 32;
 /// Weights per block for the K-quants and the ternary formats.
 pub const SUPER_BLOCK_SIZE: usize = 256;
+/// Weights per block for NVFP4 (four sub-blocks of 16, each with its own scale).
+pub const NVFP4_BLOCK_SIZE: usize = 64;
 
 /// Storage formats of weight matrices the engine can multiply by, numbered as
 /// the C++ `brisk::WeightFormat` was. The `x4`/`x16` formats are repacked at
@@ -71,11 +75,12 @@ pub enum WeightFormat {
     TQ2_0x16 = 12,
     Q4_Kx4 = 13,
     Q6_Kx4 = 14,
+    NVFP4 = 15,
 }
 
 impl WeightFormat {
     /// Every format, in the order of their numbers.
-    pub const ALL: [WeightFormat; 15] = [
+    pub const ALL: [WeightFormat; 16] = [
         WeightFormat::F32,
         WeightFormat::Q4_0,
         WeightFormat::Q4_1,
@@ -91,6 +96,7 @@ impl WeightFormat {
         WeightFormat::TQ2_0x16,
         WeightFormat::Q4_Kx4,
         WeightFormat::Q6_Kx4,
+        WeightFormat::NVFP4,
     ];
 
     /// Weights per block.
@@ -111,6 +117,7 @@ impl WeightFormat {
             | WeightFormat::TQ2_0x16
             | WeightFormat::Q4_Kx4
             | WeightFormat::Q6_Kx4 => SUPER_BLOCK_SIZE,
+            WeightFormat::NVFP4 => NVFP4_BLOCK_SIZE,
         }
     }
 
@@ -133,6 +140,17 @@ impl WeightFormat {
             WeightFormat::TQ2_0x16 => size_of::<BlockTQ2_0x16>() / 16,
             WeightFormat::Q4_Kx4 => size_of::<BlockQ4_Kx4>() / 4,
             WeightFormat::Q6_Kx4 => size_of::<BlockQ6_Kx4>() / 4,
+            WeightFormat::NVFP4 => size_of::<BlockNVFP4>(),
+        }
+    }
+
+    /// Quantised activation blocks per row of `cols` inputs: Q8_K blocks of
+    /// 256 or Q8_0 blocks of 32 (two per NVFP4 block).
+    pub fn activation_blocks(self, cols: usize) -> usize {
+        cols / if self.takes_q8_k() {
+            SUPER_BLOCK_SIZE
+        } else {
+            BLOCK_SIZE
         }
     }
 
@@ -324,6 +342,20 @@ pub struct BlockQ6_Kx4 {
     pub d: [u16; 4],
 }
 
+/// 64 weights in four sub-blocks of 16 (NVFP4, as ggml stores it): each
+/// sub-block s has an unsigned E4M3 scale d[s] and its 16 E2M1 values in
+/// qs[8s..8s+8], the low nibbles holding elements 0-7 and the high nibbles
+/// elements 8-15. weight = e2m1(q) * ue4m3(d[s]); the kernels use E2M1
+/// doubled (the integers in `quant::E2M1_DOUBLED`) and half the scale
+/// (`quant::ue4m3_half`), as ggml does. Multiplies Q8_0 activations, two
+/// activation blocks per weight block.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BlockNVFP4 {
+    pub d: [u8; 4],
+    pub qs: [u8; NVFP4_BLOCK_SIZE / 2],
+}
+
 /// Activations for the K-quants: 256 signed 8-bit values with a float scale,
 /// plus the sum of each group of 16, which the kernels need for the offsets.
 #[repr(C)]
@@ -351,6 +383,7 @@ const _: () = {
     assert!(size_of::<BlockQ4_Kx4>() == 576 && align_of::<BlockQ4_Kx4>() == 2);
     assert!(size_of::<BlockQ6_Kx4>() == 840 && align_of::<BlockQ6_Kx4>() == 2);
     assert!(size_of::<BlockQ8_K>() == 292 && align_of::<BlockQ8_K>() == 4);
+    assert!(size_of::<BlockNVFP4>() == 36 && align_of::<BlockNVFP4>() == 1);
 };
 
 /// `a * b + c` as the C++ computed it. On AArch64 clang contracts a multiply

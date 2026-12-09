@@ -3,9 +3,9 @@
 
 use crate::half::{float_to_half, half_to_float};
 use crate::{
-    BLOCK_SIZE, BlockQ4_0, BlockQ4_0x4, BlockQ4_1, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ5_K,
-    BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockQ8_K, BlockTQ2_0, BlockTQ2_0x4, BlockTQ2_0x16, SUPER_BLOCK_SIZE, fmadd,
-    neg_mul,
+    BLOCK_SIZE, BlockNVFP4, BlockQ4_0, BlockQ4_0x4, BlockQ4_1, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4,
+    BlockQ5_K, BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockQ8_K, BlockTQ2_0, BlockTQ2_0x4, BlockTQ2_0x16, NVFP4_BLOCK_SIZE,
+    SUPER_BLOCK_SIZE, fmadd, neg_mul,
 };
 
 #[cfg(target_arch = "aarch64")]
@@ -1091,4 +1091,94 @@ pub unsafe fn dot_q6_kx4_q8_k(w: *const BlockQ6_Kx4, x: *const BlockQ8_K, blocks
         // SAFETY: four outputs.
         unsafe { *out.add(r) = sum };
     }
+}
+
+// ---- NVFP4 ------------------------------------------------------------------
+
+/// The E2M1 values doubled (ggml's `kvalues_mxfp4`), by 4-bit code: the
+/// magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6 times two, then the same negated.
+pub const E2M1_DOUBLED: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// The bits of half the value of an unsigned E4M3 scale, as ggml decodes it
+/// (`ggml_ue4m3_to_fp32`): 4 exponent bits (bias 7) and 3 mantissa bits, the
+/// top bit ignored, subnormal below exponent 1, and the bytes 0 and 0x7F
+/// (zero and NaN) zero. Every value is a small integer times a power of two,
+/// exact in a float.
+const fn ue4m3_half_bits(x: u8) -> u32 {
+    if x == 0 || x == 0x7F {
+        return 0;
+    }
+    let exp = ((x >> 3) & 0xF) as i32;
+    let man = (x & 7) as u32;
+    // half the value: man * 2^-10 (subnormal) or (8 + man) * 2^(exp - 11)
+    let (m, e) = if exp == 0 { (man, -10) } else { (8 + man, exp - 11) };
+    if m == 0 {
+        return 0;
+    }
+    let top = 31 - m.leading_zeros(); // m = 2^top * 1.f
+    let fraction = (m << (23 - top)) & 0x7F_FFFF;
+    (((e + top as i32 + 127) as u32) << 23) | fraction
+}
+
+const fn ue4m3_half_table() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = ue4m3_half_bits(i as u8);
+        i += 1;
+    }
+    t
+}
+
+/// `ue4m3_half` for every byte, as float bits.
+pub static UE4M3_HALF_BITS: [u32; 256] = ue4m3_half_table();
+
+/// Half the value of an unsigned E4M3 scale (it multiplies doubled E2M1
+/// values): ggml's `ggml_ue4m3_to_fp32`.
+#[inline(always)]
+pub fn ue4m3_half(x: u8) -> f32 {
+    f32::from_bits(UE4M3_HALF_BITS[x as usize])
+}
+
+pub unsafe fn dequantize_nvfp4(blocks: *const BlockNVFP4, out: *mut f32, count: usize) {
+    for b in 0..count / NVFP4_BLOCK_SIZE {
+        // SAFETY: block b and its 64 outputs.
+        unsafe {
+            let blk = &*blocks.add(b);
+            for s in 0..4 {
+                let d = ue4m3_half(blk.d[s]);
+                let y = out.add(b * NVFP4_BLOCK_SIZE + 16 * s);
+                for j in 0..8 {
+                    let q = blk.qs[8 * s + j];
+                    *y.add(j) = E2M1_DOUBLED[(q & 0x0F) as usize] as f32 * d;
+                    *y.add(j + 8) = E2M1_DOUBLED[(q >> 4) as usize] as f32 * d;
+                }
+            }
+        }
+    }
+}
+
+/// One NVFP4 row of `blocks` blocks against Q8_0 activations (2 * blocks
+/// blocks). Sub-block s's integer sum is scaled by its weight scale times
+/// its activation block's and accumulated in its own lane, the lanes summed
+/// pairwise at the end: what the NEON kernels and ggml's compute.
+pub unsafe fn dot_nvfp4_q8_0(w: *const BlockNVFP4, x: *const BlockQ8_0, blocks: usize) -> f32 {
+    let mut lanes = [0.0f32; 4];
+    for b in 0..blocks {
+        // SAFETY: `blocks` weight blocks, twice as many activation blocks.
+        let (w, x0, x1) = unsafe { (&*w.add(b), &*x.add(2 * b), &*x.add(2 * b + 1)) };
+        for s in 0..4 {
+            let xb = if s < 2 { x0 } else { x1 };
+            let off = (s % 2) * 16;
+            let mut acc = 0i32;
+            for j in 0..8 {
+                let q = w.qs[8 * s + j];
+                acc += E2M1_DOUBLED[(q & 0x0F) as usize] as i32 * xb.qs[off + j] as i32;
+                acc += E2M1_DOUBLED[(q >> 4) as usize] as i32 * xb.qs[off + 8 + j] as i32;
+            }
+            let scale = ue4m3_half(w.d[s]) * half_to_float(xb.d);
+            lanes[s] = fmadd(acc as f32, scale, lanes[s]);
+        }
+    }
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
 }

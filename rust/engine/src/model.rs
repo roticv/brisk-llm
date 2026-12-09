@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use brisk_kernels::quant;
 use brisk_kernels::{
-    BlockQ4_0, BlockQ4_0x4, BlockQ4_1, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ5_K, BlockQ6_K,
-    BlockQ6_Kx4, BlockQ8_0, BlockTQ2_0, BlockTQ2_0x4, BlockTQ2_0x16, WeightFormat,
+    BlockNVFP4, BlockQ4_0, BlockQ4_0x4, BlockQ4_1, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ5_K,
+    BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockTQ2_0, BlockTQ2_0x4, BlockTQ2_0x16, WeightFormat,
 };
 
 use crate::config::ModelConfig;
@@ -439,6 +439,7 @@ pub fn embedding_row(m: &Matrix, r: usize, out: &mut [f32]) {
             WeightFormat::Q6_Kx4 => {
                 quant::dequantize_q6_kx4_row(group_start(4).cast::<BlockQ6_Kx4>(), r % 4, o, m.cols)
             }
+            WeightFormat::NVFP4 => quant::dequantize_nvfp4(m.row(r).cast::<BlockNVFP4>(), o, m.cols),
         }
     }
 }

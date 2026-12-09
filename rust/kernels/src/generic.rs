@@ -8,9 +8,9 @@ use std::ffi::c_void;
 use crate::dispatch::KernelSet;
 use crate::quant::*;
 use crate::{
-    BLOCK_SIZE, BlockQ4_0, BlockQ4_0x4, BlockQ4_1, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4, BlockQ5_K,
-    BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockQ8_K, BlockTQ2_0, BlockTQ2_0x4, BlockTQ2_0x16, SUPER_BLOCK_SIZE,
-    WeightFormat,
+    BLOCK_SIZE, BlockNVFP4, BlockQ4_0, BlockQ4_0x4, BlockQ4_1, BlockQ4_K, BlockQ4_Kx4, BlockQ5_0, BlockQ5_0x4,
+    BlockQ5_K, BlockQ6_K, BlockQ6_Kx4, BlockQ8_0, BlockQ8_K, BlockTQ2_0, BlockTQ2_0x4, BlockTQ2_0x16, NVFP4_BLOCK_SIZE,
+    SUPER_BLOCK_SIZE, WeightFormat,
 };
 
 /// A row-at-a-time format: its scalar dot product.
@@ -18,6 +18,8 @@ trait RowDot {
     type W;
     type X;
     const ELEMENTS: usize;
+    /// Elements per activation block (two Q8_0 blocks per NVFP4 block).
+    const X_ELEMENTS: usize = Self::ELEMENTS;
     unsafe fn dot(w: *const Self::W, x: *const Self::X, blocks: usize) -> f32;
 }
 
@@ -71,6 +73,18 @@ row_dot!(Q4K, BlockQ4_K, BlockQ8_K, SUPER_BLOCK_SIZE, dot_q4_k_q8_k);
 row_dot!(Q5K, BlockQ5_K, BlockQ8_K, SUPER_BLOCK_SIZE, dot_q5_k_q8_k);
 row_dot!(Q6K, BlockQ6_K, BlockQ8_K, SUPER_BLOCK_SIZE, dot_q6_k_q8_k);
 row_dot!(TQ2_0, BlockTQ2_0, BlockQ8_K, SUPER_BLOCK_SIZE, dot_tq2_0_q8_k);
+struct NVFP4;
+impl RowDot for NVFP4 {
+    type W = BlockNVFP4;
+    type X = BlockQ8_0;
+    const ELEMENTS: usize = NVFP4_BLOCK_SIZE;
+    const X_ELEMENTS: usize = BLOCK_SIZE;
+    #[inline(always)]
+    unsafe fn dot(w: *const BlockNVFP4, x: *const BlockQ8_0, blocks: usize) -> f32 {
+        // SAFETY: the caller's shapes.
+        unsafe { dot_nvfp4_q8_0(w, x, blocks) }
+    }
+}
 group_dot!(Q4_0x4, BlockQ4_0x4, BlockQ8_0, BLOCK_SIZE, 4, dot_q4_0x4_q8_0);
 group_dot!(Q5_0x4, BlockQ5_0x4, BlockQ8_0, BLOCK_SIZE, 4, dot_q5_0x4_q8_0);
 group_dot!(TQ2_0x4, BlockTQ2_0x4, BlockQ8_K, SUPER_BLOCK_SIZE, 4, dot_tq2_0x4_q8_k);
@@ -111,10 +125,11 @@ unsafe extern "C" fn matmul_rows<D: RowDot>(
 ) {
     let (w, x) = (w.cast::<D::W>(), x.cast::<D::X>());
     let blocks = cols / D::ELEMENTS;
+    let x_stride = cols / D::X_ELEMENTS;
     for r in 0..rows {
         for t in 0..n {
             // SAFETY: the caller's shapes.
-            unsafe { *out.add(t * out_stride + r) = D::dot(w.add(r * blocks), x.add(t * blocks), blocks) };
+            unsafe { *out.add(t * out_stride + r) = D::dot(w.add(r * blocks), x.add(t * x_stride), blocks) };
         }
     }
 }
@@ -185,6 +200,7 @@ pub fn kernels(format: WeightFormat) -> Option<KernelSet> {
         WeightFormat::Q5_K => rows::<Q5K>(),
         WeightFormat::Q6_K => rows::<Q6K>(),
         WeightFormat::TQ2_0 => rows::<TQ2_0>(),
+        WeightFormat::NVFP4 => rows::<NVFP4>(),
         WeightFormat::F32 => return None,
     })
 }

@@ -66,9 +66,13 @@ fn weights(f: WeightFormat, rows: usize, rng: &mut Rng) -> Vec<u8> {
         WeightFormat::Q4_1 | WeightFormat::Q4_K | WeightFormat::Q5_K => &[0, 2],
         WeightFormat::Q6_K => &[208],
         WeightFormat::TQ2_0 => &[64],
+        WeightFormat::NVFP4 => &[],
         _ => unreachable!(),
     };
     for block in w.chunks_exact_mut(size) {
+        if source == WeightFormat::NVFP4 {
+            nvfp4_scales(block, || rng.byte());
+        }
         if source == WeightFormat::TQ2_0 {
             for b in &mut block[..64] {
                 let codes = [*b & 3, (*b >> 2) & 3, (*b >> 4) & 3, (*b >> 6) & 3].map(|c| c % 3);
@@ -98,9 +102,24 @@ fn weights(f: WeightFormat, rows: usize, rng: &mut Rng) -> Vec<u8> {
     out
 }
 
+/// Sane NVFP4 sub-block scales (UE4M3 exponents 4-11: 2^-4 .. 2^3 after
+/// halving), with the special bytes now and then: 0 and 0x7F decode as zero,
+/// and 0xFF (the sign bit set on 0x7F) as 240, as ggml decodes them.
+fn nvfp4_scales(block: &mut [u8], mut byte: impl FnMut() -> u8) {
+    for d in &mut block[..4] {
+        let r = byte();
+        *d = match r % 64 {
+            0 => 0,
+            1 => 0x7F,
+            2 => 0x80 | (0x20 + byte() % 0x40), // the sign bit is ignored
+            _ => 0x20 + byte() % 0x40,
+        };
+    }
+}
+
 /// `n` rows of `COLS` floats quantised as `f`'s kernels take them.
 fn quantize_activations(f: WeightFormat, xf: &[f32], n: usize) -> Vec<u8> {
-    let blocks = COLS / f.block_elements();
+    let blocks = f.activation_blocks(COLS);
     if f.takes_q8_k() {
         let mut q = vec![0u8; n * blocks * std::mem::size_of::<BlockQ8_K>()];
         for t in 0..n {
@@ -120,7 +139,7 @@ fn quantize_activations(f: WeightFormat, xf: &[f32], n: usize) -> Vec<u8> {
 
 /// Runs a set's matvec on every token and its matmul on all of them.
 fn run(set: &KernelSet, f: WeightFormat, w: &[u8], rows: usize, x: &[u8], n: usize) -> (Vec<f32>, Vec<f32>) {
-    let blocks = COLS / f.block_elements();
+    let blocks = f.activation_blocks(COLS);
     let act = if f.takes_q8_k() {
         std::mem::size_of::<BlockQ8_K>()
     } else {
@@ -244,6 +263,50 @@ fn quantize_q8_0_rounds_as_llama_cpp() {
     assert_eq!((q.qs[0], q.qs[16], q.qs[31]), (-127, 0, 119)); // 7.5 / (8/127) = 119.06
 }
 
+/// ggml's `ggml_ue4m3_to_fp32` (ldexpf of the mantissa, then halved) against
+/// the table, for every byte; and a block's layout: sub-block s's low nibbles
+/// are its elements 0-7, the high ones 8-15.
+#[test]
+fn nvfp4_decodes_as_ggml() {
+    for x in 0..=255u8 {
+        let expected = if x == 0 || x == 0x7F {
+            0.0f32
+        } else {
+            let exp = ((x >> 3) & 0xF) as i32;
+            let man = (x & 7) as f32;
+            let raw = if exp == 0 {
+                man * 2f32.powi(-9)
+            } else {
+                (1.0 + man / 8.0) * 2f32.powi(exp - 7)
+            };
+            raw * 0.5
+        };
+        assert_eq!(ue4m3_half(x).to_bits(), expected.to_bits(), "byte {x:#x}");
+    }
+    assert_eq!(ue4m3_half(0x38), 0.5); // 1.0, halved
+    assert_eq!(ue4m3_half(0xFF), 240.0); // 0x7F with the sign bit: 480, halved
+
+    let mut block = BlockNVFP4 {
+        d: [0x38, 0x40, 0x30, 0x7F],
+        qs: [0; 32],
+    };
+    for (i, q) in block.qs.iter_mut().enumerate() {
+        *q = (i % 16) as u8 | (((i + 3) % 16) as u8) << 4;
+    }
+    let mut out = [0.0f32; 64];
+    unsafe { dequantize_nvfp4(&block, out.as_mut_ptr(), 64) };
+    for s in 0..4 {
+        let d = ue4m3_half(block.d[s]);
+        for j in 0..8 {
+            let q = block.qs[8 * s + j];
+            assert_eq!(out[16 * s + j], E2M1_DOUBLED[(q & 15) as usize] as f32 * d);
+            assert_eq!(out[16 * s + 8 + j], E2M1_DOUBLED[(q >> 4) as usize] as f32 * d);
+        }
+    }
+    assert_eq!(out[1], 0.5); // code 1: E2M1 0.5 (doubled 1) times scale 1.0 (halved 0.5)
+    assert!(out[48..].iter().all(|&v| v == 0.0)); // the NaN scale decodes as zero
+}
+
 #[test]
 fn iq4_nl_indexes_the_table() {
     let mut block = BlockQ4_0 { d: 0x4000, qs: [0; 16] }; // d = 2
@@ -286,6 +349,7 @@ fn dequantize_row(f: WeightFormat, w: &[u8], r: usize, out: &mut [f32]) {
             WeightFormat::Q6_Kx4 => dequantize_q6_kx4_row(p.cast(), i, o, COLS),
             WeightFormat::Q4_0x4 => dequantize_q4_0x4_row(p.cast(), i, o, COLS),
             WeightFormat::Q5_0x4 => dequantize_q5_0x4_row(p.cast(), i, o, COLS),
+            WeightFormat::NVFP4 => dequantize_nvfp4(p.cast(), o, COLS),
             WeightFormat::F32 => unreachable!(),
         }
     }
@@ -363,12 +427,21 @@ fn every_kernel_set_matches_a_float_reference() {
         WeightFormat::Q5_K,
         WeightFormat::Q6_K,
         WeightFormat::TQ2_0,
+        WeightFormat::NVFP4,
     ] {
         let rows = 37;
         let size = f.block_bytes();
         let mut w: Vec<u8> = (0..rows * (COLS / f.block_elements()) * size)
             .map(|_| rng.byte())
             .collect();
+        if f == WeightFormat::NVFP4 {
+            let mut bytes = Rng(11);
+            for block in w.chunks_exact_mut(size) {
+                nvfp4_scales(block, || bytes.byte());
+            }
+            check_format(f, rows, &w, &x);
+            continue;
+        }
         // Keep the scales small and sane: overwrite each block's half-precision fields.
         let halves: &[usize] = match f {
             WeightFormat::Q4_0 | WeightFormat::Q5_0 | WeightFormat::Q8_0 => &[0],
@@ -554,5 +627,31 @@ fn bf16_dot_is_the_widened_rows_dot() {
             )
         };
         assert_eq!(a.to_bits(), b.to_bits(), "n {n}");
+    }
+}
+
+/// Every NVFP4 kernel (single-row and batched, every token count up to 9 and
+/// an odd row count, so the tiles' leftovers run) computes exactly the
+/// generic kernel's values: the same integer sums, scaled and accumulated per
+/// sub-block lane in the same order.
+#[test]
+fn nvfp4_kernels_are_bit_identical() {
+    let f = WeightFormat::NVFP4;
+    let mut rng = Rng(5);
+    let rows = 37;
+    let w = weights(f, rows, &mut rng);
+    for n in 1..=9 {
+        let xf: Vec<f32> = (0..n * COLS).map(|_| rng.float() * 3.0).collect();
+        let x = quantize_activations(f, &xf, n);
+        let (reference, batched) = run(&dispatch::generic_kernels(f).unwrap(), f, &w, rows, &x, n);
+        assert_eq!(reference, batched);
+        let mut sets = dispatch::neon_kernels(f);
+        sets.push(("best", dispatch::kernels_for(f).unwrap()));
+        for (name, set) in sets {
+            let (single, batched) = run(&set, f, &w, rows, &x, n);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&single), bits(&reference), "{name} matvec, {n} tokens");
+            assert_eq!(bits(&batched), bits(&reference), "{name} matmul, {n} tokens");
+        }
     }
 }

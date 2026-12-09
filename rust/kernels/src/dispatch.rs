@@ -238,6 +238,12 @@ pub fn neon_kernels(format: WeightFormat) -> Vec<(&'static str, KernelSet)> {
                 add(dotprod, "dotprod", k(matvec_q5_0_dotprod, matmul_q5_0_dotprod));
                 add(i8mm, "i8mm", k(matvec_q5_0_dotprod, matmul_q5_0_i8mm));
             }
+            WeightFormat::NVFP4 => {
+                use crate::neon_nvfp4::*;
+                add(true, "neon", k(matvec_nvfp4_neon, matmul_nvfp4_neon));
+                add(dotprod, "dotprod", k(matvec_nvfp4_dotprod, matmul_nvfp4_dotprod));
+                add(i8mm, "i8mm", k(matvec_nvfp4_dotprod, matmul_nvfp4_dotprod));
+            }
             WeightFormat::Q8_0 => {
                 add(true, "neon", k(matvec_q8_0_neon, matmul_q8_0_neon));
                 add(dotprod, "dotprod", k(matvec_q8_0_dotprod, matmul_q8_0_dotprod));
