@@ -82,6 +82,19 @@ brisk `a74877c` (before) and the working tree after it (after) against llama.cpp
 
 Reading: the CPU's prompt processing gained 19-24% from an i8mm kernel for the experts' Q4_K rows as stored (bit-identical to the dot-product kernel it replaces): 15% behind llama.cpp at 4 threads (was 26-38%), 22% ahead at 10; its generation 8-9% from reading the BF16 mixers as BF16 instead of a widened float copy (also bit-identical; 0.35 GB less memory). On the GPU, generation at depth gained 7% from scoring the sparse-attention blocks in many threadgroups and skipping the hidden positions' keys and values (bit-identical); the prediction head 3-6% from scoring only the first 131,072 token ids while the generated text stays among them, and from taking the first token from the prompt's logits. One-token generation and the prompt did not move: llama.cpp leads by 5% and 9%. The CPU generation numbers are taken without llama.cpp runs in between: its CPU path copies the experts into 18 GB of repacked memory, which evicts brisk's mapped experts, and a brisk run right after one measured 8.3 tokens/s, paging them back from disk. llama.cpp's own CPU figures varied by 20-40% with the machine's temperature (83 at 4 threads in a cool morning run with op offload, 58-62 later).
 
+### Inkling 2 Mini NVFP4 on the M4's CPU (2026-12-09)
+
+brisk (working tree after `271849e`) against llama.cpp `230c2d5d` (llama-bench `-ngl 0 -nopo 1`, so its prompt stays on the CPU), alternating in each round, medians of 3, 20 s pauses, `caffeinate -dims`, plugged in. brisk's prompt is `bench/prompt512.txt` (532 tokens), its generation 128 tokens from "Once"; llama-bench pp512 / tg128. The file is ggml-org's `Inkling-2-Mini-NVFP4.gguf` (17.6 GB: NVFP4 experts in layers 0-19, Q8_0 elsewhere); layers 6-17 run three times per token. brisk has no GPU path for this model yet.
+
+| Engine | Threads | Prompt (512) | Generation (128) |
+|---|---:|---:|---:|
+| brisk CPU | 4 | 36.8 (35.8-38.1) | 14.5 (14.4-14.5) |
+| llama.cpp CPU | 4 | 25.4 (25.0-25.4) | 12.9 (12.8-13.2) |
+| brisk CPU | 10 | 60.9 (60.8-61.6) | 19.3 (19.2-19.4) |
+| llama.cpp CPU | 10 | 40.8 (40.5-41.1) | 12.4 (12.2-12.6) |
+
+Reading: brisk's prompt processing is 45-49% ahead and its generation 12% ahead at 4 threads, 56% at 10 (llama.cpp gains nothing from the efficiency cores). The prompt's time is the matrix multiplies (about 85%): the NVFP4 experts through a dot-product tile that unpacks a block once for 4 tokens (a 2x2 `smmla` tile measured at half its speed, 17.9 against 35.7 tokens/s, so the i8mm set uses the dot-product kernels) and the Q8_0 projections through the existing i8mm tiles. Generation reads about 3.8 GB a token (the loop re-reads the core's weights each pass: 1.1 GB of Q8_0 projections, 1.6 GB of NVFP4 and 0.3 GB of Q8_0 experts, 0.2 GB of float loop controllers, the 0.49 GB output), so 14.5 tokens/s is about 55 GB/s. On repetitive text `--draft lookup` (3 guesses a round) takes generation from 19 to 28 tokens/s at 10 threads with the same output. Perplexity: 3.8869 on `tests/perplexity_text.txt` (llama.cpp 3.8929), 2,464 tokens in 64 s at 10 threads.
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |
