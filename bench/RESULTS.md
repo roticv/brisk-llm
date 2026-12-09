@@ -84,7 +84,7 @@ Reading: the CPU's prompt processing gained 19-24% from an i8mm kernel for the e
 
 ### Inkling 2 Mini NVFP4 on the M4's CPU (2026-12-09)
 
-brisk (working tree after `271849e`) against llama.cpp `230c2d5d` (llama-bench `-ngl 0 -nopo 1`, so its prompt stays on the CPU), alternating in each round, medians of 3, 20 s pauses, `caffeinate -dims`, plugged in. brisk's prompt is `bench/prompt512.txt` (532 tokens), its generation 128 tokens from "Once"; llama-bench pp512 / tg128. The file is ggml-org's `Inkling-2-Mini-NVFP4.gguf` (17.6 GB: NVFP4 experts in layers 0-19, Q8_0 elsewhere); layers 6-17 run three times per token. brisk has no GPU path for this model yet.
+brisk (working tree after `271849e`) against llama.cpp `230c2d5d` (llama-bench `-ngl 0 -nopo 1`, so its prompt stays on the CPU), alternating in each round, medians of 3, 20 s pauses, `caffeinate -dims`, plugged in. brisk's prompt is `bench/prompt512.txt` (532 tokens), its generation 128 tokens from "Once"; llama-bench pp512 / tg128. The file is ggml-org's `Inkling-2-Mini-NVFP4.gguf` (17.6 GB: NVFP4 experts in layers 0-19, Q8_0 elsewhere); layers 6-17 run three times per token. (The GPU section below came later.)
 
 | Engine | Threads | Prompt (512) | Generation (128) |
 |---|---:|---:|---:|
@@ -94,6 +94,19 @@ brisk (working tree after `271849e`) against llama.cpp `230c2d5d` (llama-bench `
 | llama.cpp CPU | 10 | 40.8 (40.5-41.1) | 12.4 (12.2-12.6) |
 
 Reading: brisk's prompt processing is 45-49% ahead and its generation 12% ahead at 4 threads, 56% at 10 (llama.cpp gains nothing from the efficiency cores). The prompt's time is the matrix multiplies (about 85%): the NVFP4 experts through a dot-product tile that unpacks a block once for 4 tokens (a 2x2 `smmla` tile measured at half its speed, 17.9 against 35.7 tokens/s, so the i8mm set uses the dot-product kernels) and the Q8_0 projections through the existing i8mm tiles. Generation reads about 3.8 GB a token (the loop re-reads the core's weights each pass: 1.1 GB of Q8_0 projections, 1.6 GB of NVFP4 and 0.3 GB of Q8_0 experts, 0.2 GB of float loop controllers, the 0.49 GB output), so 14.5 tokens/s is about 55 GB/s. On repetitive text `--draft lookup` (3 guesses a round) takes generation from 19 to 28 tokens/s at 10 threads with the same output. Perplexity: 3.8869 on `tests/perplexity_text.txt` (llama.cpp 3.8929), 2,464 tokens in 64 s at 10 threads.
+
+### Inkling 2 Mini NVFP4 on the M4's GPU (2026-12-09)
+
+brisk (working tree after `1025f3c`) against llama.cpp `230c2d5d` Metal (llama-bench `-ngl 99`), alternating in each round, medians of 3, 20 s pauses, `caffeinate -dims`, plugged in. brisk's prompt is `bench/prompt512.txt` (532 tokens), its generation 128 tokens from "Once"; at depth, a 4,028-token prompt (`tests/perplexity_text.txt`, `bench/prompt512.txt` and the start of the first again) then 128 tokens, against llama-bench `-d 4096 -n 128`.
+
+| | brisk GPU | llama.cpp Metal |
+|---|---:|---:|
+| Prompt, 532 / 512 tokens | 160.8 (160.0-161.0) | 146.5 (146.3-146.6) |
+| Generation, 128 tokens | 18.3 (17.2-18.4) | 16.4 (16.38-16.42) |
+| Prompt, 4,028 tokens | 155.8 (155.0-157.0) | |
+| Generation at depth 4,028 / 4,096, 128 tokens | 17.2 (17.2-17.2) | 9.04 (9.04-9.06) |
+
+Reading: brisk leads by 10% on the prompt, 12% on generation and 1.9x at depth (its attention reads only the positions a token sees: the 1,024-position window on 40 of the 48 layer evaluations, a lane per position with the relative-position bias computed in place). A generated token is 53.6 ms of GPU time: the experts about 22 ms (1.85 GB, about 82 GB/s, through an NVFP4 gemv after ggml's `kernel_mul_mv_nvfp4_f32`), the loop controllers 1.9 ms (all of a layer's Q, K and V controllers in three dispatches; they were 5.8 ms as five dispatches each), the attention about 1 ms, the rest the Q8_0 projections and output (1.9 GB) and the serial chain of small dispatches of 48 layer evaluations (about 25 each). The prompt's time is mostly the grouped expert tiles (about two thirds); decoding E2M1 by the half-bit trick instead of a table lookup took it from 144 to 160 tokens/s. Correctness: perplexity 3.8856 on `tests/perplexity_text.txt` (llama.cpp Metal 3.8735, CPU 3.8929; brisk CPU 3.8869), one token at a time 3.8834, prompt512 1.4316 (llama.cpp Metal 1.4325); the logits after the eight `compare_logits.py` prompts are closer to llama.cpp Metal's (top token the same on all eight, greedy output identical for 48 tokens on six) than llama.cpp's CPU and Metal backends are to each other.
 
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
