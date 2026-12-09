@@ -1,6 +1,6 @@
 # brisk-llm
 
-A small LLM inference engine in Rust and C++20, built for two machines: a MacBook Air M4 (CPU and Metal GPU) and a Raspberry Pi 4. It runs Qwen3, Qwen3.5, Qwen4 (the 35B-A3B MoE), Qwen2.5, Llama 3.x, Gemma 3, Gemma 4, Phi-4-mini, LFM2, SmolLM3 and BitNet b1.58 models from GGUF files and aims to match or beat llama.cpp on them. `ROADMAP.md` has the plan and where it stands; `bench/RESULTS.md` has the measurements.
+A small LLM inference engine in Rust (and Metal shaders), built for two machines: a MacBook Air M4 (CPU and Metal GPU) and a Raspberry Pi 4. It runs Qwen3, Qwen3.5, Qwen4 (the 35B-A3B MoE), Qwen2.5, Llama 3.x, Gemma 3, Gemma 4, Phi-4-mini, LFM2, SmolLM3 and BitNet b1.58 models from GGUF files and aims to match or beat llama.cpp on them. `ROADMAP.md` has the plan and where it stands; `bench/RESULTS.md` has the measurements.
 
 ## What it does
 
@@ -14,14 +14,14 @@ A small LLM inference engine in Rust and C++20, built for two machines: a MacBoo
 
 ## Build
 
-Needs CMake 3.20+, Ninja, a C++20 compiler (Apple clang 17 and GCC 14 are used) and Rust 1.85+ (from [rustup](https://rustup.rs)). The program is Rust: the command line, the GGUF parser, model loading, downloads, tokenizer, chat templates and HTTP server in `rust/`, the CPU engine (forward passes, threads, sampling, speculative decoding) in `rust/engine`, the quantised formats and CPU kernels in `rust/kernels`. The Metal backend is C++ and Objective-C++ (`src/metal`), driven from Rust through a table of C functions. CMake builds it all into one binary.
+Needs CMake 3.20+, Ninja, a C++20 compiler (Apple clang 17 and GCC 14 are used) and Rust 1.85+ (from [rustup](https://rustup.rs)). The program is Rust: the command line, the GGUF parser, model loading, downloads, tokenizer, chat templates and HTTP server in `rust/`, the CPU engine (forward passes, threads, sampling, speculative decoding) in `rust/engine`, the quantised formats and CPU kernels in `rust/kernels`, and the Metal backend's host side (pipelines, buffers, the encoding of each forward pass) in `rust/metal`, with the shaders in `src/metal/kernels.metal`. CMake runs cargo for the binary (`build-release/brisk`) and builds the C++ kernel tests and benchmarks against the Rust library; `cargo build --release` in `rust/` alone makes the same binary (`rust/target/release/brisk`).
 
 ```
 cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-release
 ```
 
-A sanitizer build for development: `cmake -B build -DBRISK_SANITIZE=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo`.
+A sanitizer build for development: `cmake -B build -DBRISK_SANITIZE=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo` (the sanitizers cover the C++ tests; the Rust is checked by its own tests). `-DBRISK_STATIC=ON` on Linux links the C runtime into the binary.
 
 ## Run
 
@@ -66,7 +66,7 @@ Then point a chat front-end on another machine at `http://raspberrypi.local:8080
 
 ## Code style
 
-`.clang-format` holds the style; every control statement's body is braced. Enable the pre-commit hook once per clone, which formats the staged C++, Objective-C++ and Metal files (`brew install clang-format`):
+`.clang-format` holds the C++ and Metal style; every control statement's body is braced. Rust follows `rustfmt` (`rust/rustfmt.toml`). Enable the pre-commit hook once per clone, which formats the staged C++, Metal and Rust files (`brew install clang-format`):
 
 ```
 git config core.hooksPath tools/git-hooks
@@ -75,7 +75,8 @@ git config core.hooksPath tools/git-hooks
 ## Tests
 
 ```
-ctest --test-dir build --output-on-failure         # unit tests (sanitizer build): parser, kernels, pool, tokenizer, drafter, Metal matmul
+ctest --test-dir build --output-on-failure         # the C++ kernel tests (sanitizer build)
+(cd rust && cargo test --workspace)               # the Rust unit tests: parser, kernels, pool, tokenizer, drafter, Metal matmul
 python3 tests/check_perplexity.py [--gpu]         # perplexity against pinned values, for the model files present
 python3 tests/compare_tokenizer.py <model.gguf>   # token ids against llama.cpp
 python3 tests/compare_perplexity.py <model.gguf>  # perplexity against llama.cpp
@@ -83,7 +84,7 @@ python3 tests/compare_chat.py                     # chat prompts against llama.c
 python3 tests/server_test.py                      # the API end to end on Qwen3-0.6B
 ```
 
-The GitHub Actions workflow (`.github/workflows/ci.yml`) runs the unit tests under the sanitizers on macOS and Linux ARM runners, replays the fuzz corpus, checks the pinned perplexity of a downloaded Qwen3-0.6B file and runs the server test on it. The Metal matmul test (every weight format, gemv and tile, against a float reference) and `check_perplexity.py --gpu` run on the macOS runner too. The GPU is checked against the CPU pins with a 2% tolerance: it keeps activations in float where the CPU quantises them to 8 bits, which is invisible on most models (0.1-0.3%) but worth 1.3% on Qwen2.5-1.5B, whose activation outliers the 8-bit path handles worse (there the GPU is also 1.1% below llama.cpp). After an intentional change to the numerics, re-pin with `python3 tests/check_perplexity.py --update` once `compare_perplexity.py` confirms agreement with llama.cpp. The kernel sets (`BRISK_KERNELS`) agree within about 0.5% in perplexity.
+The GitHub Actions workflow (`.github/workflows/ci.yml`) runs the unit tests under the sanitizers on macOS and Linux ARM runners, replays the fuzz corpus, checks the pinned perplexity of a downloaded Qwen3-0.6B file and runs the server test on it. The Metal matmul test (`rust/metal/tests`: every weight format, gemv and tile, against a float reference) and `check_perplexity.py --gpu` run on the macOS runner too. The GPU is checked against the CPU pins with a 2% tolerance: it keeps activations in float where the CPU quantises them to 8 bits, which is invisible on most models (0.1-0.3%) but worth 1.3% on Qwen2.5-1.5B, whose activation outliers the 8-bit path handles worse (there the GPU is also 1.1% below llama.cpp). After an intentional change to the numerics, re-pin with `python3 tests/check_perplexity.py --update` once `compare_perplexity.py` confirms agreement with llama.cpp. The kernel sets (`BRISK_KERNELS`) agree within about 0.5% in perplexity.
 
 The comparison scripts need `build/llama_ref`, built by `tests/ref/build.sh` against a llama.cpp checkout in `baselines/llama.cpp`. Perplexity is the authoritative check for quantised models: 8-bit activation rounding makes per-logit comparison chaotic (llama.cpp's own kernel variants disagree by up to 2 in a logit), while perplexity agrees within about 1% and float32 matches to four decimals.
 
@@ -96,7 +97,8 @@ build-release/membw          # memory read bandwidth, the ceiling for generation
 build-release/kernel_bench   # the Q4_0 kernels in isolation
 build-release/kquant_bench   # the K-quant batched kernels per core
 build-release/ternary_lut_bench  # the ternary kernels: vmull chain against the lookup table
-build-release/metal_bench    # the Metal Q4_0 kernels: GFLOPS and weight bandwidth per shape
+(cd rust && cargo run --release -p brisk-metal --example metal_bench)  # the Metal Q4_0 kernels: GFLOPS and weight bandwidth per shape
+(cd rust && cargo run --release -p brisk-metal --example gemv_bench)   # the GPU gemv with cold weights, on Qwen4's shapes
 bench/run_mac_sweep.sh       # every file, both backends, against llama-bench, as one table
 ```
 
