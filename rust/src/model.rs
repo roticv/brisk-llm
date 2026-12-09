@@ -390,10 +390,9 @@ fn load_general(l: &mut Loader, config: &mut ModelConfig, model: &mut Model) -> 
 
     let layers = c.layer_count as usize;
     model.layers = (0..layers).map(|_| Layer::default()).collect();
-    for i in 0..layers {
+    for (i, layer) in model.layers.iter_mut().enumerate() {
         let block = format!("blk.{i}.");
         let name = |n: &str| format!("{block}{n}");
-        let layer = &mut model.layers[i];
         let head_dim_l = c.head_dim_of(i) as usize;
         let query_dim_l = c.head_count as usize * head_dim_l;
         let kv_dim_l = c.kv_head_count_of(i) as usize * head_dim_l;
@@ -550,10 +549,9 @@ fn load_qwen4(l: &mut Loader, c: &ModelConfig, model: &mut Model) -> Result<()> 
 
     let layers = c.layer_count as usize;
     model.layers = (0..layers).map(|_| Layer::default()).collect();
-    for i in 0..layers {
+    for (i, layer) in model.layers.iter_mut().enumerate() {
         let block = format!("blk.{}.", if c.mtp { c.mtp_block as usize + i } else { i });
         let name = |n: &str| format!("{block}{n}");
-        let layer = &mut model.layers[i];
         layer.hc_attn = l.mixer(c, &name("hc_attn_"), true)?;
         layer.hc_ffn = l.mixer(c, &name("hc_ffn_"), true)?;
         if c.layer_is_recurrent(i) {
