@@ -36,7 +36,10 @@ overflow-checks = false
 [profile.release.package.brisk-engine]
 overflow-checks = false
 
+[profile.release.package.brisk-metal]
+overflow-checks = false
+
 [workspace]
-members = ["kernels", "engine"]
-default-members = [".", "kernels", "engine"]
+members = ["kernels", "engine", "metal"]
+default-members = [".", "kernels", "engine", "metal"]
 exclude = ["fuzz"]

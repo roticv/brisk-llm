@@ -1,0 +1,40 @@
+[package]
+name = "brisk-metal"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "brisk-llm's Metal backend (Apple GPUs): the session that runs a loaded model's forward passes on the GPU, and the standalone matmul the tests and benchmarks use; the shaders are src/metal/kernels.metal. Empty on other systems"
+license = "MIT"
+publish = false
+
+[lib]
+name = "brisk_metal"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+brisk-engine = { path = "../engine" }
+brisk-kernels = { path = "../kernels" }
+libc = "0.2"
+objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-metal = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDataType",
+    "MTLDevice",
+    "MTLFunctionConstantValues",
+    "MTLLibrary",
+    "MTLResidencySet",
+    "MTLResource",
+    "MTLTypes",
+] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+brisk-kernels = { path = "../kernels" }
