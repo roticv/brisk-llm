@@ -1,6 +1,6 @@
 # Benchmark results
 
-Raw output is in `bench/results/`. Reproduce with `bench/run_brisk_bench.sh`, `bench/run_llama_bench.sh`, `bench/run_mac_sweep.sh` and `build/membw`.
+Raw output is in `bench/results/`. Reproduce with `bench/run_brisk_bench.sh`, `bench/run_llama_bench.sh`, `bench/run_mac_sweep.sh` and `cargo run --release -p brisk-kernels --example membw` (in `rust/`).
 
 ## Summary (Mac 2026-10-26, Pi 2026-11-04)
 

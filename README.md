@@ -14,27 +14,26 @@ A small LLM inference engine in Rust (and Metal shaders), built for two machines
 
 ## Build
 
-Needs CMake 3.20+, Ninja, a C++20 compiler (Apple clang 17 and GCC 14 are used) and Rust 1.85+ (from [rustup](https://rustup.rs), or Debian 13's packaged `rustc`; CI builds with 1.85 to keep that true). The program is Rust: the command line, the GGUF parser, model loading, downloads, tokenizer, chat templates and HTTP server in `rust/`, the CPU engine (forward passes, threads, sampling, speculative decoding) in `rust/engine`, the quantised formats and CPU kernels in `rust/kernels`, and the Metal backend's host side (pipelines, buffers, the encoding of each forward pass) in `rust/metal`, with the shaders in `src/metal/kernels.metal`. CMake runs cargo for the binary (`build-release/brisk`) and builds the C++ kernel tests and benchmarks against the Rust library; `cargo build --release` in `rust/` alone makes the same binary (`rust/target/release/brisk`).
+Needs Rust 1.85+ (from [rustup](https://rustup.rs), or Debian 13's packaged `rustc`; CI builds with 1.85 to keep that true); cargo is the only build. The program is Rust: the command line, the GGUF parser, model loading, downloads, tokenizer, chat templates and HTTP server in `rust/`, the CPU engine (forward passes, threads, sampling, speculative decoding) in `rust/engine`, the quantised formats and CPU kernels in `rust/kernels`, and the Metal backend's host side (pipelines, buffers, the encoding of each forward pass) in `rust/metal`, with the shaders in `src/metal/kernels.metal` (embedded in the binary).
 
 ```
-cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release
+cd rust && cargo build --release      # makes rust/target/release/brisk
 ```
 
-A sanitizer build for development: `cmake -B build -DBRISK_SANITIZE=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo` (the sanitizers cover the C++ tests; the Rust is checked by its own tests). `-DBRISK_STATIC=ON` on Linux links the C runtime into the binary.
+`cargo build` (no `--release`) makes a debug build, `rust/target/debug/brisk`, with overflow checks and debug assertions everywhere (the release build keeps overflow checks only in the `brisk` crate, which reads the untrusted input). `--no-default-features` leaves out the Metal backend on macOS. A static Linux binary, the C runtime linked in (as the release binary is): `RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target aarch64-unknown-linux-gnu`, which makes `rust/target/aarch64-unknown-linux-gnu/release/brisk`.
 
 ## Run
 
 ```
-build-release/brisk pull                      # lists the verified model files
-build-release/brisk pull qwen3-1.7b lfm2-1.2b # downloads them into models/ (resumable; needs curl)
-build-release/brisk info models/Qwen3-1.7B-Q4_0.gguf
-build-release/brisk info --memory models/Qwen3-1.7B-Q4_0.gguf 4096   # what a 4096-token session needs, CPU and GPU
-build-release/brisk generate models/Qwen3-1.7B-Q4_0.gguf --chat --no-think -p "Name three primary colours."
-build-release/brisk generate models/Qwen3-1.7B-Q4_0.gguf -f prompt.txt -n 200 -t 4 --draft lookup
-build-release/brisk generate models/Qwen3-1.7B-Q4_0.gguf -f prompt.txt -n 200 --gpu
-build-release/brisk perplexity models/Qwen3-1.7B-Q4_0.gguf -f text.txt
-build-release/brisk serve models/gemma-4-E2B-it-Q4_0.gguf --gpu --port 8080
+rust/target/release/brisk pull                      # lists the verified model files
+rust/target/release/brisk pull qwen3-1.7b lfm2-1.2b # downloads them into models/ (resumable; needs curl)
+rust/target/release/brisk info models/Qwen3-1.7B-Q4_0.gguf
+rust/target/release/brisk info --memory models/Qwen3-1.7B-Q4_0.gguf 4096   # what a 4096-token session needs, CPU and GPU
+rust/target/release/brisk generate models/Qwen3-1.7B-Q4_0.gguf --chat --no-think -p "Name three primary colours."
+rust/target/release/brisk generate models/Qwen3-1.7B-Q4_0.gguf -f prompt.txt -n 200 -t 4 --draft lookup
+rust/target/release/brisk generate models/Qwen3-1.7B-Q4_0.gguf -f prompt.txt -n 200 --gpu
+rust/target/release/brisk perplexity models/Qwen3-1.7B-Q4_0.gguf -f text.txt
+rust/target/release/brisk serve models/gemma-4-E2B-it-Q4_0.gguf --gpu --port 8080
 ```
 
 ### On a Raspberry Pi 4
@@ -48,7 +47,7 @@ curl -sL https://github.com/roticv/brisk-llm/releases/latest/download/brisk-linu
 ./brisk serve models/LFM2-1.2B-Q4_0.gguf --host 0.0.0.0 --ctx 2048
 ```
 
-Or from source: with Rust alone (`sudo apt install cargo gcc`, gcc being the linker cargo calls, or [rustup](https://rustup.rs)), `cd rust && cargo build --release` makes `rust/target/release/brisk`; the CMake build (`sudo apt install cmake ninja-build g++`, then `cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build-release`) makes the same program as `build-release/brisk` plus the C++ kernel tests and benchmarks, and `-DBRISK_STATIC=ON` makes the static release binary. Releases also carry a macOS arm64 build with the Metal backend.
+Or from source: `sudo apt install cargo gcc` (gcc being the linker cargo calls; Debian 13's Rust is new enough) or [rustup](https://rustup.rs), then `cd rust && cargo build --release` makes `rust/target/release/brisk`; the static build command under Build above makes the release binary. Releases also carry a macOS arm64 build with the Metal backend.
 
 Then point a chat front-end on another machine at `http://raspberrypi.local:8080/v1`. The 1B-2B files answer at 4-10 tokens/s (`bench/RESULTS.md` has every file); a 4 GB Pi holds the 1B-2B files comfortably and Gemma 4 E2B with `--ctx 1024`. Before loading, `generate`, `perplexity` and `serve` estimate what the session needs against the memory available and refuse with the breakdown and a fix (`--ctx`, a smaller file) when it would not fit, since a model that does not fit swaps rather than fails and a Pi swapping to its SD card is unusable (`BRISK_NO_MEMORY_CHECK=1` skips the check). The server pages the weights in and runs a warm-up token before it listens, so the first request does not wait for the SD card.
 
@@ -66,7 +65,7 @@ Then point a chat front-end on another machine at `http://raspberrypi.local:8080
 
 ## Code style
 
-`.clang-format` holds the C++ and Metal style; every control statement's body is braced. Rust follows `rustfmt` (`rust/rustfmt.toml`). Enable the pre-commit hook once per clone, which formats the staged C++, Metal and Rust files (`brew install clang-format`):
+Rust follows `rustfmt` (`rust/rustfmt.toml`); `cargo clippy --workspace --all-targets -- -D warnings` is clean. `.clang-format` holds the Metal shaders' style; every control statement's body is braced. Enable the pre-commit hook once per clone, which formats the staged Metal and Rust files (`brew install clang-format`):
 
 ```
 git config core.hooksPath tools/git-hooks
@@ -75,16 +74,18 @@ git config core.hooksPath tools/git-hooks
 ## Tests
 
 ```
-ctest --test-dir build --output-on-failure         # the C++ kernel tests (sanitizer build)
-(cd rust && cargo test --workspace)               # the Rust unit tests: parser, kernels, pool, tokenizer, drafter, Metal matmul
+(cd rust && cargo test --workspace)               # the unit tests (debug build): parser, kernels against a float reference, pool, tokenizer, drafter, Metal matmul
 python3 tests/check_perplexity.py [--gpu]         # perplexity against pinned values, for the model files present
 python3 tests/compare_tokenizer.py <model.gguf>   # token ids against llama.cpp
 python3 tests/compare_perplexity.py <model.gguf>  # perplexity against llama.cpp
 python3 tests/compare_chat.py                     # chat prompts against llama.cpp's Jinja engine, every model present
 python3 tests/server_test.py                      # the API end to end on Qwen3-0.6B
+python3 tests/malformed_config.py [--gpu]          # hostile model metadata must fail cleanly (the debug build by default)
 ```
 
-The GitHub Actions workflow (`.github/workflows/ci.yml`) runs the Rust tests, lints and format check and the C++ unit tests under the sanitizers on macOS and Linux ARM runners, builds and tests the Rust workspace with Rust 1.85 (the minimum), replays the fuzz corpus, checks the pinned perplexity of a downloaded Qwen3-0.6B file and runs the server test on it. The Metal matmul test (`rust/metal/tests`: every weight format, gemv and tile, against a float reference) and `check_perplexity.py --gpu` run on the macOS runner too. The GPU is checked against the CPU pins with a 2% tolerance: it keeps activations in float where the CPU quantises them to 8 bits, which is invisible on most models (0.1-0.3%) but worth 1.3% on Qwen2.5-1.5B, whose activation outliers the 8-bit path handles worse (there the GPU is also 1.1% below llama.cpp). After an intentional change to the numerics, re-pin with `python3 tests/check_perplexity.py --update` once `compare_perplexity.py` confirms agreement with llama.cpp. The kernel sets (`BRISK_KERNELS`) agree within about 0.5% in perplexity.
+The scripts run `rust/target/release/brisk` unless given another binary (`malformed_config.py`: `rust/target/debug/brisk`, from `cd rust && cargo build`).
+
+The GitHub Actions workflow (`.github/workflows/ci.yml`) runs the tests, lints and format check on macOS and Linux ARM runners, builds and tests the Rust workspace with Rust 1.85 (the minimum), replays the fuzz corpus, checks the pinned perplexity of a downloaded Qwen3-0.6B file and runs the server test on it. The Metal matmul test (`rust/metal/tests`: every weight format, gemv and tile, against a float reference) and `check_perplexity.py --gpu` run on the macOS runner too. The GPU is checked against the CPU pins with a 2% tolerance: it keeps activations in float where the CPU quantises them to 8 bits, which is invisible on most models (0.1-0.3%) but worth 1.3% on Qwen2.5-1.5B, whose activation outliers the 8-bit path handles worse (there the GPU is also 1.1% below llama.cpp). After an intentional change to the numerics, re-pin with `python3 tests/check_perplexity.py --update` once `compare_perplexity.py` confirms agreement with llama.cpp. The kernel sets (`BRISK_KERNELS`) agree within about 0.5% in perplexity.
 
 The comparison scripts need `build/llama_ref`, built by `tests/ref/build.sh` against a llama.cpp checkout in `baselines/llama.cpp`. Perplexity is the authoritative check for quantised models: 8-bit activation rounding makes per-logit comparison chaotic (llama.cpp's own kernel variants disagree by up to 2 in a logit), while perplexity agrees within about 1% and float32 matches to four decimals.
 
@@ -93,10 +94,12 @@ The comparison scripts need `build/llama_ref`, built by `tests/ref/build.sh` aga
 ```
 bench/run_brisk_bench.sh     # brisk: ~500-token prompt, 128 generated tokens, medians of 5
 bench/run_llama_bench.sh     # llama-bench with the same settings
-build-release/membw          # memory read bandwidth, the ceiling for generation
-build-release/kernel_bench   # the Q4_0 kernels in isolation
-build-release/kquant_bench   # the K-quant batched kernels per core
-build-release/ternary_lut_bench  # the ternary kernels: vmull chain against the lookup table
+(cd rust && cargo run --release -p brisk-kernels --example membw)              # memory read bandwidth, the ceiling for generation: [max_threads] [mb_per_thread]
+(cd rust && cargo run --release -p brisk-kernels --example membw_variants)     # access patterns for streaming reads (AArch64): [mb]
+(cd rust && cargo run --release -p brisk-kernels --example kernel_bench)       # the Q4_0 kernels in isolation, one thread: [rows] [cols]
+(cd rust && cargo run --release -p brisk-kernels --example kquant_bench)       # the K-quant batched kernels per core: [rows] [cols]
+(cd rust && cargo run --release -p brisk-kernels --example attention_bench)    # the attention kernels at prompt shapes: [positions]
+(cd rust && cargo run --release -p brisk-kernels --example ternary_lut_bench)  # the ternary kernels: vmull chain against the lookup table (AArch64)
 (cd rust && cargo run --release -p brisk-metal --example metal_bench)  # the Metal Q4_0 kernels: GFLOPS and weight bandwidth per shape
 (cd rust && cargo run --release -p brisk-metal --example gemv_bench)   # the GPU gemv with cold weights, on Qwen4's shapes
 bench/run_mac_sweep.sh       # every file, both backends, against llama-bench, as one table
