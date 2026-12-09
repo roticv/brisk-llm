@@ -9,7 +9,7 @@ pub const MAX_HEADS_PER_KV: u32 = 16;
 /// the stack in arrays of it).
 pub const MAX_SSM_STATE: u32 = 256;
 
-/// The model families, numbered as the C++ `brisk::Architecture`.
+/// The model families (numbered as the C++ engine's `brisk::Architecture` was).
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Architecture {

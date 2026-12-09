@@ -99,7 +99,7 @@ pub fn estimate_memory(file: &Gguf, c: &ModelConfig, repack: bool, max_context: 
             e.cache += (context + context / c.qsa_block as usize) * c.indexer_dim as usize * f;
         }
     }
-    // Scratch, following each backend's allocations (the CPU Session and MetalSession).
+    // Scratch, following each backend's allocations (the CPU and Metal sessions).
     let qdim = c.head_count as usize * c.head_dim as usize;
     let kvdim = c.kv_head_count as usize * c.head_dim as usize;
     let ff = c.feed_forward_dim as usize;
@@ -127,7 +127,7 @@ pub fn estimate_memory(file: &Gguf, c: &ModelConfig, repack: bool, max_context: 
             e.scratch += assignments * (2 * embd + 2 * c.expert_ff as usize) * f;
         }
     } else {
-        // MetalSession: a batch of 512 tokens with float and half copies of the activations,
+        // The Metal session: a batch of 512 tokens with float and half copies of the activations,
         // the batched attention's scores (float) and probabilities (half) for the batch over
         // the context, the small kernel's partials, and the logits.
         let batch = 512;

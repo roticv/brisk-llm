@@ -6,9 +6,9 @@
 //!
 //! One session serves every request: requests take turns in arrival order
 //! (`queue`), and each reuses the prefix of its prompt that the session
-//! already holds. The engine (`engine`) is the Rust CPU session or the C++
-//! Metal one; generation runs on a blocking thread, streaming its pieces to
-//! the response through a channel.
+//! already holds. The engine (`engine`) is the CPU session or the Metal one;
+//! generation runs on a blocking thread, streaming its pieces to the response
+//! through a channel.
 //! SIGINT and SIGTERM stop the server cleanly: the answer in flight ends at its
 //! next token as a truncation, waiting requests are refused, and serving
 //! returns once every response is complete.
@@ -39,7 +39,7 @@ use crate::chat::{self, ChatFile, Format};
 use crate::gguf::Gguf;
 use crate::tokenizer::Tokenizer;
 
-use crate::metal::MetalApi;
+use crate::metal::MetalBackend;
 use engine::Engine;
 use generate::{Generated, Session, tool_calls_of};
 use queue::{Queue, Turn};
@@ -106,7 +106,7 @@ fn basename_of(path: &[u8]) -> Vec<u8> {
 }
 
 /// Loads the model as the options say and serves until SIGINT or SIGTERM.
-pub fn serve(options: Options, metal: Option<MetalApi>) -> Result<(), Fail> {
+pub fn serve(options: Options, metal: Option<MetalBackend>) -> Result<(), Fail> {
     let mut engine = Engine::open(metal, &options.model_path)?;
     let (tokenizer, template, architecture) = {
         let file = Gguf::parse(engine.gguf_bytes()).map_err(|e| e.to_string().into_bytes())?;
@@ -165,8 +165,8 @@ pub fn serve(options: Options, metal: Option<MetalApi>) -> Result<(), Fail> {
 
 fn run(server: Arc<Server>) -> Result<(), Fail> {
     // A client that hangs up mid-answer must not kill the process: writes to its
-    // socket fail instead (the process's main is C++, so Rust's runtime has not
-    // ignored SIGPIPE, and a vectored write to a socket takes no MSG_NOSIGNAL).
+    // socket fail instead (main restores SIGPIPE's default disposition, as a C
+    // program has it, and a vectored write to a socket takes no MSG_NOSIGNAL).
     // SAFETY: setting a signal's disposition to SIG_IGN.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let o = &server.options;

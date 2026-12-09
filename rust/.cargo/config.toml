@@ -1,0 +1,5 @@
+# Builds for 64-bit Arm Linux with musl from another system (cargo build
+# --target aarch64-unknown-linux-musl, a static binary): Rust's own lld links
+# them against the C runtime the target ships, so no cross toolchain is needed.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

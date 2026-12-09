@@ -1,10 +1,9 @@
 //! A model's configuration from its GGUF metadata (`brisk_engine`'s
-//! `ModelConfig`; the Metal backend's C++ copy is filled through `ffi_model`),
-//! then checked against everything the engine assumes of it.
+//! `ModelConfig`), then checked against everything the engine assumes of it.
 //!
 //! The file comes from the internet: its numbers size the engine's
 //! allocations and drive its indexing (rust/engine: the CPU session, `memory`,
-//! speculative decoding; src/metal/metal_session.mm on the GPU). The
+//! speculative decoding; rust/metal on the GPU). The
 //! tensors are checked against the shapes the configuration implies when they
 //! load, but nothing there makes the configuration itself sane, so `validate`
 //! does: every value the engine relies on is in range and consistent, and every
@@ -799,7 +798,7 @@ impl Validate for ModelConfig {
         // K/V sharing (Gemma 4): layer l >= kv_from_start reads the cache of
         // layer kv_from_start - 2 (sliding) or - 1 (global)
         // (ModelConfig::kv_layer_of; forward_attention, the memory estimate,
-        // MetalSession). That layer's cache is sized for its own kind (head
+        // the Metal session). That layer's cache is sized for its own kind (head
         // size, key/value heads), so it must be of the same kind as the reader,
         // and an attention layer with a cache of its own.
         if self.kv_from_start != 0 {

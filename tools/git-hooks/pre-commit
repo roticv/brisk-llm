@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs clang-format (.clang-format at the root) on the staged C++, Objective-C++
-# and Metal files, and rustfmt (rust/rustfmt.toml) on the staged Rust files. A
+# Runs clang-format (.clang-format at the root) on the staged C++ and Metal
+# files, and rustfmt (rust/rustfmt.toml) on the staged Rust files. A
 # file staged whole is formatted in place and re-staged; a file with unstaged
 # changes as well is left alone and the commit stops, so formatting never mixes
 # unstaged work into the commit.
@@ -14,7 +14,7 @@ fi
 
 status=0
 files=$(git diff --cached --name-only --diff-filter=ACMR -- \
-    '*.cpp' '*.h' '*.mm' '*.metal' '*.inc')
+    '*.cpp' '*.h' '*.metal')
 
 for f in $files; do
     # clang-format has no Metal mode; Metal is C++ to it.

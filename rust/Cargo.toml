@@ -3,13 +3,24 @@ name = "brisk"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "brisk-llm's program: the command line, the GGUF parser, model configuration and loading, model downloads, tokenizer, chat templates and HTTP server, with the CPU engine (brisk-engine) and the quantised formats and CPU kernels (brisk-kernels), linked into the binary with the C++ Metal backend"
+description = "brisk-llm's program: the command line, the GGUF parser, model configuration and loading, model downloads, tokenizer, chat templates and HTTP server, with the CPU engine (brisk-engine), the quantised formats and CPU kernels (brisk-kernels) and the Metal backend (brisk-metal)"
 license = "MIT"
 publish = false
 
+# The library is also built as a static library for the C++ tests and
+# benchmarks (src/rust_ffi*.h declare what they call).
 [lib]
 name = "brisk_rs"
 crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "brisk"
+path = "src/main.rs"
+
+[features]
+default = ["metal"]
+# The Metal backend (macOS only; elsewhere the feature does nothing).
+metal = ["dep:brisk-metal"]
 
 [dependencies]
 brisk-engine = { path = "engine" }
@@ -20,14 +31,18 @@ http-body = "1.1.0"
 libc = "0.2"
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "signal", "sync"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+brisk-metal = { path = "metal", optional = true }
+
 [profile.release]
 # Arithmetic on untrusted sizes panics (and is reported as an error) instead of wrapping.
 overflow-checks = true
 debug = "line-tables-only"
 
-# Except in the kernels and the engine: they handle no untrusted sizes (the
-# loader, `model`, checks the shapes and `model_config` the configuration
-# before any of it runs), and checks in their inner loops would cost. This is
+# Except in the kernels, the engine and the Metal backend: they handle no
+# untrusted sizes (the loader, `model`, checks the shapes and `model_config`
+# the configuration before any of it runs), and checks in their inner loops
+# (for the Metal backend, every dispatch of every token) would cost. This is
 # why they are crates of their own (Cargo profiles do not reach modules).
 # Their debug builds, which the tests use, keep the checks.
 [profile.release.package.brisk-kernels]

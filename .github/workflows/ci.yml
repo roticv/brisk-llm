@@ -43,7 +43,8 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      # The workspace: the program (rust/), the CPU engine (rust/engine) and the kernels (rust/kernels).
+      # The workspace: the program (rust/), the CPU engine (rust/engine), the kernels (rust/kernels)
+      # and the Metal backend (rust/metal; its matmul tests run on the macOS runner's GPU).
       - name: Rust format, lints and tests
         working-directory: rust
         run: |
@@ -51,7 +52,7 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Sanitizer build and unit tests
+      - name: Sanitizer build and the C++ kernel tests
         run: |
           cmake -B build -G Ninja -DBRISK_SANITIZE=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
           cmake --build build

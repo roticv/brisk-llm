@@ -76,6 +76,7 @@ dependencies = [
  "axum",
  "brisk-engine",
  "brisk-kernels",
+ "brisk-metal",
  "bytes",
  "http-body",
  "libc",

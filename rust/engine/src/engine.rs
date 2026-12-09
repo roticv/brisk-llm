@@ -1,5 +1,5 @@
 //! One sequence being generated, on some device: the CPU `Session`, or the
-//! Metal backend (C++, which `brisk` wraps). Speculative decoding, the CLI and
+//! Metal backend's (`brisk_metal::Session`). Speculative decoding, the CLI and
 //! the server only see this interface.
 
 use crate::{Error, Result, Token, argmax};

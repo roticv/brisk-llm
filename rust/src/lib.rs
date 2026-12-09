@@ -1,7 +1,6 @@
-//! brisk-llm's program. The C++ binary's `main` calls `brisk_rs_main`
-//! (`ffi_engine`), which runs the command line (`cli`), passing the table of
-//! functions that drive the C++ Metal backend (`metal`), when the build has
-//! one; this crate is linked into it as a static library.
+//! brisk-llm's program. The binary's `main` (`src/main.rs`) runs the command
+//! line (`cli`), passing the Metal backend (`metal`; the `brisk-metal` crate)
+//! where the build has one.
 //!
 //! Here is what reads untrusted input: model files from the internet
 //! (`model_files` maps them, `gguf` parses them, `model_config` reads and
@@ -11,19 +10,17 @@
 //! runs a loaded model is the `brisk_engine` crate (`engine/`), and the
 //! quantised formats and CPU kernels are `brisk_kernels` (`kernels/`): crates
 //! of their own so that their hot loops build without overflow checks. The
-//! C++ that remains (the Metal backend, its tests and the benchmarks) reaches
-//! the parser, tokenizer and kernels through the `extern "C"` functions in
-//! `ffi`, `ffi_tokenizer`, `ffi_quant` and `ffi_kernels` (declared in
+//! C++ that remains (tests and benchmarks of the kernels) links this crate as
+//! a static library and reaches the quantised formats and kernels through the
+//! `extern "C"` functions in `ffi`, `ffi_quant` and `ffi_kernels` (declared in
 //! `src/rust_ffi*.h`).
 
 pub mod catalog;
 pub mod chat;
 mod cio;
-mod cli;
+pub mod cli;
 pub mod ffi;
-mod ffi_engine;
 mod ffi_kernels;
-mod ffi_model;
 mod ffi_quant;
 pub mod gguf;
 pub mod memory;

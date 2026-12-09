@@ -1,13 +1,13 @@
 //! The engine the server drives: a model's files, the model, its session on
-//! the CPU (`brisk_engine::session`) or the GPU (the C++ Metal backend, through
-//! `metal`), and the sampler.
+//! the CPU (`brisk_engine::session`) or the GPU (the Metal backend `main`
+//! passes in, `brisk-metal`), and the sampler.
 
 use std::sync::Arc;
 
 use brisk_engine::session::Session;
 
 use crate::memory::{check_memory, estimate_memory};
-use crate::metal::{MetalApi, MetalEngine};
+use crate::metal::MetalBackend;
 use crate::model;
 use crate::model_config::ModelConfig;
 use crate::model_files::ModelFiles;
@@ -27,7 +27,7 @@ type Backend = Box<dyn brisk_engine::engine::Engine + Send>;
 /// The engine: files open, then (after `load`) the model and its session.
 pub struct Engine {
     files: Arc<ModelFiles>,
-    metal: Option<MetalApi>,
+    metal: Option<MetalBackend>,
     session: Option<Backend>,
     /// The logits of the last eval, as the session returned them: valid until
     /// the session's next call (cleared by `rollback`, the only other call).
@@ -41,7 +41,7 @@ unsafe impl Send for Engine {}
 
 impl Engine {
     /// Opens the model's files.
-    pub fn open(metal: Option<MetalApi>, path: &[u8]) -> Result<Engine, Fail> {
+    pub fn open(metal: Option<MetalBackend>, path: &[u8]) -> Result<Engine, Fail> {
         let files = ModelFiles::open(&String::from_utf8_lossy(path)).map_err(fail)?;
         Ok(Engine {
             files: Arc::new(files),
@@ -77,7 +77,7 @@ impl Engine {
         let n = context_for(&model.config);
         let session: Backend = if gpu {
             match self.metal {
-                Some(api) => Box::new(MetalEngine::new(api, &model, &self.files, n).map_err(|e| fail(e.0))?),
+                Some(backend) => backend(&model, &self.files, n).map_err(|e| fail(e.0))?,
                 None => return Err(fail("this build has no GPU backend")),
             }
         } else {

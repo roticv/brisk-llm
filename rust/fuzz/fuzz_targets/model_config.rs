@@ -310,8 +310,9 @@ fn serialize(kv: &[(String, Val)]) -> Vec<u8> {
     b
 }
 
-/// What the engine assumes of an accepted configuration (src/model.cpp,
-/// model_qwen4.cpp, memory.cpp, metal_session.mm), restated without the parser's code.
+/// What the engine assumes of an accepted configuration (the C++ engine's
+/// src/model.cpp, model_qwen4.cpp, memory.cpp and metal_session.mm, now
+/// rust/engine, rust/src/memory.rs and rust/metal), restated without the parser's code.
 fn check(c: &ModelConfig) {
     let layers = c.layer_count as usize;
     assert!((1..=1024).contains(&layers));

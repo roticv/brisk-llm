@@ -1,6 +1,6 @@
 //! The `brisk` command line: info, tokenize, generate, perplexity, serve,
-//! template and pull. The C++ `main` (src/main.cpp) only hands over its
-//! arguments and the Metal backend's table. Output goes through the C
+//! template and pull. `main` (src/main.rs) hands over its arguments and the
+//! Metal backend, where the build has one. Output goes through the C
 //! library's stdio (`cio`) so it is byte-for-byte what the C++ CLI printed,
 //! printf formatting included; error messages are its exceptions' texts.
 
@@ -20,7 +20,7 @@ use crate::chat::{self, ChatFile, Message};
 use crate::cio::{self, flush_out, stderr, write_out};
 use crate::gguf::{Array, Type, Value, tensor_type_name, type_name};
 use crate::memory::{available_memory, check_memory, estimate_memory};
-use crate::metal::{MetalApi, MetalEngine};
+use crate::metal::MetalBackend;
 use crate::model;
 use crate::model_config::Architecture;
 use crate::model_files::{MappedFile, ModelFiles, clear_errno};
@@ -451,7 +451,7 @@ type Backend = Box<dyn Engine + Send>;
 
 /// A session for `model` on the CPU or the GPU.
 fn session_for(
-    metal: Option<MetalApi>,
+    metal: Option<MetalBackend>,
     gpu: bool,
     files: &Arc<ModelFiles>,
     model: &Arc<brisk_engine::model::Model>,
@@ -459,11 +459,11 @@ fn session_for(
     max_context: usize,
 ) -> Result<Backend> {
     if gpu {
-        let Some(api) = metal else {
+        let Some(backend) = metal else {
             return fail("this build has no GPU backend");
         };
         files.prefetch(false); // the GPU pins the weights: read them in at the disk's speed first
-        return Ok(Box::new(MetalEngine::new(api, model, files, max_context).or_fail()?));
+        return backend(model, files, max_context).or_fail();
     }
     Ok(Box::new(
         Session::new(Arc::clone(model), threads, max_context).or_fail()?,
@@ -485,7 +485,7 @@ fn write_piece(tokenizer: &Tokenizer, id: Token) -> Result<()> {
     }
 }
 
-fn cmd_generate(o: &GenerateOptions, metal: Option<MetalApi>) -> Result<i32> {
+fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32> {
     let load_start = Instant::now();
     let files = Arc::new(open_files(&o.model_path)?);
     let file = files.gguf();
@@ -725,7 +725,13 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalApi>) -> Result<i32> {
 
 /// Scores a text: the model's perplexity over it, the standard check that an
 /// implementation is right, since kernel errors raise it and rounding noise averages out.
-fn cmd_perplexity(model_path: &str, text: &[u8], threads: usize, gpu: bool, metal: Option<MetalApi>) -> Result<i32> {
+fn cmd_perplexity(
+    model_path: &str,
+    text: &[u8],
+    threads: usize,
+    gpu: bool,
+    metal: Option<MetalBackend>,
+) -> Result<i32> {
     let files = Arc::new(open_files(model_path)?);
     let file = files.gguf();
     let tokenizer = Tokenizer::new(file).or_fail()?;
@@ -763,7 +769,7 @@ fn cmd_perplexity(model_path: &str, text: &[u8], threads: usize, gpu: bool, meta
 
 // ---- the commands ----
 
-fn run(args: &[String], metal: Option<MetalApi>) -> Result<i32> {
+fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
     if args.is_empty() {
         return usage();
     }
@@ -1088,7 +1094,7 @@ fn run(args: &[String], metal: Option<MetalApi>) -> Result<i32> {
 
 /// The program: runs `args` (without the program name) and returns the exit
 /// status, printing "error: <message>" for a failure as the C++ main did.
-pub fn main(args: Vec<String>, metal: Option<MetalApi>) -> i32 {
+pub fn main(args: Vec<String>, metal: Option<MetalBackend>) -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&args, metal)));
     let message = match result {
         Ok(Ok(code)) => return code,
