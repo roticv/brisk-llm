@@ -17,43 +17,44 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The C runtime linked in (glibc, a static-pie): one file for any aarch64 Linux.
+          # With an explicit target, RUSTFLAGS reaches only what is built for it.
           - os: ubuntu-24.04-arm
             name: linux-aarch64
-            flags: -DBRISK_STATIC=ON
+            rustflags: -C target-feature=+crt-static
+            target: aarch64-unknown-linux-gnu
+          # The default features: the Metal backend.
           - os: macos-15
             name: macos-arm64
-            flags: ""
+            rustflags: ""
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install tools (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
-
-      - name: Install tools (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ninja
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build
-        run: |
-          cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release ${{ matrix.flags }}
-          cmake --build build-release --target brisk-cli
+        working-directory: rust
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Smoke test
         run: |
-          build-release/brisk 2>&1 | head -1 | grep -q usage
-          build-release/brisk pull 2>&1 | grep -q qwen3-0.6b
+          brisk=rust/target/${{ matrix.target }}/release/brisk
+          file $brisk
+          if [ "${{ runner.os }}" = Linux ]; then file $brisk | grep -Eq "statically linked|static-pie linked"; fi
+          $brisk 2>&1 | head -1 | grep -q usage
+          $brisk pull 2>&1 | grep -q qwen3-0.6b
 
       - name: Package
         run: |
           # The archive name carries no version, so releases/latest/download/<name> always works.
           dir=brisk-${{ github.ref_name }}-${{ matrix.name }}
           mkdir "$dir"
-          cp build-release/brisk README.md LICENSE "$dir"/
+          cp rust/target/${{ matrix.target }}/release/brisk README.md LICENSE "$dir"/
           tar czf "brisk-${{ matrix.name }}.tar.gz" "$dir"
           shasum -a 256 "brisk-${{ matrix.name }}.tar.gz" > "brisk-${{ matrix.name }}.tar.gz.sha256"
 

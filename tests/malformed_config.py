@@ -8,10 +8,13 @@ selected metadata values rewritten to hostile ones (zero, one, odd,
 non-dividing, huge, NaN, the wrong type, per-layer arrays too short, ...) and
 runs `brisk generate <copy> -p hi -n 1` on each. A case passes when brisk exits
 with an error of its own (exit status 1, "error: ..." on stderr) within the
-time limit, and stderr holds no sanitizer report. Run it with the sanitizer
-build (build/brisk, the default) for the CPU and with a release build and
---gpu for Metal. BRISK_NO_MEMORY_CHECK is set, so the memory check cannot mask
-what validation should catch. Models that are not present are skipped.
+time limit, and stderr holds no panic or sanitizer report. Run it with the
+debug build (rust/target/debug/brisk, the default: `cd rust && cargo build`;
+it has overflow checks and debug assertions everywhere, the kernels and the
+engine included, where the release build turns them off) for the CPU, and
+with a release build (rust/target/release/brisk) and --gpu for Metal.
+BRISK_NO_MEMORY_CHECK is set, so the memory check cannot mask what
+validation should catch. Models that are not present are skipped.
 """
 
 import os
@@ -24,8 +27,11 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MODELS = ROOT / "models"
-TIMEOUT = 600  # seconds per run (the sanitizer build is slow to load a model)
-SANITIZER_MARKS = ("AddressSanitizer", "UndefinedBehaviorSanitizer", "runtime error:", "LeakSanitizer", "SUMMARY:")
+TIMEOUT = 600  # seconds per run (the debug build is slow to load a model)
+# A panic (an overflow check or debug assertion; brisk reports it as an
+# "internal error") means validation missed the case, as a sanitizer report did.
+SANITIZER_MARKS = ("Rust panic", "AddressSanitizer", "UndefinedBehaviorSanitizer", "runtime error:", "LeakSanitizer",
+                   "SUMMARY:")
 
 # GGUF value types.
 U8, I8, U16, I16, U32, I32, F32, BOOL, STRING, ARRAY, U64, I64, F64 = range(13)
@@ -300,7 +306,7 @@ def main():
     gpu = "--gpu" in args
     only = next((a.split("=", 1)[1] for a in args if a.startswith("--only=")), None)
     rest = [a for a in args if not a.startswith("--")]
-    brisk = rest[0] if rest else str(ROOT / "build" / "brisk")
+    brisk = rest[0] if rest else str(ROOT / "rust" / "target" / "debug" / "brisk")
     failures = 0
     count = 0
     with tempfile.TemporaryDirectory(prefix="brisk-malformed-") as tmp:
@@ -328,7 +334,7 @@ def main():
             ok = code == 1 and last.startswith("error: ") and not sanitized
             if not ok:
                 failures += 1
-                detail = "timed out" if code is None else f"exit {code}" + (", sanitizer report" if sanitized else "")
+                detail = "timed out" if code is None else f"exit {code}" + (", panic or sanitizer report" if sanitized else "")
                 print(f"FAIL  {model}: {name}: {detail}\n{stderr[-4000:]}")
             else:
                 print(f"ok    {model}: {name}: {last}")

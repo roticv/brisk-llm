@@ -14,10 +14,10 @@ rate() { sed -E "s/.*$1 [0-9]+ tokens, ([0-9.]+) tokens.*/\1/"; }
 for m in $MODELS; do
     f=models/$m.gguf
     [[ -f $f ]] || continue
-    pause; cpp=$(build-release/brisk generate "$f" -f bench/prompt512.txt -n 1 -t 4 --warmup 2>&1 >/dev/null | tail -1 | rate prompt)
-    pause; ctg=$(build-release/brisk generate "$f" -p Once -n 64 -t 4 --no-stop 2>&1 >/dev/null | tail -1 | rate generation)
-    pause; gpp=$(build-release/brisk generate "$f" -f bench/prompt512.txt -n 1 --gpu --warmup 2>&1 >/dev/null | tail -1 | rate prompt)
-    pause; gtg=$(build-release/brisk generate "$f" -p Once -n 64 --gpu --no-stop 2>&1 >/dev/null | tail -1 | rate generation)
+    pause; cpp=$(rust/target/release/brisk generate "$f" -f bench/prompt512.txt -n 1 -t 4 --warmup 2>&1 >/dev/null | tail -1 | rate prompt)
+    pause; ctg=$(rust/target/release/brisk generate "$f" -p Once -n 64 -t 4 --no-stop 2>&1 >/dev/null | tail -1 | rate generation)
+    pause; gpp=$(rust/target/release/brisk generate "$f" -f bench/prompt512.txt -n 1 --gpu --warmup 2>&1 >/dev/null | tail -1 | rate prompt)
+    pause; gtg=$(rust/target/release/brisk generate "$f" -p Once -n 64 --gpu --no-stop 2>&1 >/dev/null | tail -1 | rate generation)
     pause
     l=$(baselines/llama.cpp/build/bin/llama-bench -m "$f" -p 512 -n 64 -t 4 -ngl 0,99 -r 2 2>/dev/null | grep -E "pp512|tg64" | awk -F'|' '{gsub(/ /,"",$8); split($8,a,"±"); printf "%s ", a[1]}')
     read -r lcpp lctg lgpp lgtg <<< "$l"

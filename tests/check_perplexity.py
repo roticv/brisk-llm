@@ -44,7 +44,7 @@ def main():
     args = [a for a in sys.argv[1:] if a not in ("--update", "--gpu") and not a.startswith("--only=")]
     update = "--update" in sys.argv
     gpu = "--gpu" in sys.argv  # check the Metal backend against the same pins (Q4_0 files only)
-    brisk = args[0] if args else str(ROOT / "build-release" / "brisk")
+    brisk = args[0] if args else str(ROOT / "rust" / "target" / "release" / "brisk")
     pins = json.loads(PINS.read_text())
 
     failures = 0

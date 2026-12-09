@@ -13,7 +13,7 @@ validation, which reports out-of-bounds accesses). Each run must finish, and wit
 greedy sampling the target verifies every guess, so the text must equal the text
 generated without a draft.
 
-Usage: python3 tests/nonfinite_router.py [brisk binary]  (default build-release/brisk)
+Usage: python3 tests/nonfinite_router.py [brisk binary]  (default rust/target/release/brisk)
 Needs models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf (and its shards) and
 models/mtp-Qwen4-35B-A3B-Q8_0.gguf; skips when they are missing.
 """
@@ -73,7 +73,7 @@ def generate(brisk, draft, gpu):
 
 
 def main():
-    brisk = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "build-release" / "brisk"
+    brisk = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "rust" / "target" / "release" / "brisk"
     if not TRUNK.exists() or not HEAD.exists():
         print("nonfinite_router: Qwen4 or its prediction head is missing, skipped")
         return

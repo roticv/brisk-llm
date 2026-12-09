@@ -81,7 +81,7 @@ def main():
     if len(args) not in (1, 2):
         sys.exit(__doc__)
     model = args[0]
-    brisk = args[1] if len(args) == 2 else str(ROOT / "build-release" / "brisk")
+    brisk = args[1] if len(args) == 2 else str(ROOT / "rust" / "target" / "release" / "brisk")
     failures = 0
 
     with tempfile.TemporaryDirectory() as tmp:

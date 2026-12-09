@@ -34,7 +34,7 @@ def main():
     if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
     model = sys.argv[1]
-    brisk = sys.argv[2] if len(sys.argv) == 3 else str(ROOT / "build-release" / "brisk")
+    brisk = sys.argv[2] if len(sys.argv) == 3 else str(ROOT / "rust" / "target" / "release" / "brisk")
     failures = 0
     for text in TEXTS:
         ours = run([brisk, "perplexity", model, "-f", str(text)])

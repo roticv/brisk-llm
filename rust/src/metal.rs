@@ -1,8 +1,7 @@
 //! The GPU backend as the command line and the server take it: a function
 //! that starts a session for a loaded model (`MetalBackend`), which `main`
 //! passes in where the build has one (the `brisk-metal` crate, macOS only).
-//! The library itself does not depend on it, so the static library the C++
-//! tests and benchmarks link holds no Metal code.
+//! The library itself does not depend on it.
 
 use std::sync::Arc;
 

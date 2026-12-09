@@ -92,7 +92,7 @@ def main():
                     continue  # a template without tools: llama.cpp cannot place the tool turn either
                 print(f"{model.name}: llama.cpp cannot render {name} ({reason})")
                 break
-            ours_code, ours, ours_err = render(ROOT / "build-release" / "brisk", "template", model, request)
+            ours_code, ours, ours_err = render(ROOT / "rust" / "target" / "release" / "brisk", "template", model, request)
             if ours_code != 0:
                 if "tools" in request and (gemma4 or "<|im_start|>" not in theirs and "<|start_header_id|>" not in theirs
                                            or "no tool format" in ours_err):

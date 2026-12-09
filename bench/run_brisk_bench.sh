@@ -5,14 +5,14 @@
 # Run from the repo root.
 #
 # Env overrides:
-#   BRISK      path to brisk               (default: build-release/brisk)
+#   BRISK      path to brisk               (default: rust/target/release/brisk)
 #   MODELS     space-separated GGUFs        (default: the pure Q4_0 files in models/)
 #   THREADS    space-separated thread counts (default: perf cores and all cores on macOS, all cores on Linux)
 #   REPS       repetitions per test         (default: 5)
 #   DELAY      seconds between runs          (default: 20, lets a fanless machine cool down)
 set -euo pipefail
 
-BRISK=${BRISK:-build-release/brisk}
+BRISK=${BRISK:-rust/target/release/brisk}
 MODELS=${MODELS:-"models/Qwen3-0.6B-pure-Q4_0.gguf models/Qwen3-1.7B-pure-Q4_0.gguf"}
 REPS=${REPS:-5}
 DELAY=${DELAY:-20}

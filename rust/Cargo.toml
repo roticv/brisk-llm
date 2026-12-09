@@ -7,11 +7,8 @@ description = "brisk-llm's program: the command line, the GGUF parser, model con
 license = "MIT"
 publish = false
 
-# The library is also built as a static library for the C++ tests and
-# benchmarks (src/rust_ffi*.h declare what they call).
 [lib]
 name = "brisk_rs"
-crate-type = ["staticlib", "rlib"]
 
 [[bin]]
 name = "brisk"

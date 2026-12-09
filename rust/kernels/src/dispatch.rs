@@ -28,8 +28,7 @@ pub type Prepare = unsafe extern "C" fn(x: *const c_void, n: usize, blocks: usiz
 /// The bytes `Prepare` writes.
 pub type PreparedBytes = unsafe extern "C" fn(n: usize, blocks: usize) -> usize;
 
-/// A format's kernels, laid out as the C++ `brisk::kernels::KernelSet`.
-#[repr(C)]
+/// A format's kernels.
 #[derive(Clone, Copy)]
 pub struct KernelSet {
     pub matvec: Matvec,

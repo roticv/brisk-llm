@@ -3,7 +3,8 @@
 
 Usage: python3 tests/compare_tokenizer.py <model.gguf>
 
-Needs build/brisk and build/llama_ref (see tests/ref/build.sh).
+Needs rust/target/release/brisk (cd rust && cargo build --release) and
+build/llama_ref (see tests/ref/build.sh).
 """
 
 import pathlib
@@ -93,7 +94,7 @@ def main():
             data = text.encode("utf-8")
             f.write(struct.pack("<I", len(data)) + data)
         f.flush()
-        ours = run([str(ROOT / "build" / "brisk"), "tokenize", model, "--batch", f.name])
+        ours = run([str(ROOT / "rust" / "target" / "release" / "brisk"), "tokenize", model, "--batch", f.name])
         theirs = run([str(ROOT / "build" / "llama_ref"), "tokenize", model, f.name])
 
     if len(ours) != len(corpus) or len(theirs) != len(corpus):

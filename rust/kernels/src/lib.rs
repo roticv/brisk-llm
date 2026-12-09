@@ -1,12 +1,11 @@
 //! brisk-llm's quantised weight formats and CPU kernels: the block layouts
-//! (byte-compatible with GGUF/ggml and with the C++ structs in `src/quant.h`,
-//! which alias file bytes and which the Metal backend reads), their
-//! conversions, and the matrix-vector kernels with one implementation per
-//! instruction set, chosen at run time (`dispatch`).
+//! (byte-compatible with GGUF/ggml: they alias file bytes, and the Metal
+//! backend reads them), their conversions, and the matrix-vector kernels with
+//! one implementation per instruction set, chosen at run time (`dispatch`).
 //!
-//! The CPU engine (`brisk_engine`) calls these directly; the C++ (the Metal
-//! backend, the tests and benchmarks) through `brisk`'s `ffi_quant` and
-//! `ffi_kernels`. The functions take raw pointers, as the C++ API did.
+//! The CPU engine (`brisk_engine`) and `brisk`'s loader call these; the tests
+//! (`tests/`) and benchmarks (`examples/`) too. The functions take raw
+//! pointers, as the C++ API they replace did.
 //! Every `unsafe fn` here has the same contract: pointers are valid for the
 //! number of elements or blocks the arguments describe (`count` floats, or
 //! `count / block size` blocks; `rows * cols / block size` weight blocks and
@@ -51,8 +50,8 @@ pub const BLOCK_SIZE: usize = 32;
 pub const SUPER_BLOCK_SIZE: usize = 256;
 
 /// Storage formats of weight matrices the engine can multiply by, numbered as
-/// the C++ `brisk::WeightFormat`. The `x4`/`x16` formats are repacked at load
-/// time and never appear in files.
+/// the C++ `brisk::WeightFormat` was. The `x4`/`x16` formats are repacked at
+/// load time and never appear in files.
 #[allow(non_camel_case_types)]
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,6 +74,7 @@ pub enum WeightFormat {
 }
 
 impl WeightFormat {
+    /// Every format, in the order of their numbers.
     pub const ALL: [WeightFormat; 15] = [
         WeightFormat::F32,
         WeightFormat::Q4_0,
@@ -92,10 +92,6 @@ impl WeightFormat {
         WeightFormat::Q4_Kx4,
         WeightFormat::Q6_Kx4,
     ];
-
-    pub fn from_u32(v: u32) -> Option<WeightFormat> {
-        WeightFormat::ALL.get(v as usize).copied()
-    }
 
     /// Weights per block.
     pub fn block_elements(self) -> usize {
@@ -162,9 +158,12 @@ impl WeightFormat {
     }
 }
 
-// The block layouts. Each documents its format in src/quant.h; the sizes are
-// pinned here as there, and the C++ header asserts the same.
+// The block layouts, laid out exactly as in GGUF/ggml so that weights are used
+// straight from the file (the grouped ones are made at load); the sizes are
+// pinned below.
 
+/// 32 weights as 4-bit values in [0, 16) with a shared half-precision scale:
+/// weight = (q - 8) * d. The low nibbles hold weights 0-15, the high nibbles 16-31.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ4_0 {
@@ -172,6 +171,12 @@ pub struct BlockQ4_0 {
     pub qs: [u8; BLOCK_SIZE / 2],
 }
 
+/// One block from each of four consecutive rows, interleaved for the NEON
+/// kernels: 16-byte vector k (k = 0..3) covers rows 2(k/2) and 2(k/2)+1. Its
+/// bytes 0-7 hold row 2(k/2)'s elements 8(k%2)..+7 in the low nibbles and
+/// elements 16+8(k%2)..+7 in the high nibbles; bytes 8-15 the same for the
+/// next row. So one load, one AND and one shift give two vectors each holding
+/// [8 elements of row a | 8 elements of row b], the shape smmla and sdot want.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ4_0x4 {
@@ -179,6 +184,8 @@ pub struct BlockQ4_0x4 {
     pub qs: [u8; 64],
 }
 
+/// 32 values as signed 8-bit with a shared half-precision scale: value = q * d.
+/// Activations are quantised to this format before the integer dot products.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ8_0 {
@@ -186,6 +193,7 @@ pub struct BlockQ8_0 {
     pub qs: [i8; BLOCK_SIZE],
 }
 
+/// 32 weights as 4-bit values with a scale and an offset: weight = q * d + m.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ4_1 {
@@ -194,6 +202,8 @@ pub struct BlockQ4_1 {
     pub qs: [u8; BLOCK_SIZE / 2],
 }
 
+/// 32 weights as 5-bit values: the low 4 bits as in Q4_0, the fifth bit of
+/// weight i at bit i of qh (as a little-endian 32-bit word): weight = (q - 16) * d.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ5_0 {
@@ -202,6 +212,10 @@ pub struct BlockQ5_0 {
     pub qs: [u8; BLOCK_SIZE / 2],
 }
 
+/// Four Q5_0 rows' block: the low nibbles laid out as in Q4_0x4, and the
+/// fifth bits in qh, four bytes per 16-byte nibble vector k: byte 4k + i holds
+/// bit j for lane 8 (i % 2) + j of that vector's low-nibble (i < 2) or
+/// high-nibble (i >= 2) elements. weight = (q - 16) * d.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ5_0x4 {
@@ -210,6 +224,8 @@ pub struct BlockQ5_0x4 {
     pub qh: [u8; 16],
 }
 
+/// 256 weights in 8 sub-blocks of 32. Each sub-block has a 6-bit scale and
+/// 6-bit minimum packed into `scales`; weight = d * scale * q - dmin * min.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ4_K {
@@ -219,6 +235,9 @@ pub struct BlockQ4_K {
     pub qs: [u8; SUPER_BLOCK_SIZE / 2],
 }
 
+/// Q4_K with a fifth bit per weight: bit j of qh[i] (j = 2 * chunk for the
+/// low-nibble sub-block of chunk, 2 * chunk + 1 for the high-nibble one)
+/// is the high bit of weight i of that sub-block.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ5_K {
@@ -229,6 +248,8 @@ pub struct BlockQ5_K {
     pub qs: [u8; SUPER_BLOCK_SIZE / 2],
 }
 
+/// 256 weights as 6-bit values (low 4 bits in ql, high 2 in qh) in 16
+/// sub-blocks of 16 with signed 8-bit scales: weight = d * scale * (q - 32).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ6_K {
@@ -238,6 +259,9 @@ pub struct BlockQ6_K {
     pub d: u16,
 }
 
+/// 256 ternary weights (-1, 0, 1) as 2-bit values 0..2 with a half-precision
+/// scale: weight = (q - 1) * d. Bytes j..j+31 (j = 0 or 32) hold, in bit pairs
+/// 2l..2l+1 (l = 0..3), elements 128(j/32) + 32l + m for byte j + m.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockTQ2_0 {
@@ -245,6 +269,10 @@ pub struct BlockTQ2_0 {
     pub d: u16,
 }
 
+/// One TQ2_0 block from each of four consecutive rows, interleaved for smmla.
+/// For row pair rp (rows 2rp, 2rp+1), vector v (0..7) of qs[128 * rp ..] packs
+/// four chunks: bit pair 2l..2l+1 (l = 0..3) of its 16 bytes holds chunk
+/// c = 4v + l, i.e. [row 2rp elements 8c..8c+7 | row 2rp+1 elements 8c..8c+7].
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockTQ2_0x4 {
@@ -252,6 +280,11 @@ pub struct BlockTQ2_0x4 {
     pub d: [u16; 4],
 }
 
+/// Ternary weights of 16 consecutive rows, one 256-column block each, for the
+/// lookup-table kernel: the block's 128 column pairs, taken two at a time, give
+/// 64 chunks of 16 bytes; byte i of chunk k holds row i's index for pair 2k in
+/// the low nibble and for pair 2k + 1 in the high, the index being w0 * 3 + w1
+/// with the codes 0..2. Then the 16 rows' scales. Same bytes per row as TQ2_0.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockTQ2_0x16 {
@@ -259,6 +292,14 @@ pub struct BlockTQ2_0x16 {
     pub d: [u16; 16],
 }
 
+/// One Q4_K block from each of four consecutive rows, interleaved for the
+/// NEON kernels. A chunk is 8 consecutive elements of a row. For row pair rp
+/// (rows 2rp, 2rp+1) and sub-block sb (32 elements = chunks 0..3), the 32 bytes
+/// at qs[256 rp + 32 sb] are two 16-byte vectors v = 0, 1; byte k of vector v
+/// holds element k % 8 of chunk v (low nibble) and of chunk v + 2 (high
+/// nibble), of row 2rp for k < 8 and row 2rp+1 for k >= 8. So one load, one
+/// AND and one shift give two [row a chunk | row b chunk] vectors. Scales and
+/// minimums are copied per row unchanged.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ4_Kx4 {
@@ -268,6 +309,12 @@ pub struct BlockQ4_Kx4 {
     pub dmin: [u16; 4],
 }
 
+/// One Q6_K block from each of four consecutive rows. Per row pair rp and
+/// 64-element group g (chunks 0..7): `low[rp][g]` holds the low four bits of
+/// each value as four vectors, vector v's low nibbles being chunk v and its
+/// high nibbles chunk v + 4, rows split by halves as above; `high[rp][g]`
+/// holds the top two bits as two vectors, bit pair l (0..3) of vector v
+/// being chunk 4v + l. Values are 0..63 with the offset of 32 still included.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ6_Kx4 {
@@ -277,6 +324,8 @@ pub struct BlockQ6_Kx4 {
     pub d: [u16; 4],
 }
 
+/// Activations for the K-quants: 256 signed 8-bit values with a float scale,
+/// plus the sum of each group of 16, which the kernels need for the offsets.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BlockQ8_K {

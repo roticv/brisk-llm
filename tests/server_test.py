@@ -26,7 +26,7 @@ def main():
     if not MODEL.exists():
         print("server_test: model missing, skipped")
         return 0
-    proc = subprocess.Popen([str(ROOT / "build-release" / "brisk"), "serve", str(MODEL), "--port", str(PORT), "-t", "4", "--queue", "1"],
+    proc = subprocess.Popen([str(ROOT / "rust" / "target" / "release" / "brisk"), "serve", str(MODEL), "--port", str(PORT), "-t", "4", "--queue", "1"],
                             stderr=subprocess.DEVNULL)
     try:
         for _ in range(100):
@@ -185,7 +185,7 @@ def main():
     # thinking only on request, returned as reasoning_content.
     gemma = ROOT / "models" / "gemma-4-E2B-it-Q4_0.gguf"
     if gemma.exists():
-        proc = subprocess.Popen([str(ROOT / "build-release" / "brisk"), "serve", str(gemma), "--port", str(PORT), "-t", "4"],
+        proc = subprocess.Popen([str(ROOT / "rust" / "target" / "release" / "brisk"), "serve", str(gemma), "--port", str(PORT), "-t", "4"],
                                 stderr=subprocess.DEVNULL)
         try:
             for _ in range(200):

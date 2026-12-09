@@ -30,21 +30,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install tools (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
-
-      - name: Install tools (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ninja
-
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
 
-      # The workspace: the program (rust/), the CPU engine (rust/engine), the kernels (rust/kernels)
-      # and the Metal backend (rust/metal; its matmul tests run on the macOS runner's GPU).
+      # The workspace: the program (rust/), the CPU engine (rust/engine), the kernels (rust/kernels:
+      # every kernel set the runner's CPU has against a float reference) and the Metal backend
+      # (rust/metal; its matmul tests run on the macOS runner's GPU). Cargo is the only build: there
+      # is no C++ left, so the sanitizer build that covered it is gone too; the debug build below,
+      # with overflow checks and debug assertions everywhere, takes its place for the corpus replay.
       - name: Rust format, lints and tests
         working-directory: rust
         run: |
@@ -52,20 +47,24 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Sanitizer build and the C++ kernel tests
+      - name: Debug and release builds, and the benchmarks
+        working-directory: rust
         run: |
-          cmake -B build -G Ninja -DBRISK_SANITIZE=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          cmake --build build
-          ctest --test-dir build --output-on-failure
+          cargo build
+          cargo build --release
+          cargo build --release --examples
 
+      # Every file must be rejected or read cleanly: exit 0 or 1, no panic (brisk reports one as an
+      # "internal error"), no crash.
       - name: Replay the fuzz corpus through the parser
         run: |
-          for f in tests/fuzz_corpus/*; do build/brisk info "$f" > /dev/null 2>&1 || true; done
-
-      - name: Release build
-        run: |
-          cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-release
+          for f in tests/fuzz_corpus/*; do
+            code=0
+            rust/target/debug/brisk info "$f" > /dev/null 2> "$RUNNER_TEMP/replay.err" || code=$?
+            if [ "$code" -gt 1 ] || grep -q "Rust panic" "$RUNNER_TEMP/replay.err"; then
+              echo "$f: exit $code"; cat "$RUNNER_TEMP/replay.err"; exit 1
+            fi
+          done
 
       - name: Cache the test model
         id: model
@@ -95,32 +94,34 @@ jobs:
             https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_0.gguf
 
       - name: Perplexity against pinned values
-        run: python3 tests/check_perplexity.py build-release/brisk --only=Qwen3-0.6B-Q4_0.gguf
+        run: python3 tests/check_perplexity.py rust/target/release/brisk --only=Qwen3-0.6B-Q4_0.gguf
 
       - name: Perplexity against pinned values on the GPU
         if: runner.os == 'macOS'
-        run: python3 tests/check_perplexity.py build-release/brisk --gpu --only=Qwen3-0.6B-Q4_0.gguf
+        run: python3 tests/check_perplexity.py rust/target/release/brisk --gpu --only=Qwen3-0.6B-Q4_0.gguf
 
       - name: Smoke test generation
         run: |
-          build-release/brisk generate models/Qwen3-0.6B-Q4_0.gguf --chat --no-think \
+          rust/target/release/brisk generate models/Qwen3-0.6B-Q4_0.gguf --chat --no-think \
             -p "Name three primary colours." -n 24 -t 2
 
       - name: Server API test
         run: python3 tests/server_test.py
 
       # The release's Linux binary is static (one file for any aarch64 Linux, the Pi's
-      # included); build it here too, so a linking problem shows before a release tag.
+      # included: glibc linked in, a static-pie); build it here too, so a linking problem
+      # shows before a release tag. With an explicit target, RUSTFLAGS reaches only what is
+      # built for it, not the build scripts run on the host.
       - name: Static build, smoke test and server start (Linux)
         if: runner.os == 'Linux'
         run: |
-          cmake -B build-static -G Ninja -DCMAKE_BUILD_TYPE=Release -DBRISK_STATIC=ON
-          cmake --build build-static --target brisk-cli
-          file build-static/brisk
-          file build-static/brisk | grep -Eq "statically linked|static-pie linked"
-          build-static/brisk generate models/Qwen3-0.6B-Q4_0.gguf --chat --no-think \
+          (cd rust && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target aarch64-unknown-linux-gnu)
+          brisk=rust/target/aarch64-unknown-linux-gnu/release/brisk
+          file $brisk
+          file $brisk | grep -Eq "statically linked|static-pie linked"
+          $brisk generate models/Qwen3-0.6B-Q4_0.gguf --chat --no-think \
             -p "Name three primary colours." -n 8 -t 2
-          build-static/brisk serve models/Qwen3-0.6B-Q4_0.gguf --port 8091 -t 2 &
+          $brisk serve models/Qwen3-0.6B-Q4_0.gguf --port 8091 -t 2 &
           server=$!
           for i in $(seq 60); do curl -sf http://127.0.0.1:8091/health && break; sleep 1; done
           curl -sf http://127.0.0.1:8091/v1/chat/completions -H 'Content-Type: application/json' \
