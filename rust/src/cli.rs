@@ -486,6 +486,36 @@ fn write_piece(tokenizer: &Tokenizer, id: Token) -> Result<()> {
     }
 }
 
+/// Prints generated tokens: text pieces as they are, control tokens not at all,
+/// except that Inkling's thinking block (`<|content_thinking|>` ...
+/// `<|end_message|>`, both control tokens) is shown between `<think>` tags, as
+/// Qwen's reasoning prints, so it does not run into the answer.
+#[derive(Default)]
+struct Printer {
+    thinking: bool,
+}
+
+impl Printer {
+    fn show(&mut self, tokenizer: &Tokenizer, id: Token) -> Result<()> {
+        if !tokenizer.is_control(id) {
+            return write_piece(tokenizer, id);
+        }
+        match tokenizer.piece(id) {
+            Some(b"<|content_thinking|>") => {
+                self.thinking = true;
+                write_out(b"<think>\n");
+            }
+            Some(b"<|end_message|>") if self.thinking => {
+                self.thinking = false;
+                write_out(b"\n</think>\n\n");
+            }
+            _ => return Ok(()),
+        }
+        flush_out();
+        Ok(())
+    }
+}
+
 fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32> {
     let load_start = Instant::now();
     let files = Arc::new(open_files(&o.model_path)?);
@@ -604,6 +634,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
 
     let mut sampler = Sampler::new(o.sampler);
     let mut generated: Vec<Token> = Vec::new();
+    let mut printer = Printer::default();
 
     if let Some(drafter) = drafter.as_deref_mut() {
         let generate_start = Instant::now();
@@ -618,8 +649,8 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
         let mut done = o.max_tokens == 0 || (o.stop_at_end && tokenizer.is_end_of_generation(first));
         if !done {
             generated.push(first);
-            if !o.print_ids && !tokenizer.is_control(first) {
-                write_piece(&tokenizer, first)?;
+            if !o.print_ids {
+                printer.show(&tokenizer, first)?;
             }
             drafter.observe(&*session, &[first]).or_fail()?;
         }
@@ -631,8 +662,8 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
                     break;
                 }
                 generated.push(next);
-                if !o.print_ids && !tokenizer.is_control(next) {
-                    write_piece(&tokenizer, next)?;
+                if !o.print_ids {
+                    printer.show(&tokenizer, next)?;
                 }
             }
         }
@@ -679,8 +710,8 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
             break;
         }
         generated.push(next);
-        if !o.print_ids && !tokenizer.is_control(next) {
-            write_piece(&tokenizer, next)?;
+        if !o.print_ids {
+            printer.show(&tokenizer, next)?;
         }
         // The logits after the final token are never used, so skip computing them.
         if generated.len() < o.max_tokens {

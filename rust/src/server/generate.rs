@@ -142,6 +142,10 @@ impl Session {
         let mut stopped_by_string = false;
         let mut reasoning = r.separate_reasoning && r.thinking_open; // inside a <think> block (the tags are single tokens)
         let mut call = false; // inside a <tool_call> block (Qwen: also single tokens)
+        // Inkling: after a <|message_model|> header, the text before the block's content tag
+        // (a call's function name, which its JSON repeats) is held until that tag.
+        let mut header = false;
+        let mut header_text: Vec<u8> = Vec::new();
         let mut skip_newlines = false; // the newlines the templates put after the tags are dropped
         let mut skip_channel_name = false; // Gemma 4: "thought\n" after <|channel>
         let mut flush = |g: &mut Generated, piece: &[u8], call: bool, reasoning: bool| {
@@ -192,11 +196,29 @@ impl Session {
                         | b"<|content_thinking|>"
                         | b"<|end_message|>"
                 );
+            // Inkling: <|message_model|>name<|content_invoke_tool_json|>{"name":..,"args":{..}}<|end_message|>
+            let inkling_call = r.tools && piece == b"<|content_invoke_tool_json|>";
+            if r.tools && tokenizer.is_control(next) {
+                if header && !inkling_call {
+                    // not a call: the held text (normally none) belongs to the block
+                    pending.extend_from_slice(&header_text);
+                }
+                header = piece == b"<|message_model|>";
+                header_text.clear();
+            } else if header {
+                header_text.extend_from_slice(piece);
+                if g.tokens < r.max_tokens {
+                    self.engine.eval(&[next])?;
+                }
+                continue;
+            }
             let call_tag = r.tools
-                && matches!(
-                    piece,
-                    b"<tool_call>" | b"</tool_call>" | b"<|tool_call>" | b"<tool_call|>"
-                );
+                && (inkling_call
+                    || (call && piece == b"<|end_message|>")
+                    || matches!(
+                        piece,
+                        b"<tool_call>" | b"</tool_call>" | b"<|tool_call>" | b"<tool_call|>"
+                    ));
             if think_tag || call_tag {
                 if !pending.is_empty() {
                     // Whatever was held back belongs to the block that just ended.
@@ -211,7 +233,7 @@ impl Session {
                     skip_channel_name = piece == b"<|channel>";
                 }
                 if call_tag {
-                    call = piece == b"<tool_call>" || piece == b"<|tool_call>";
+                    call = piece == b"<tool_call>" || piece == b"<|tool_call>" || inkling_call;
                     if call {
                         g.calls.push(Vec::new());
                     }
@@ -402,7 +424,9 @@ pub fn tool_calls_of(g: &mut Generated, r: &Request, id: &str) -> Result<Vec<Jso
             keep_in_text(g, &[b"<|tool_call>", &c, b"<tool_call|>"]);
             continue;
         }
-        if !add_call(&mut calls, r, id, &c, "arguments")? {
+        // Inkling's calls name their arguments "args".
+        let inkling = matches!(json::parse(&c), Some(j) if j.get("arguments").is_none() && j.get("args").is_some());
+        if !add_call(&mut calls, r, id, &c, if inkling { "args" } else { "arguments" })? {
             keep_in_text(g, &[b"<tool_call>\n", &c, b"\n</tool_call>"]);
         }
     }
@@ -461,12 +485,13 @@ mod tests {
                 r#"{"name": "other", "arguments": {}}"#,
                 "<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>",
                 "call:get_weather{city:<|\"|>Oslo<|\"|>}",
+                r#"{"name":"get_weather","args":{"city":"Lima"}}"#,
             ],
         );
         let calls = tool_calls_of(&mut g, &r, "chatcmpl-1").unwrap();
         assert_eq!(
             dumped(&calls),
-            r#"[{"id":"chatcmpl-1-0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\",\"n\":1.5}"}},{"id":"chatcmpl-1-1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Rome\",\"days\":3}"}},{"id":"chatcmpl-1-2","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Oslo\"}"}}]"#
+            r#"[{"id":"chatcmpl-1-0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\",\"n\":1.5}"}},{"id":"chatcmpl-1-1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Rome\",\"days\":3}"}},{"id":"chatcmpl-1-2","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Oslo\"}"}},{"id":"chatcmpl-1-3","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Lima\"}"}}]"#
         );
         assert_eq!(
             String::from_utf8(g.text).unwrap(),
