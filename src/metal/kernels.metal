@@ -826,7 +826,56 @@ inline void q8_0_subblock(device const uchar* row, uint sub, thread float4 (&v)[
     }
 }
 
-// Row stride in bytes of a format with 32-value sub-blocks: 2 = Q4_K, 3 = Q6_K, 4 = Q4_1, 5 = Q5_0, 6 = Q8_0, 7 = Q5_K.
+// NVFP4 (format 8, Inkling's experts): 64 values per 36-byte block, four
+// UE4M3 scales then 32 bytes of E2M1 codes; sub-block (of 16) s is bytes 8s ..
+// 8s + 7, their low nibbles its values 0-7 and the high nibbles 8-15. Decoded
+// as ggml's Metal backend does: the scale's top bit ignored, 0x7F reads as 0.
+inline float ue4m3_to_float(uint x) {
+    if (x == 0x7F) {
+        return 0.0f;
+    }
+    const uint e = (x >> 3) & 0xF, m = x & 7;
+    return e == 0 ? float(m) * (1.0f / 512.0f) : as_type<float>(((e + 120) << 23) | (m << 20));
+}
+
+// The E2M1 code in the low nibble of n times 2^-14, without a table: the
+// magnitude bits land in a half's exponent and mantissa (ggml's Metal decode).
+inline half e2m1_scaled(uint n) {
+    const half c = as_type<half>(ushort((n & 7) << 9));
+    return (n & 8) ? -c : c;
+}
+
+// The nibbles at `shift` (0: low, 4: high) of a word's four bytes, decoded: 0, 0.5, 1, 1.5, 2, 3, 4, 6, signed.
+inline float4 e2m1x4(uint w, uint shift) {
+    w >>= shift;
+    return float4(half4(e2m1_scaled(w), e2m1_scaled(w >> 8), e2m1_scaled(w >> 16), e2m1_scaled(w >> 24))) * 16384.0f;
+}
+
+// Sub-block (of 32) `sub`: half a block, two scaled sub-blocks of 16.
+inline void nvfp4_subblock(device const uchar* row, uint sub, thread float4 (&v)[8]) {
+    device const uchar* blk = row + (sub / 2) * 36;
+    const uint h = sub % 2;
+    device const uint* q = (device const uint*)(blk + 4 + 16 * h);
+    for (uint s = 0; s < 2; ++s) {
+        const float d = ue4m3_to_float(blk[2 * h + s]);
+        const uint a = q[2 * s], b = q[2 * s + 1];
+        v[4 * s + 0] = e2m1x4(a, 0) * d;
+        v[4 * s + 1] = e2m1x4(b, 0) * d;
+        v[4 * s + 2] = e2m1x4(a, 4) * d;
+        v[4 * s + 3] = e2m1x4(b, 4) * d;
+    }
+}
+
+// F32 rows (format 9: Inkling's router and loop controllers).
+inline void f32_subblock(device const uchar* row, uint sub, thread float4 (&v)[8]) {
+    device const float4* x = (device const float4*)(row + sub * 128);
+    for (uint k = 0; k < 8; ++k) {
+        v[k] = x[k];
+    }
+}
+
+// Row stride in bytes of a format with 32-value sub-blocks: 2 = Q4_K, 3 = Q6_K, 4 = Q4_1, 5 = Q5_0, 6 = Q8_0, 7 = Q5_K,
+// 8 = NVFP4, 9 = F32.
 inline ulong subblock_row_bytes(uint format, uint cols) {
     switch (format) {
         case 2:
@@ -839,6 +888,10 @@ inline ulong subblock_row_bytes(uint format, uint cols) {
             return (ulong)(cols / 32) * 20;
         case 5:
             return (ulong)(cols / 32) * 22;
+        case 8:
+            return (ulong)(cols / 64) * 36;
+        case 9:
+            return (ulong)cols * 4;
         default:
             return (ulong)(cols / 32) * 34;
     }
@@ -860,6 +913,12 @@ inline void subblock_dequant(uint format, device const uchar* row, uint sub, thr
             break;
         case 5:
             q5_0_subblock(row, sub, v);
+            break;
+        case 8:
+            nvfp4_subblock(row, sub, v);
+            break;
+        case 9:
+            f32_subblock(row, sub, v);
             break;
         default:
             q8_0_subblock(row, sub, v);
@@ -930,6 +989,20 @@ inline void subblock_half16(uint format, device const uchar* row, uint sub, uint
         q6k_half16(row, sub, high, v);
     } else if (format == 4) {
         q41_half16(row, sub, high, v);
+    } else if (format == 8) {
+        device const uchar* blk = row + (sub / 2) * 36;
+        const uint h = sub % 2;
+        device const uint* q = (device const uint*)(blk + 4 + 16 * h + 8 * high);
+        const float d = ue4m3_to_float(blk[2 * h + high]);
+        v[0] = half4(e2m1x4(q[0], 0) * d);
+        v[1] = half4(e2m1x4(q[1], 0) * d);
+        v[2] = half4(e2m1x4(q[0], 4) * d);
+        v[3] = half4(e2m1x4(q[1], 4) * d);
+    } else if (format == 9) {
+        device const float4* x = (device const float4*)(row + sub * 128 + 64 * high);
+        for (uint k = 0; k < 4; ++k) {
+            v[k] = half4(x[k]);
+        }
     } else {  // Q5_0: through the float sub-block (the tile is not its hot path)
         float4 full[8];
         subblock_dequant(format, row, sub, full);
@@ -1345,7 +1418,8 @@ kernel void matmul_tq2_0(device const uchar* w0 [[buffer(0)]], device const ucha
 // matrix loads are contiguous; each simdgroup then accumulates a 32-token x
 // 32-row quarter with 8x8 matrix multiplies. Each step's loads are issued
 // before the previous step's multiplies so they overlap.
-// The tile's weight format: 0 = Q4_0, 1 = TQ2_0, 2 = Q4_K, 3 = Q6_K, 4 = Q4_1, 5 = Q5_0, 6 = Q8_0 (a function constant, so each is its own pipeline).
+// The tile's weight format: 0 = Q4_0, 1 = TQ2_0, 2 = Q4_K, 3 = Q6_K, 4 = Q4_1, 5 = Q5_0, 6 = Q8_0, 7 = Q5_K, 8 = NVFP4,
+// 9 = F32 (rounded to half in the tile, as ggml's mul_mm does) (a function constant, so each is its own pipeline).
 constant uint kTileFormat [[function_constant(0)]];
 // Grouped (a mixture of experts): w is a stack of expert matrices
 // p.expert_bytes apart and the activation rows are sorted by expert; tile y

@@ -190,3 +190,144 @@ pub struct NgramConvParams {
     pub taps: u32,
     pub spacing: u32,
 }
+
+// ---- Inkling 2 (inkling.metal) ----
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InkNormParams {
+    pub dim: u32,
+    pub in_stride: u32,
+    pub out_stride: u32,
+    pub eps: f32,
+    pub has_weight: u32,
+    pub write_half: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InkMixParams {
+    pub dim: u32,
+    pub states: u32,
+    pub queries: u32,
+    pub first: u32,
+    pub slot_stride: u32,
+    pub out_stride: u32,
+    pub scale: f32,
+    pub pad: u32,
+    pub slots: [u32; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InkConvParams {
+    pub n: u32,
+    pub cols: u32,
+    pub taps: u32,
+    pub position: u32,
+    pub hist: u32,
+    pub channels: u32,
+    pub offset: u32,
+    pub heads: u32,
+    pub scale: f32,
+    pub mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InkQkvParams {
+    pub n: u32,
+    pub position: u32,
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub dim: u32,
+    pub rel: u32,
+    pub rows: u32,
+    pub full: u32,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub eps: f32,
+    pub inv_floor: f32,
+    pub alpha: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InkAttnParams {
+    pub n: u32,
+    pub position: u32,
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub dim: u32,
+    pub rows: u32,
+    pub window: u32,
+    pub extent: u32,
+    pub rel: u32,
+    pub splits: u32,
+    pub chunk: u32,
+    pub write_half: u32,
+    pub scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InkRouteParams {
+    pub n: u32,
+    pub experts: u32,
+    pub used: u32,
+    pub dim: u32,
+    pub direct: u32,
+    pub has_bias: u32,
+    pub w_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InkSituParams {
+    pub count: u32,
+    pub ff: u32,
+    pub beta: f32,
+    pub linear_beta: f32,
+    pub write_half: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InkCombineParams {
+    pub n: u32,
+    pub used: u32,
+    pub dim: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InkGemvParams {
+    pub rows: u32,
+    pub cols: u32,
+    pub n: u32,
+    pub expert_bytes: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InkCtrlParams {
+    pub n: u32,
+    pub dim: u32,
+    pub rank: u32,
+    pub count: u32,
+    pub region: u32,
+    pub eps: f32,
+    pub src: [u32; 3],
+    pub dst: [u32; 3],
+    pub msg: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InkNorm3Params {
+    pub dim: u32,
+    pub region: u32,
+    pub eps: f32,
+    pub write_half: u32,
+    pub src: [u32; 3],
+}

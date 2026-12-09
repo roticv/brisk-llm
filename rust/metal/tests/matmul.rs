@@ -4,7 +4,9 @@
 #![cfg(target_os = "macos")]
 
 use brisk_kernels::half::float_to_half;
-use brisk_kernels::{BlockQ4_0, BlockQ4_1, BlockQ4_K, BlockQ5_0, BlockQ5_K, BlockQ6_K, BlockQ8_0, WeightFormat, quant};
+use brisk_kernels::{
+    BlockNVFP4, BlockQ4_0, BlockQ4_1, BlockQ4_K, BlockQ5_0, BlockQ5_K, BlockQ6_K, BlockQ8_0, WeightFormat, quant,
+};
 
 /// A small deterministic generator (splitmix64).
 struct Rng(u64);
@@ -44,6 +46,8 @@ fn name(f: WeightFormat) -> &'static str {
         WeightFormat::Q4_K => "q4_k",
         WeightFormat::Q5_K => "q5_k",
         WeightFormat::Q6_K => "q6_k",
+        WeightFormat::NVFP4 => "nvfp4",
+        WeightFormat::F32 => "f32",
         _ => "?",
     }
 }
@@ -51,6 +55,11 @@ fn name(f: WeightFormat) -> &'static str {
 /// Random blocks of `format` for rows x cols, and their dequantised values.
 fn random_blocks(format: WeightFormat, rows: usize, cols: usize, rng: &mut Rng) -> (Vec<u8>, Vec<f32>) {
     let count = rows * cols;
+    if format == WeightFormat::F32 {
+        let values: Vec<f32> = (0..count).map(|_| rng.uniform(-0.5, 0.5)).collect();
+        let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        return (bytes, values);
+    }
     let block_bytes = format.block_bytes();
     let blocks = count / format.block_elements();
     let mut bytes = vec![0u8; blocks * block_bytes];
@@ -73,6 +82,18 @@ fn random_blocks(format: WeightFormat, rows: usize, cols: usize, rng: &mut Rng) 
                 blk[2..4].copy_from_slice(&dmin);
             }
             WeightFormat::Q6_K => blk[208..210].copy_from_slice(&d),
+            WeightFormat::NVFP4 => {
+                // UE4M3 scales about 1/64 to 1/8, with ggml's quirks among them: the top
+                // bit ignored, 0x7F (and 0) reading as zero.
+                for s in blk[..4].iter_mut() {
+                    *s = match rng.next() % 16 {
+                        0 => 0x7F,
+                        1 => 0,
+                        2 => 0x80 | (0x18 + (rng.next() % 16) as u8),
+                        _ => 0x18 + (rng.next() % 16) as u8,
+                    };
+                }
+            }
             _ => {}
         }
     }
@@ -90,6 +111,7 @@ fn random_blocks(format: WeightFormat, rows: usize, cols: usize, rng: &mut Rng) 
             WeightFormat::Q4_K => quant::dequantize_q4_k(src.cast::<BlockQ4_K>(), out, count),
             WeightFormat::Q5_K => quant::dequantize_q5_k(src.cast::<BlockQ5_K>(), out, count),
             WeightFormat::Q6_K => quant::dequantize_q6_k(src.cast::<BlockQ6_K>(), out, count),
+            WeightFormat::NVFP4 => quant::dequantize_nvfp4(src.cast::<BlockNVFP4>(), out, count),
             _ => unreachable!("no test blocks for {format:?}"),
         }
     }
@@ -239,4 +261,25 @@ fn q5_k() {
 #[test]
 fn q6_k() {
     other_format(WeightFormat::Q6_K);
+}
+
+#[test]
+fn nvfp4() {
+    other_format(WeightFormat::NVFP4);
+}
+
+/// F32 rows (Inkling's router and loop controllers): the gemv in float, the tile in half.
+#[test]
+fn f32_rows() {
+    if !device() {
+        return;
+    }
+    let f = WeightFormat::F32;
+    let mut ok = true;
+    ok &= check(f, 66, 1056, 1, false, false);
+    ok &= check(f, 130, 64, 3, false, false); // two sub-blocks a row (the controllers' gain and forget)
+    ok &= check(f, 64, 4608, 8, false, false);
+    ok &= check(f, 128, 2304, 70, true, false);
+    ok &= check(f, 2304, 64, 40, true, false);
+    assert!(ok);
 }

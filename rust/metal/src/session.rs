@@ -27,9 +27,12 @@ use objc2_metal::{
 
 use crate::params::*;
 use crate::{
-    Device, EXPERT_TILE, Library, Pipeline, SHADER_SOURCE, SPLIT_BELOW, describe, fail, kquant_format_id,
-    kquant_groups, kquant_token_block, specialised_pipeline, tile_pipeline,
+    Device, EXPERT_TILE, INKLING_SOURCE, Library, Pipeline, SHADER_SOURCE, SPLIT_BELOW, describe, fail,
+    kquant_format_id, kquant_groups, kquant_token_block, specialised_pipeline, tile_pipeline,
 };
+
+#[path = "inkling.rs"]
+mod inkling;
 
 type Buffer = ProtocolObject<dyn MTLBuffer>;
 type Encoder = ProtocolObject<dyn MTLComputeCommandEncoder>;
@@ -305,6 +308,8 @@ struct Kernels {
     attention_combine: Retained<Pipeline>,
     /// Qwen4's.
     k4: Option<Qwen4Kernels>,
+    /// Inkling 2's.
+    ink: Option<inkling::InkKernels>,
 }
 
 struct Qwen4Kernels {
@@ -542,11 +547,16 @@ impl<'a> Pass<'a> {
 
     #[inline]
     fn groups_2d(&self, x: usize, y: usize, size: usize) {
+        self.groups_3d(x, y, 1, size);
+    }
+
+    #[inline]
+    fn groups_3d(&self, x: usize, y: usize, z: usize, size: usize) {
         self.enc.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
                 width: x,
                 height: y,
-                depth: 1,
+                depth: z,
             },
             MTLSize {
                 width: size,
@@ -617,7 +627,9 @@ fn gemv_kind(f: WeightFormat) -> Gemv {
         | WeightFormat::Q6_K
         | WeightFormat::Q4_1
         | WeightFormat::Q5_0
-        | WeightFormat::Q8_0 => Gemv::KQuant,
+        | WeightFormat::Q8_0
+        | WeightFormat::NVFP4
+        | WeightFormat::F32 => Gemv::KQuant,
         _ => Gemv::Q4_0,
     }
 }
@@ -690,7 +702,7 @@ pub struct Session {
     library: Retained<Library>,
     k: Kernels,
     /// The tile kernel for a stack of expert matrices, by K-quant format id.
-    grouped_tiles: [Option<Retained<Pipeline>>; 8],
+    grouped_tiles: [Option<Retained<Pipeline>>; 10],
     s: Scratch,
     /// Blocks per mask row: the most a token can see.
     mask_stride: usize,
@@ -748,6 +760,8 @@ pub struct Session {
     /// Keeps the weights and the session's buffers resident (macOS 15 and later).
     residency: Option<Retained<ResidencySet>>,
     hidden_sink: Option<HiddenSink>,
+    /// Inkling 2: its weights, caches and scratch.
+    ink: Option<Box<inkling::Ink>>,
 }
 
 // SAFETY: the session is used from one thread at a time (its owner's); Metal
@@ -844,6 +858,7 @@ impl Session {
             placeholder,
             residency: None,
             hidden_sink: None,
+            ink: None,
             model,
         };
         session.map_weights()?;
@@ -883,6 +898,9 @@ impl Session {
     /// The tile kernels for the stacks of expert matrices (kGrouped), per weight
     /// format: built when the tiled path can run.
     fn grouped_tiles(&mut self) -> Result<()> {
+        if self.ink.is_some() {
+            return self.ink_grouped_tiles();
+        }
         if self.model.config.architecture != Architecture::Qwen4 || !self.tiles_fit {
             return Ok(());
         }
@@ -915,6 +933,9 @@ impl Session {
         }
         if c.architecture == Architecture::Qwen4 {
             return self.map_qwen4();
+        }
+        if c.architecture == Architecture::Inkling2 {
+            return self.map_inkling();
         }
         if c.ple_dim != 0 {
             self.ple_table = self.matrix(&model.ple_token_embedding, "per_layer_token_embd.weight")?;
@@ -1346,6 +1367,9 @@ impl Session {
     }
 
     fn allocate_scratch(&mut self) -> Result<()> {
+        if self.ink.is_some() {
+            return self.allocate_inkling();
+        }
         let model = Arc::clone(&self.model);
         let c = &model.config;
         let max_context = self.max_context;
@@ -1599,6 +1623,8 @@ impl Session {
             WeightFormat::Q4_1 => &k.matmul_mm_q41,
             WeightFormat::Q5_0 => &k.matmul_mm_q50,
             WeightFormat::Q8_0 => &k.matmul_mm_q80,
+            WeightFormat::NVFP4 => &k.ink.as_ref().expect("the Inkling kernels").tile_nvfp4,
+            WeightFormat::F32 => &k.ink.as_ref().expect("the Inkling kernels").tile_f32,
             _ => &k.matmul_mm,
         }
     }
@@ -2974,6 +3000,9 @@ impl Session {
 
     /// Encodes the batch of `n` tokens (already in the tokens buffer) into the pass.
     fn encode_batch(&self, p: &mut Pass, n: usize, all_logits: bool) {
+        if self.ink.is_some() {
+            return self.encode_inkling(p, n, all_logits);
+        }
         let c = &self.model.config;
         let s = &self.s;
         let embd = c.embedding_dim as usize;
@@ -3507,18 +3536,38 @@ impl Session {
                     v[3] as f64
                 ));
             }
-            report("x", &self.s.x, n * embd);
-            report("normed", &self.s.normed, n * embd);
-            let qdim = c.head_count as usize * c.head_dim as usize;
-            let kvdim = c.kv_head_count as usize * c.head_dim as usize;
-            let ff = c.feed_forward_dim as usize;
-            report("q", &self.s.q, n * qdim);
-            report("k_stage", &self.s.k_stage, n * kvdim);
-            report("attended", &self.s.attended, n * qdim);
-            report("proj", &self.s.proj, n * embd);
-            report("gate", &self.s.gate, n * ff);
+            if self.ink.is_some() {
+                report("x", &self.s.x, n * embd);
+            } else {
+                report("x", &self.s.x, n * embd);
+                report("normed", &self.s.normed, n * embd);
+                let qdim = c.head_count as usize * c.head_dim as usize;
+                let kvdim = c.kv_head_count as usize * c.head_dim as usize;
+                let ff = c.feed_forward_dim as usize;
+                report("q", &self.s.q, n * qdim);
+                report("k_stage", &self.s.k_stage, n * kvdim);
+                report("attended", &self.s.attended, n * qdim);
+                report("proj", &self.s.proj, n * embd);
+                report("gate", &self.s.gate, n * ff);
+            }
         }
-        if !c.mtp || self.head_logits {
+        if self.ink.is_some() {
+            let rows = if all_logits { n } else { 1 };
+            let vocab = self.output_rows();
+            let stride = self.ink_logit_stride(rows);
+            self.logits_out.resize(rows * vocab, 0.0);
+            let src = contents::<f32>(&self.s.logits);
+            for r in 0..rows {
+                // SAFETY: the logits buffer holds `rows` rows of `stride` floats (MAX_SCORED_TOKENS at most).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(r * stride),
+                        self.logits_out.as_mut_ptr().add(r * vocab),
+                        vocab,
+                    )
+                };
+            }
+        } else if !c.mtp || self.head_logits {
             let count = if all_logits { n } else { 1 } * self.output_rows();
             self.logits_out.resize(count, 0.0);
             // SAFETY: the logits buffer holds MAX_SCORED_TOKENS rows; count is at most that.
@@ -3571,8 +3620,15 @@ impl Session {
 /// Compiles the shaders and builds the session's pipelines.
 fn compile(device: &Device, mc: &ModelConfig) -> Result<(Retained<Library>, Kernels)> {
     let options = MTLCompileOptions::new();
+    // Inkling's kernels are compiled for its sessions only (the others' library is kernels.metal alone).
+    let inkling = mc.architecture == Architecture::Inkling2;
+    let source = if inkling {
+        format!("{SHADER_SOURCE}\n{INKLING_SOURCE}")
+    } else {
+        SHADER_SOURCE.to_string()
+    };
     let library = device
-        .newLibraryWithSource_options_error(&NSString::from_str(SHADER_SOURCE), Some(&options))
+        .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
         .map_err(|e| fail(format!("shader compilation failed: {}", describe(&e))))?;
     let pipeline = |name: &str| -> Result<Retained<Pipeline>> {
         let Some(function) = library.newFunctionWithName(&NSString::from_str(name)) else {
@@ -3682,6 +3738,11 @@ fn compile(device: &Device, mc: &ModelConfig) -> Result<(Retained<Library>, Kern
     } else {
         None
     };
+    let ink = if inkling {
+        Some(inkling::InkKernels::new(&pipeline, &tile)?)
+    } else {
+        None
+    };
     let kernels = Kernels {
         embed,
         embed_q4k,
@@ -3720,6 +3781,7 @@ fn compile(device: &Device, mc: &ModelConfig) -> Result<(Retained<Library>, Kern
         rope,
         attention_combine,
         k4,
+        ink,
     };
     Ok((library, kernels))
 }
@@ -3788,6 +3850,10 @@ impl Engine for Session {
     fn rollback(&mut self, position: usize) -> Result<()> {
         if position > self.position {
             return Err(fail("cannot roll forward"));
+        }
+        if self.ink.is_some() {
+            self.rollback_inkling(position);
+            return Ok(());
         }
         let mut position = position;
         if self.model.config.has_recurrent() && position != self.position {

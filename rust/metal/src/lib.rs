@@ -33,6 +33,8 @@ use objc2_metal::{
 
 /// The shader source, compiled by Metal at run time.
 const SHADER_SOURCE: &str = include_str!("../../../src/metal/kernels.metal");
+/// Inkling 2's kernels, appended to SHADER_SOURCE for its sessions only.
+const INKLING_SOURCE: &str = include_str!("../../../src/metal/inkling.metal");
 
 type Device = ProtocolObject<dyn MTLDevice>;
 type Library = ProtocolObject<dyn MTLLibrary>;
@@ -82,6 +84,8 @@ fn kquant_format_id(f: WeightFormat) -> u32 {
         WeightFormat::Q4_1 => 4,
         WeightFormat::Q5_0 => 5,
         WeightFormat::Q8_0 => 6,
+        WeightFormat::NVFP4 => 8,
+        WeightFormat::F32 => 9,
         _ => 0,
     }
 }
