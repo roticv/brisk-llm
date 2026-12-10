@@ -8,7 +8,7 @@ A small LLM inference engine in Rust (and Metal shaders), built for two machines
 - Weight formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, NVFP4 and the ternary TQ2_0. At load, matrices are repacked into the layout the machine's kernels want: four-row interleaved on CPUs with `i8mm`, and for ternary weights on CPUs without it a 16-row lookup-table layout (bitnet.cpp's method: per-token tables of pair sums read with `tbl`, no multiplier).
 - NEON kernels in three variants (baseline for the Cortex-A72, `dotprod`, `i8mm`/`smmla`), chosen at startup; batched prompt processing with banded, multi-token kernels for every format; a half-precision K/V cache; a thread pool that hands out work dynamically so efficiency cores help.
 - Metal backend (`--gpu`) for all of the above formats on Apple silicon: weights used in place from the memory map, K/V cache on the GPU, simdgroup-matrix kernels for prompts, one command buffer per batch; shaders compiled at startup, so no Metal toolchain is needed.
-- Image input for Qwen3.5 and Qwen4 with llama.cpp's vision projector files (`--mmproj`), encoded on the CPU or the GPU and checked against llama.cpp's libmtmd (see Images below).
+- Image input for Qwen3.5, Qwen4, Gemma 4 (E2B, E4B, 12B) and Inkling 2 with llama.cpp's vision projector files (`--mmproj`), encoded on the CPU or the GPU and checked against llama.cpp's libmtmd (see Images below).
 - An OpenAI-compatible server (`brisk serve`), a memory preflight that refuses a model that would swap, and `brisk pull` for the verified model files.
 - Models: Qwen3 (0.6B, 1.7B), Qwen2.5 (1.5B) and the DeepSeek-R1-Distill-Qwen 1.5B, Llama 3.2 (1B, 3B), Mistral 7B v0.3, SmolLM2 1.7B, Gemma 3 (1B, stock Q4_K_M and pure Q4_0 files), Gemma 4 (E2B, E4B, 12B), Phi-4-mini, LFM2 (1.2B), SmolLM3 3B, Qwen3.5 0.8B, Qwen4-35B-A3B (mixture of experts, hyper-connections, sparse attention and an n-gram embedding), Inkling 2 Mini (ggml-org's NVFP4 file: a 24-layer MoE whose layers 6-17 run three times per token, with attention residuals over depth, relative-position bias, short convolutions and loop controllers) and BitNet b1.58 2B4T — each checked against llama.cpp (tokenizer identical on the test corpus, perplexity, chat template) and pinned. Tokenizers: the Qwen, Llama 3, GPT-2/SmolLM and GPT-4o byte-level BPEs, the Llama/Mistral and Gemma 3 SentencePiece ones, Gemma 4's character BPE. `--chat` and the server apply each file's turn format.
 - Greedy and temperature/top-k/top-p sampling; speculative decoding with lookup (n-gram) or model drafting, or with Qwen4's own multi-token prediction head (`--draft models/mtp-Qwen4-35B-A3B-Q8_0.gguf`), exact with respect to greedy decoding where a verification batch rounds as single tokens do (checked on Qwen4: the GPU's small batches, and on the CPU up to 3 tokens; the CPU's i8mm tiles for 4 or more round differently).
@@ -58,7 +58,16 @@ Then point a chat front-end on another machine at `http://raspberrypi.local:8080
 
 ### Images
 
-With a vision projector (llama.cpp's `mmproj` GGUF files) brisk reads images: PNG and JPEG, decoded by memory-safe Rust (`png`, `zune-jpeg`), preprocessed and encoded as llama.cpp's libmtmd does it, and fed to the model in place of the image's placeholder tokens. Phase 1 covers the `qwen3vl_merger` encoder of Qwen3.5 and Qwen4 (with their multi-section rotary positions for image tokens), on the CPU and the GPU:
+With a vision projector (llama.cpp's `mmproj` GGUF files) brisk reads images: PNG and JPEG, decoded by memory-safe Rust (`png`, `zune-jpeg`), preprocessed and encoded as llama.cpp's libmtmd does it, and fed to the model in place of the image's placeholder tokens, on the CPU and the GPU. The encoders:
+
+| Projector (`mmproj` file) | Model | Encoder |
+|---|---|---|
+| `qwen3vl_merger` (ggml-org's Qwen3.5, unsloth's Qwen4) | Qwen3.5, Qwen4 | ViT with 2D rotary positions, 2 x 2 merger; image tokens at M-RoPE positions |
+| `gemma4v` (ggml-org's `mmproj-gemma-4-E2B-it-Q8_0.gguf`, `...-E4B-...`) | Gemma 4 E2B, E4B | ViT with clamped projections, 3 x 3 pooling; 70-1,120 tokens |
+| `gemma4uv` (ggml-org's `mmproj-gemma-4-12B-it-Q8_0.gguf`) | Gemma 4 12B | no transformer: 48 x 48 patches normalised and projected; the model attends among an image's tokens both ways (its sliding-window layers), so an image is one batch of at most 512 tokens, as llama.cpp's default micro-batch caps it |
+| `inkling2v` (ggml-org's `mmproj-Inkling-2-Mini-Q8_0.gguf`) | Inkling 2 Mini | ViT with a class token, 2 x 2 merge; the image padded, not resized, up to 4,096 tokens; in chat each image gets a message block of its own |
+
+Gemma 4's audio encoders (`gemma4a`, `gemma4ua`) share those files and are ignored: no audio input yet.
 
 ```
 curl -LO --output-dir models https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-Qwen3.5-0.8B-Q8_0.gguf
@@ -66,9 +75,11 @@ rust/target/release/brisk generate models/Qwen3.5-0.8B-Q4_0.gguf --mmproj models
     --image tests/images/shapes.png --chat --no-think -p "Describe this image."
 rust/target/release/brisk serve models/Qwen3.5-0.8B-Q4_0.gguf --mmproj models/mmproj-Qwen3.5-0.8B-Q8_0.gguf --gpu
 rust/target/release/brisk encode models/mmproj-Qwen3.5-0.8B-Q8_0.gguf tests/images/shapes.png   # sizes and encode time
+rust/target/release/brisk generate models/gemma-4-E2B-it-Q4_0.gguf --mmproj models/mmproj-gemma-4-E2B-it-Q8_0.gguf \
+    --image photo.jpg --chat -p "Describe this image in one sentence." --gpu
 ```
 
-An image goes where the prompt says `<__media__>`, or before the prompt (`--image` repeats for several). The server takes OpenAI `image_url` content parts with `data:` URLs (base64; remote URLs are not fetched); a conversation's later turns reuse the session's prefix, images compared by their bytes, and the last few encoded images are kept. Images are resized to the encoder's pixel budget (8 to 4,096 merged 32 x 32 patches for Qwen: an image larger than about 2048 x 2048 is scaled down); a 1-megapixel image is about 1,000 tokens. `--gpu` encodes on the GPU too. Not yet: Gemma 4's and Inkling's encoders, audio, video, `--draft` with images.
+An image goes where the prompt says `<__media__>`, or before the prompt (`--image` repeats for several). The server takes OpenAI `image_url` content parts with `data:` URLs (base64; remote URLs are not fetched); a conversation's later turns reuse the session's prefix, images compared by their bytes, and the last few encoded images are kept. Images are resized to the encoder's pixel budget (8 to 4,096 merged 32 x 32 patches for Qwen: an image larger than about 2048 x 2048 is scaled down, a 1-megapixel image is about 1,000 tokens; Gemma 4: 70 to 1,120 tokens of 48 x 48 pixels, 512 for the 12B; Inkling: tokens of 40 x 40 pixels at the image's own size, up to 4,096). `--gpu` encodes on the GPU too (`BRISK_CPU_IMAGE_ENCODER=1` keeps the encoder on the CPU). Not yet: audio, video, `--draft` with images.
 
 ### The GPU
 

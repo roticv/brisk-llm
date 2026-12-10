@@ -128,6 +128,35 @@ Correctness against llama.cpp (same files; brisk's KV cache is half precision, t
 - Qwen4-35B-A3B, two images: embeddings 0.999999 (PNG) and 0.99984 (JPEG decode) on both backends. Its logits differ between engines by more for text alone (cosine 0.91-0.93 on a 100-token text prompt) than with an image (0.96-0.97 GPU, 0.87-0.97 CPU); llama.cpp's own CPU and Metal backends: 0.96. Descriptions correct on every image tried.
 - Text-only output byte-identical to the build before image input (56243b7) for all 24 model files in `models/`, CPU and GPU, three prompts each (144 of 144).
 
+### Image input, phase 2: Gemma 4 and Inkling 2 (M4, 2026-12-09)
+
+Files: ggml-org's `mmproj-gemma-4-E2B-it-Q8_0.gguf` (`gemma4v`, 16 blocks x 768) with `gemma-4-E2B-it-Q4_0.gguf`, `mmproj-gemma-4-12B-it-Q8_0.gguf` (`gemma4uv`, no blocks) with `gemma-4-12B-it-Q4_0.gguf`, `mmproj-Inkling-2-Mini-Q8_0.gguf` (`inkling2v`, 23 blocks x 1024) with `Inkling-2-Mini-NVFP4.gguf`. Prompts: each file's chat template with "Describe this image." (Gemma 4) or Inkling's chat prompt with the image in its own message block; the JPEG test images as stb_image decodes them, saved as PNG, so both sides see the same RGB (with brisk's own JPEG decode the embeddings differ by a cosine of 0.9992-0.9996).
+
+Image encode time (preprocessing and the encoder, the language model not included), brisk `encode` against llama.cpp's libmtmd (`tests/ref/mtmd_ref`), alternating, 20 s pauses, medians of 3, under `caffeinate -dims`; CPU 4 threads on both. `sunset.jpg` is 640 x 360; `large.png` 2600 x 1800 (Gemma 4 E2B: 1920 x 1296, 9,720 patches; 12B: 1296 x 864 under its 512-token cap; Inkling: 2600 x 1800 padded to 2600 x 1800, 11,700 patches); the photo 768 x 432 (Inkling: 880 patches).
+
+| Projector | Image | Tokens | brisk CPU | llama.cpp CPU | brisk GPU | llama.cpp Metal |
+|---|---|---|---|---|---|---|
+| Gemma 4 E2B `gemma4v` Q8_0 (16 x 768) | sunset | 104 | 0.811 s | 1.167 s | 0.173 s | 0.164 s |
+| Gemma 4 E2B | large | 1,080 | 38.0 s | 33.3 s | 3.77 s | 3.66 s |
+| Gemma 4 12B `gemma4uv` Q8_0 | sunset | 104 | 0.043 s | 0.057 s | 0.019 s | 0.022 s |
+| Gemma 4 12B | large | 486 | 0.165 s | 0.277 s | 0.069 s | 0.055 s |
+| Inkling `inkling2v` Q8_0 (23 x 1024) | sunset | 144 | 0.929 s | 1.202 s | 0.201 s | 0.198 s |
+| Inkling | photo | 220 | 1.69 s | 1.81 s | 0.307 s | 0.309 s |
+| Inkling | large | 2,925 | | | 13.6 s | 13.2 s |
+
+On ordinary images brisk's CPU encoders are 1.1-1.7x llama.cpp's; on a 9,720-patch image 0.88x (attention, as for Qwen). On the GPU they are level with llama.cpp's Metal backend (0.8-1.16x; the 12B's encoder is a few products of a few milliseconds). The Pi 4 encodes Gemma 4 E2B's 80-token `shapes.png` in 9.6 s, `sunset.jpg` (104 tokens) in 13.4 s and a 144-token photo in 20.4 s, and describes them as the Mac does (prompt 8 tokens/s, generation 2.2 tokens/s).
+
+Correctness against llama.cpp (prompt tokens identical in every run; brisk's KV cache half precision, the reference's float):
+
+- **Pixels**: identical to llama.cpp's on every PNG (Gemma 4 and Inkling at the F16 of llama.cpp's patch input, the 12B's F32 exactly). Gemma 4 rounds sides half away from zero where Qwen rounds half to even; Inkling pads instead of resizing.
+- **Gemma 4 E2B, GPU vs Metal**, six images, 60 greedy tokens: embeddings cosine 0.9999998-0.9999999 (min row 0.999996), logits after the prompt 0.9999986-0.9999997, same top token, greedy 60/60 on all six; `large.png` (1,080 tokens, two GPU batches) 0.9999998 / 0.9999995, 30/30.
+- **Gemma 4 E2B, CPU vs CPU** (8-bit activations both sides): embeddings 0.99954-0.99985 (llama.cpp's own CPU against its Metal: 0.99978), logits 0.9982-0.9996, same top token on all; greedy 60/60 on five images, 16 and 46 on two (sunset: llama.cpp's language model fed brisk's rows keeps its own token at that step, a near tie on the CPU side; tiny: llama.cpp's own CPU and Metal agree for 6 tokens).
+- **Gemma 4 12B** (the image attended both ways in the sliding layers): GPU embeddings cosine 1.0000000, logits 0.9999992-0.9999998, greedy identical on all six images and on `large.png` (486 tokens, capped like llama.cpp at 512); CPU logits 0.99962-0.99970, greedy identical. Evaluating the image causally instead drops the logits' cosine to 0.94: the mask matters.
+- **Inkling 2 Mini**: GPU embeddings 0.9999992-0.9999996, logits 0.99993-0.99998, greedy 40/40 on two images and 22/40 on the third, where llama.cpp's own CPU and Metal split at the same token; CPU embeddings 0.99968-0.99981 (llama.cpp's CPU vs Metal 0.99964), logits 0.99995-0.99999, greedy 40/40 on all three.
+- **Descriptions**: correct on all six test images and three photos (Earth and Moon from orbit, terraced rice paddies, Death Valley badlands) on both backends for all three models.
+- **Unchanged paths**: every model's text-only output byte-identical to the build before (52fbed5) for the 24 model files in `models/`, CPU and GPU, three prompts each (144 of 144), and Qwen3.5's and Qwen4's image output too (four images, two prompts, both backends: 32 of 32).
+- Also checked: Gemma 4 E4B with its `gemma4v` file (GPU vs Metal: embeddings 0.9999998, logits 0.9999999, greedy 40/40 on two images), and the 12B with unsloth's `mmproj-F16` (the same encoder; 30/30 against llama.cpp on that file).
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |
