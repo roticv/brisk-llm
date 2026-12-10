@@ -1341,30 +1341,34 @@ impl Session {
         let states = b(&ink.states);
         let region = MAX_BATCH * embd * 4;
 
-        p.pipeline(&self.k.embed_q80);
-        p.set(&self.token_embd, 0);
-        p.set_b(self.s.tokens.as_deref(), 1);
-        p.set_b(x, 2);
-        let embd32 = embd as u32;
-        p.bytes(&embd32, 3);
-        let one = 1.0f32;
-        p.bytes(&one, 4);
-        p.threads_2d(embd / 32, n, 32);
-        self.ink_norm(
-            p,
-            x,
-            0,
-            embd,
-            Some(&ink.embedding_norm),
-            c.rms_epsilon,
-            x,
-            None,
-            0,
-            embd,
-            n,
-            false,
-        );
-        p.checkpoint("embed");
+        // The normalised token embeddings; an image's rows (copied into x by
+        // eval_batch) as they are, as llama.cpp takes raw embeddings.
+        if self.image_rows.is_null() {
+            p.pipeline(&self.k.embed_q80);
+            p.set(&self.token_embd, 0);
+            p.set_b(self.s.tokens.as_deref(), 1);
+            p.set_b(x, 2);
+            let embd32 = embd as u32;
+            p.bytes(&embd32, 3);
+            let one = 1.0f32;
+            p.bytes(&one, 4);
+            p.threads_2d(embd / 32, n, 32);
+            self.ink_norm(
+                p,
+                x,
+                0,
+                embd,
+                Some(&ink.embedding_norm),
+                c.rms_epsilon,
+                x,
+                None,
+                0,
+                embd,
+                n,
+                false,
+            );
+            p.checkpoint("embed");
+        }
 
         let mut blocks: Vec<usize> = Vec::new();
         let mut free: Vec<usize> = (1..STATE_SLOTS).rev().collect();

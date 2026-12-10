@@ -32,6 +32,9 @@ pub struct ImageInput<'a> {
     pub rows: &'a [f32],
     pub width: usize,
     pub height: usize,
+    /// The rows attend to each other in both directions (Gemma 4's gemma4uv:
+    /// the sliding-window layers), so the image is evaluated in one batch.
+    pub bidirectional: bool,
 }
 
 pub trait Engine {
@@ -54,7 +57,8 @@ pub trait Engine {
     /// Appends an image: its rows take the places of width x height tokens
     /// (positions advance by that many), and the logits after the last are
     /// returned. How the model positions them is the session's (Qwen3.5 and
-    /// Qwen4: `crate::mrope`). Models without image input fail.
+    /// Qwen4: `crate::mrope`; Gemma 4 and Inkling: one position per row).
+    /// Models without image input fail.
     fn eval_image(&mut self, _image: &ImageInput) -> Result<&[f32]> {
         Err(Error("this model does not take image input".to_string()))
     }

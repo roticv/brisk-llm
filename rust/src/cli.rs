@@ -88,7 +88,8 @@ generate options:
                         own prediction head (Qwen4: mtp-*.gguf), or by looking up
                         repeats in the text (greedy sampling only)
   --draft-tokens <k>    guesses per round (default 5; 1 for a prediction head)
-  --mmproj <file>       a vision projector for the model (llama.cpp's mmproj GGUF: Qwen3.5, Qwen4)
+  --mmproj <file>       a vision projector for the model (llama.cpp's mmproj GGUF: Qwen3.5, Qwen4,
+                        Gemma 4, Inkling 2)
   --image <file>        a PNG or JPEG image (repeatable); it goes where the prompt says <__media__>,
                         or before the prompt
 ";

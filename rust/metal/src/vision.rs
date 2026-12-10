@@ -1,9 +1,10 @@
 //! A vision encoder on the GPU (`VisionEncoder`): the same computation as
-//! `brisk_engine::vision`'s CPU encoder, in float with the weights as the
-//! file has them (F32, F16, or Q8_0 dequantised as the tiles load), the
-//! kernels in `src/metal/vision.metal`. The weights are copied into GPU
-//! buffers once, when the encoder starts; each image is one command buffer.
-//! The patches (and their positions) are gathered on the CPU.
+//! `brisk_engine::vision`'s and `brisk_engine::vit`'s CPU encoders (Qwen's
+//! merger, Gemma 4's gemma4v and gemma4uv, Inkling's inkling2v), in float with
+//! the weights as the file has them (F32, F16, or Q8_0 dequantised as the
+//! tiles load), the kernels in `src/metal/vision.metal`. The weights are
+//! copied into GPU buffers once, when the encoder starts; each image is one
+//! command buffer. The patches (and their positions) are gathered on the CPU.
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -11,7 +12,8 @@ use std::sync::Arc;
 
 use brisk_engine::Result;
 use brisk_engine::model::Floats;
-use brisk_engine::vision::{Embeddings, ImageEncoder, Linear, Pixels, VisionModel, Weight};
+use brisk_engine::vision::{Clamp, Embeddings, ImageEncoder, Linear, Pixels, ProjectorKind, VisionModel, Weight};
+use brisk_engine::vit::{self, Gathered};
 use brisk_kernels::WeightFormat;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
@@ -47,6 +49,51 @@ struct GemmParams {
     batch_a: u32,
     batch_w: u32,
     batch_c: u32,
+    clamp: u32,
+    in_lo: f32,
+    in_hi: f32,
+    out_lo: f32,
+    out_hi: f32,
+}
+
+impl GemmParams {
+    /// No clamp (the clamp fields unused).
+    #[allow(clippy::too_many_arguments)]
+    fn plain(
+        n: usize,
+        rows: usize,
+        k: usize,
+        lda: usize,
+        ldw: usize,
+        ldc: usize,
+        w_kind: u32,
+        w_transposed: u32,
+        has_bias: u32,
+        alpha: f32,
+        batch: [usize; 3],
+    ) -> GemmParams {
+        GemmParams {
+            n: n as u32,
+            rows: rows as u32,
+            k: k as u32,
+            lda: lda as u32,
+            ldw: ldw as u32,
+            ldc: ldc as u32,
+            w_kind,
+            w_transposed,
+            has_bias,
+            accumulate: 0,
+            alpha,
+            batch_a: batch[0] as u32,
+            batch_w: batch[1] as u32,
+            batch_c: batch[2] as u32,
+            clamp: 0,
+            in_lo: 0.0,
+            in_hi: 0.0,
+            out_lo: 0.0,
+            out_hi: 0.0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -62,6 +109,28 @@ struct RopeParams {
     n: u32,
     heads: u32,
     d: u32,
+    mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RmsParams {
+    dim: u32,
+    per: u32,
+    ld: u32,
+    has_w: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PoolParams {
+    px: u32,
+    py: u32,
+    k: u32,
+    dim: u32,
+    scale: f32,
+    has_std: u32,
 }
 
 /// A projection's weights on the GPU.
@@ -74,15 +143,30 @@ struct GpuLinear {
     bias: Option<Retained<Buffer>>,
     rows: usize,
     cols: usize,
+    clamp: Option<Clamp>,
 }
 
+type Buf = Retained<Buffer>;
+
 struct GpuLayer {
-    ln1_w: Retained<Buffer>,
-    ln1_b: Retained<Buffer>,
-    qkv: GpuLinear,
+    ln1_w: Buf,
+    /// LayerNorm biases (Qwen, Inkling); Gemma 4's norms are RMS norms.
+    ln1_b: Option<Buf>,
+    /// Qwen's fused q | k | v, or the separate ones.
+    qkv: Option<GpuLinear>,
+    q: Option<GpuLinear>,
+    k: Option<GpuLinear>,
+    v: Option<GpuLinear>,
+    q_norm: Option<Buf>,
+    k_norm: Option<Buf>,
     out: GpuLinear,
-    ln2_w: Retained<Buffer>,
-    ln2_b: Retained<Buffer>,
+    attn_post: Option<Buf>,
+    ffn_post: Option<Buf>,
+    ls1: Option<Buf>,
+    ls2: Option<Buf>,
+    ln2_w: Buf,
+    ln2_b: Option<Buf>,
+    gate: Option<GpuLinear>,
     up: GpuLinear,
     down: GpuLinear,
 }
@@ -126,6 +210,12 @@ struct Kernels {
     add: Retained<Pipeline>,
     rope: Retained<Pipeline>,
     softmax: Retained<Pipeline>,
+    rms: Retained<Pipeline>,
+    gelu_erf: Retained<Pipeline>,
+    geglu: Retained<Pipeline>,
+    mul_rows: Retained<Pipeline>,
+    pool: Retained<Pipeline>,
+    merge: Retained<Pipeline>,
 }
 
 /// The GPU encoder of one projector's model.
@@ -136,10 +226,16 @@ pub struct VisionEncoder {
     k: Kernels,
     patch: GpuLinear,
     layers: Vec<GpuLayer>,
-    post_w: Retained<Buffer>,
-    post_b: Retained<Buffer>,
-    merger_in: GpuLinear,
+    post_w: Option<Buf>,
+    post_b: Option<Buf>,
+    merger_in: Option<GpuLinear>,
     merger_out: GpuLinear,
+    /// Inkling's pre-block LayerNorm.
+    pre_ln: Option<(Buf, Buf)>,
+    /// gemma4uv's patch LayerNorms.
+    patch_norms: Option<[(Buf, Buf); 3]>,
+    /// gemma4v's optional standardisation of the pooled rows.
+    std: Option<(Buf, Buf)>,
 }
 
 // SAFETY: used from one thread at a time (its owner's); Metal objects do not
@@ -213,8 +309,15 @@ impl VisionEncoder {
             add: pipeline("vit_add")?,
             rope: pipeline("vit_rope")?,
             softmax: pipeline("vit_softmax")?,
+            rms: pipeline("vit_rms_norm")?,
+            gelu_erf: pipeline("vit_gelu_erf")?,
+            geglu: pipeline("vit_geglu")?,
+            mul_rows: pipeline("vit_mul_rows")?,
+            pool: pipeline("vit_pool")?,
+            merge: pipeline("vit_merge")?,
         };
         let floats = |v: &Floats| copy(&device, v.as_ptr().cast(), v.len() * 4);
+        let maybe = |v: &Floats| -> Result<Option<Buf>> { if v.is_empty() { Ok(None) } else { floats(v).map(Some) } };
         let linear = |l: &Linear| -> Result<GpuLinear> {
             let (weight, kind, ldw) = match l.weight {
                 Weight::F32(w) => (copy(&device, w.as_ptr().cast(), l.rows * l.cols * 4)?, 0, l.cols),
@@ -241,27 +344,68 @@ impl VisionEncoder {
                 bias,
                 rows: l.rows,
                 cols: l.cols,
+                clamp: l.clamp,
             })
         };
+        let opt_linear =
+            |l: &Linear| -> Result<Option<GpuLinear>> { if l.is_none() { Ok(None) } else { linear(l).map(Some) } };
+        let pair = |w: &Floats, b: &Floats| -> Result<Option<(Buf, Buf)>> {
+            if w.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some((floats(w)?, floats(b)?)))
+            }
+        };
+        if model.config.kind != ProjectorKind::Qwen3VlMerger
+            && model.config.layer_count != 0
+            && attention_blocks(model.config.head_dim()).is_none()
+        {
+            return Err(fail(
+                "the GPU encoder takes heads of at most 128 (a multiple of 8) for this projector",
+            ));
+        }
         let mut layers = Vec::with_capacity(model.layers.len());
         for l in &model.layers {
             layers.push(GpuLayer {
                 ln1_w: floats(&l.ln1_weight)?,
-                ln1_b: floats(&l.ln1_bias)?,
-                qkv: linear(&l.qkv)?,
+                ln1_b: maybe(&l.ln1_bias)?,
+                qkv: opt_linear(&l.qkv)?,
+                q: opt_linear(&l.q)?,
+                k: opt_linear(&l.k)?,
+                v: opt_linear(&l.v)?,
+                q_norm: maybe(&l.q_norm)?,
+                k_norm: maybe(&l.k_norm)?,
                 out: linear(&l.out)?,
+                attn_post: maybe(&l.attn_post_norm)?,
+                ffn_post: maybe(&l.ffn_post_norm)?,
+                ls1: maybe(&l.ls1)?,
+                ls2: maybe(&l.ls2)?,
                 ln2_w: floats(&l.ln2_weight)?,
-                ln2_b: floats(&l.ln2_bias)?,
+                ln2_b: maybe(&l.ln2_bias)?,
+                gate: opt_linear(&l.gate)?,
                 up: linear(&l.up)?,
                 down: linear(&l.down)?,
             });
         }
+        let patch_norms = if model.patch_norms[0].0.is_empty() {
+            None
+        } else {
+            let [a, b, c] = &model.patch_norms;
+            Some([
+                (floats(&a.0)?, floats(&a.1)?),
+                (floats(&b.0)?, floats(&b.1)?),
+                (floats(&c.0)?, floats(&c.1)?),
+            ])
+        };
         Ok(VisionEncoder {
             patch: linear(&model.patch)?,
-            post_w: floats(&model.post_ln_weight)?,
-            post_b: floats(&model.post_ln_bias)?,
-            merger_in: linear(&model.merger_in)?,
+            post_w: maybe(&model.post_ln_weight)?,
+            post_b: maybe(&model.post_ln_bias)?,
+            merger_in: opt_linear(&model.merger_in)?,
             merger_out: linear(&model.merger_out)?,
+            pre_ln: pair(&model.pre_ln_weight, &model.pre_ln_bias)?,
+            patch_norms,
+            std: pair(&model.std_bias, &model.std_scale)?,
             layers,
             model,
             device,
@@ -331,29 +475,33 @@ fn threads(enc: &Encoder, count: usize) {
 struct At<'a>(&'a Buffer, usize);
 
 impl VisionEncoder {
-    /// c (n x rows, stride ldc) = a (n x l.cols) l^T + bias.
+    /// c (n x rows, stride ldc) = a (n x l.cols) l^T + bias (a clamped projection's input and product clamped).
     fn linear(&self, enc: &Encoder, l: &GpuLinear, a: At, n: usize, c: At, ldc: usize) {
         enc.setComputePipelineState(&self.k.gemm[l.kind as usize]);
         set(enc, a.0, a.1 * 4, 0);
         set(enc, &l.weight, 0, 1);
         set(enc, c.0, c.1 * 4, 2);
         set(enc, l.bias.as_deref().unwrap_or(&l.weight), 0, 3);
-        let p = GemmParams {
-            n: n as u32,
-            rows: l.rows as u32,
-            k: l.cols as u32,
-            lda: l.cols as u32,
-            ldw: l.ldw,
-            ldc: ldc as u32,
-            w_kind: l.kind,
-            w_transposed: 0,
-            has_bias: l.bias.is_some() as u32,
-            accumulate: 0,
-            alpha: 1.0,
-            batch_a: 0,
-            batch_w: 0,
-            batch_c: 0,
-        };
+        let mut p = GemmParams::plain(
+            n,
+            l.rows,
+            l.cols,
+            l.cols,
+            l.ldw as usize,
+            ldc,
+            l.kind,
+            0,
+            l.bias.is_some() as u32,
+            1.0,
+            [0, 0, 0],
+        );
+        if let Some(cl) = l.clamp {
+            p.clamp = 1;
+            p.in_lo = cl.in_min;
+            p.in_hi = cl.in_max;
+            p.out_lo = cl.out_min;
+            p.out_hi = cl.out_max;
+        }
         bytes(enc, &p, 4);
         groups(enc, l.rows.div_ceil(64), n.div_ceil(64), 1, 128);
     }
@@ -417,22 +565,19 @@ impl VisionEncoder {
             set(e, qkv, embd * 4, 1);
             set(e, scores, 0, 2);
             set(e, qkv, 0, 3);
-            let qk = GemmParams {
-                n: rows as u32,
-                rows: n as u32,
-                k: d as u32,
-                lda: (3 * embd) as u32,
-                ldw: (3 * embd) as u32,
-                ldc: n as u32,
-                w_kind: 0,
-                w_transposed: 0,
-                has_bias: 0,
-                accumulate: 0,
-                alpha: 1.0 / (d as f32).sqrt(),
-                batch_a: d as u32,
-                batch_w: d as u32,
-                batch_c: (rows * n) as u32,
-            };
+            let qk = GemmParams::plain(
+                rows,
+                n,
+                d,
+                3 * embd,
+                3 * embd,
+                n,
+                0,
+                0,
+                0,
+                1.0 / (d as f32).sqrt(),
+                [d, d, rows * n],
+            );
             bytes(e, &qk, 4);
             groups(e, n.div_ceil(64), rows.div_ceil(64), heads, 128);
             e.setComputePipelineState(&self.k.softmax);
@@ -445,22 +590,7 @@ impl VisionEncoder {
             set(e, qkv, 2 * embd * 4, 1);
             set(e, attended, q0 * embd * 4, 2);
             set(e, qkv, 0, 3);
-            let pv = GemmParams {
-                n: rows as u32,
-                rows: d as u32,
-                k: n as u32,
-                lda: n as u32,
-                ldw: (3 * embd) as u32,
-                ldc: embd as u32,
-                w_kind: 0,
-                w_transposed: 1,
-                has_bias: 0,
-                accumulate: 0,
-                alpha: 1.0,
-                batch_a: (rows * n) as u32,
-                batch_w: d as u32,
-                batch_c: d as u32,
-            };
+            let pv = GemmParams::plain(rows, d, n, n, 3 * embd, embd, 0, 1, 0, 1.0, [rows * n, d, d]);
             bytes(e, &pv, 4);
             groups(e, d.div_ceil(64), rows.div_ceil(64), heads, 128);
             q0 += rows;
@@ -470,6 +600,16 @@ impl VisionEncoder {
 
 impl ImageEncoder for VisionEncoder {
     fn encode(&mut self, pixels: &Pixels) -> Result<Embeddings> {
+        match self.model.config.kind {
+            ProjectorKind::Qwen3VlMerger => self.encode_qwen(pixels),
+            ProjectorKind::Gemma4V | ProjectorKind::Inkling2V => self.encode_vit(pixels),
+            ProjectorKind::Gemma4UV => self.encode_uv(pixels),
+        }
+    }
+}
+
+impl VisionEncoder {
+    fn encode_qwen(&mut self, pixels: &Pixels) -> Result<Embeddings> {
         let model = Arc::clone(&self.model);
         let c = &model.config;
         let p = c.patch_size as usize;
@@ -523,8 +663,9 @@ impl ImageEncoder for VisionEncoder {
             self.linear(e, &self.patch, At(&patches_b, 0), n, At(&hidden, 0), embd);
             self.add(e, &hidden, &positions_b, n * embd);
             for l in &self.layers {
-                self.layer_norm(e, &hidden, &normed, &l.ln1_w, &l.ln1_b, n);
-                self.linear(e, &l.qkv, At(&normed, 0), n, At(&qkv, 0), 3 * embd);
+                let (ln1_b, ln2_b) = (l.ln1_b.as_deref().unwrap(), l.ln2_b.as_deref().unwrap());
+                self.layer_norm(e, &hidden, &normed, &l.ln1_w, ln1_b, n);
+                self.linear(e, l.qkv.as_ref().unwrap(), At(&normed, 0), n, At(&qkv, 0), 3 * embd);
                 e.setComputePipelineState(&self.k.rope);
                 set(e, &qkv, 0, 0);
                 set(e, &angles_b, 0, 1);
@@ -534,6 +675,7 @@ impl ImageEncoder for VisionEncoder {
                         n: n as u32,
                         heads: heads as u32,
                         d: d as u32,
+                        mode: 0,
                     },
                     2,
                 );
@@ -569,14 +711,22 @@ impl ImageEncoder for VisionEncoder {
                 }
                 self.linear(e, &l.out, At(&attended, 0), n, At(&projected, 0), embd);
                 self.add(e, &hidden, &projected, n * embd);
-                self.layer_norm(e, &hidden, &normed, &l.ln2_w, &l.ln2_b, n);
+                self.layer_norm(e, &hidden, &normed, &l.ln2_w, ln2_b, n);
                 self.linear(e, &l.up, At(&normed, 0), n, At(&up, 0), ff);
                 self.gelu(e, &up, n * ff);
                 self.linear(e, &l.down, At(&up, 0), n, At(&projected, 0), embd);
                 self.add(e, &hidden, &projected, n * embd);
             }
-            self.layer_norm(e, &hidden, &normed, &self.post_w, &self.post_b, n);
-            self.linear(e, &self.merger_in, At(&normed, 0), groups_n, At(&mid, 0), merged);
+            let (post_w, post_b) = (self.post_w.as_deref().unwrap(), self.post_b.as_deref().unwrap());
+            self.layer_norm(e, &hidden, &normed, post_w, post_b, n);
+            self.linear(
+                e,
+                self.merger_in.as_ref().unwrap(),
+                At(&normed, 0),
+                groups_n,
+                At(&mid, 0),
+                merged,
+            );
             self.gelu(e, &mid, groups_n * merged);
             self.linear(e, &self.merger_out, At(&mid, 0), groups_n, At(&result, 0), out_dim);
             enc.endEncoding();
@@ -606,6 +756,408 @@ impl ImageEncoder for VisionEncoder {
             width: px / merge,
             height: py / merge,
             dim: out_dim,
+            bidirectional: c.bidirectional(),
         })
     }
+}
+
+impl VisionEncoder {
+    /// LayerNorm of n rows of `dim` with an explicit epsilon.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_norm_dim(&self, enc: &Encoder, x: At, out: At, w: &Buffer, b: &Buffer, n: usize, dim: usize, eps: f32) {
+        enc.setComputePipelineState(&self.k.layer_norm);
+        set(enc, x.0, x.1 * 4, 0);
+        set(enc, out.0, out.1 * 4, 1);
+        set(enc, w, 0, 2);
+        set(enc, b, 0, 3);
+        bytes(enc, &NormParams { dim: dim as u32, eps }, 4);
+        groups(enc, n, 1, 1, 256);
+    }
+
+    /// RMS norm of `rows` rows of `dim` from x into out (may be x): row r at
+    /// (r / per) * ld + (r % per) * dim floats past the operand's offset.
+    #[allow(clippy::too_many_arguments)]
+    fn rms(&self, enc: &Encoder, x: At, out: At, w: Option<&Buffer>, rows: usize, dim: usize, per: usize, ld: usize) {
+        enc.setComputePipelineState(&self.k.rms);
+        set(enc, x.0, x.1 * 4, 0);
+        set(enc, w.unwrap_or(x.0), 0, 1);
+        bytes(
+            enc,
+            &RmsParams {
+                dim: dim as u32,
+                per: per as u32,
+                ld: ld as u32,
+                has_w: w.is_some() as u32,
+                eps: self.model.config.eps,
+            },
+            2,
+        );
+        set(enc, out.0, out.1 * 4, 3);
+        // a simdgroup for a head's few values, eight for a row
+        groups(enc, rows, 1, 1, if dim <= 128 { 32 } else { 256 });
+    }
+
+    fn add_at(&self, enc: &Encoder, x: At, y: &Buffer, count: usize) {
+        enc.setComputePipelineState(&self.k.add);
+        set(enc, x.0, x.1 * 4, 0);
+        set(enc, y, 0, 1);
+        bytes(enc, &(count as u32), 2);
+        threads(enc, count);
+    }
+
+    fn mul_rows(&self, enc: &Encoder, x: &Buffer, w: &Buffer, dim: usize, count: usize) {
+        enc.setComputePipelineState(&self.k.mul_rows);
+        set(enc, x, 0, 0);
+        set(enc, w, 0, 1);
+        bytes(enc, &[dim as u32, count as u32], 2);
+        threads(enc, count);
+    }
+
+    fn unary(&self, enc: &Encoder, pipeline: &Pipeline, x: &Buffer, count: usize) {
+        enc.setComputePipelineState(pipeline);
+        set(enc, x, 0, 0);
+        bytes(enc, &(count as u32), 1);
+        threads(enc, count);
+    }
+
+    /// One block of Gemma 4 (RMS norms, mode 1 rotation, unscaled scores) or Inkling (LayerNorms, mode 2).
+    #[allow(clippy::too_many_arguments)]
+    fn vit_block(&self, e: &Encoder, l: &GpuLayer, b: &BlockBuffers, n: usize, gemma: bool) {
+        let c = &self.model.config;
+        let embd = c.embedding_dim as usize;
+        let heads = c.head_count as usize;
+        let d = c.head_dim();
+        let ff = c.feed_forward_dim as usize;
+        let norm = |w: &Buffer, bias: Option<&Buffer>| {
+            if gemma {
+                self.rms(e, At(&b.hidden, 0), At(&b.normed, 0), Some(w), n, embd, 1, embd);
+            } else {
+                self.layer_norm_dim(e, At(&b.hidden, 0), At(&b.normed, 0), w, bias.unwrap(), n, embd, c.eps);
+            }
+        };
+        norm(&l.ln1_w, l.ln1_b.as_deref());
+        for (i, lin) in [&l.q, &l.k, &l.v].into_iter().enumerate() {
+            self.linear(
+                e,
+                lin.as_ref().unwrap(),
+                At(&b.normed, 0),
+                n,
+                At(&b.qkv, i * embd),
+                3 * embd,
+            );
+        }
+        if let Some(qn) = &l.q_norm {
+            self.rms(e, At(&b.qkv, 0), At(&b.qkv, 0), Some(qn), n * heads, d, heads, 3 * embd);
+        }
+        if let Some(kn) = &l.k_norm {
+            self.rms(
+                e,
+                At(&b.qkv, embd),
+                At(&b.qkv, embd),
+                Some(kn),
+                n * heads,
+                d,
+                heads,
+                3 * embd,
+            );
+        }
+        e.setComputePipelineState(&self.k.rope);
+        set(e, &b.qkv, 0, 0);
+        set(e, &b.angles, 0, 1);
+        bytes(
+            e,
+            &RopeParams {
+                n: n as u32,
+                heads: heads as u32,
+                d: d as u32,
+                mode: if gemma { 1 } else { 2 },
+            },
+            2,
+        );
+        threads(e, n * 2 * heads * (d / 2));
+        if gemma {
+            self.rms(
+                e,
+                At(&b.qkv, 2 * embd),
+                At(&b.qkv, 2 * embd),
+                None,
+                n * heads,
+                d,
+                heads,
+                3 * embd,
+            );
+        }
+        let (qb, kb, mem) = attention_blocks(d).expect("checked when the encoder started");
+        let ap = AttnParams {
+            n: n as u32,
+            heads: heads as u32,
+            d: d as u32,
+            ld: (3 * embd) as u32,
+            out_ld: embd as u32,
+            scale: if gemma { 1.0 } else { 1.0 / (d as f32).sqrt() },
+            qb: qb as u32,
+            kb: kb as u32,
+        };
+        e.setComputePipelineState(&self.k.kv_half);
+        set(e, &b.qkv, 0, 0);
+        set(e, &b.k_half, 0, 1);
+        set(e, &b.v_half, 0, 2);
+        bytes(e, &ap, 3);
+        threads(e, n * embd);
+        e.setComputePipelineState(&self.k.attention);
+        set(e, &b.qkv, 0, 0);
+        set(e, &b.attended, 0, 1);
+        bytes(e, &ap, 2);
+        set(e, &b.k_half, 0, 3);
+        set(e, &b.v_half, 0, 4);
+        // SAFETY: a length the kernel's carving needs, within the device's limit (32 KB).
+        unsafe { e.setThreadgroupMemoryLength_atIndex(mem, 0) };
+        groups(e, n.div_ceil(qb), heads, 1, qb * 4);
+        self.linear(e, &l.out, At(&b.attended, 0), n, At(&b.projected, 0), embd);
+        if let Some(s) = &l.ls1 {
+            self.mul_rows(e, &b.projected, s, embd, n * embd);
+        }
+        if let Some(w) = &l.attn_post {
+            self.rms(e, At(&b.projected, 0), At(&b.projected, 0), Some(w), n, embd, 1, embd);
+        }
+        self.add(e, &b.hidden, &b.projected, n * embd);
+        norm(&l.ln2_w, l.ln2_b.as_deref());
+        self.linear(e, &l.up, At(&b.normed, 0), n, At(&b.up, 0), ff);
+        if let Some(g) = &l.gate {
+            self.linear(e, g, At(&b.normed, 0), n, At(&b.gate, 0), ff);
+            e.setComputePipelineState(&self.k.geglu);
+            set(e, &b.gate, 0, 0);
+            set(e, &b.up, 0, 1);
+            bytes(e, &((n * ff) as u32), 2);
+            threads(e, n * ff);
+            self.linear(e, &l.down, At(&b.gate, 0), n, At(&b.projected, 0), embd);
+        } else {
+            self.unary(e, &self.k.gelu_erf, &b.up, n * ff);
+            self.linear(e, &l.down, At(&b.up, 0), n, At(&b.projected, 0), embd);
+        }
+        if let Some(w) = &l.ffn_post {
+            self.rms(e, At(&b.projected, 0), At(&b.projected, 0), Some(w), n, embd, 1, embd);
+        }
+        if let Some(s) = &l.ls2 {
+            self.mul_rows(e, &b.projected, s, embd, n * embd);
+        }
+        self.add(e, &b.hidden, &b.projected, n * embd);
+    }
+
+    /// Runs one command buffer of `body` and waits for it.
+    fn run(&self, n: usize, body: impl FnOnce(&Encoder)) -> Result<()> {
+        autoreleasepool(|_| {
+            let cb = self.queue.commandBuffer().ok_or_else(|| fail("no command buffer"))?;
+            let enc = cb.computeCommandEncoder().ok_or_else(|| fail("no compute encoder"))?;
+            body(&enc);
+            enc.endEncoding();
+            let commit = std::time::Instant::now();
+            cb.commit();
+            cb.waitUntilCompleted();
+            if std::env::var_os("BRISK_GPU_TIME").is_some() {
+                eprintln!(
+                    "gpu image encode of {n} patches: gpu {:.4} s, commit-to-done {:.4} s",
+                    cb.GPUEndTime() - cb.GPUStartTime(),
+                    commit.elapsed().as_secs_f64()
+                );
+            }
+            match cb.error() {
+                Some(err) => Err(fail(format!("command buffer failed: {}", describe(&err)))),
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn read(buffer: &Buffer, count: usize) -> Vec<f32> {
+        let mut data = vec![0.0f32; count];
+        // SAFETY: the buffer holds `count` floats, written by a finished command buffer.
+        unsafe { std::ptr::copy_nonoverlapping(buffer.contents().as_ptr().cast::<f32>(), data.as_mut_ptr(), count) };
+        data
+    }
+
+    /// gemma4v and inkling2v: the ViT, then Gemma's pooling and projection or Inkling's merge and MLP.
+    fn encode_vit(&mut self, pixels: &Pixels) -> Result<Embeddings> {
+        let model = Arc::clone(&self.model);
+        let c = &model.config;
+        let gemma = c.kind == ProjectorKind::Gemma4V;
+        let g: Gathered = if gemma {
+            vit::gather_gemma4v(&model, pixels)?
+        } else {
+            vit::gather_inkling2v(&model, pixels)?
+        };
+        let (px, py) = (g.px, g.py);
+        let n = px * py;
+        // Inkling: row 0 the class token.
+        let first = if gemma { 0 } else { 1 };
+        let rows = n + first;
+        let embd = c.embedding_dim as usize;
+        let ff = c.feed_forward_dim as usize;
+        let patches_b = copy(&self.device, g.patches.as_ptr().cast(), g.patches.len() * 4)?;
+        let adds: Vec<Buf> = g
+            .adds
+            .iter()
+            .map(|a| copy(&self.device, a.as_ptr().cast(), a.len() * 4))
+            .collect::<Result<_>>()?;
+        let b = BlockBuffers {
+            hidden: self.make(rows * embd * 4)?,
+            normed: self.make(rows * embd * 4)?,
+            qkv: self.make(rows * 3 * embd * 4)?,
+            attended: self.make(rows * embd * 4)?,
+            projected: self.make(rows * embd * 4)?,
+            up: self.make(rows * ff * 4)?,
+            gate: self.make(if gemma { rows * ff * 4 } else { 16 })?,
+            k_half: self.make(rows * embd * 2)?,
+            v_half: self.make(rows * embd * 2)?,
+            angles: copy(&self.device, g.angles.as_ptr().cast(), g.angles.len() * 4)?,
+        };
+        let k = c.merge as usize;
+        let out_rows = (px / k) * (py / k);
+        let out_dim = c.output_dim as usize;
+        let (mid_dim, mid) = if gemma {
+            (embd, self.make(out_rows * embd * 4)?)
+        } else {
+            let merged = c.merged_dim();
+            (merged, self.make(out_rows * merged * 4)?)
+        };
+        let hidden2 = self.make(if gemma {
+            16
+        } else {
+            out_rows * self.merger_in.as_ref().map_or(0, |l| l.rows) * 4
+        })?;
+        let result = self.make(out_rows * out_dim * 4)?;
+        let x0 = self.make(if gemma { 16 } else { rows * embd * 4 })?;
+        if !gemma {
+            // SAFETY: x0 holds rows x embd floats; the class row first.
+            unsafe { std::ptr::copy_nonoverlapping(model.class.as_ptr(), x0.contents().as_ptr().cast::<f32>(), embd) };
+        }
+        self.run(rows, |e| {
+            let x = if gemma { &b.hidden } else { &x0 };
+            self.linear(e, &self.patch, At(&patches_b, 0), n, At(x, first * embd), embd);
+            for a in &adds {
+                self.add_at(e, At(x, first * embd), a, n * embd);
+            }
+            if let Some((w, bias)) = &self.pre_ln {
+                self.layer_norm_dim(e, At(&x0, 0), At(&b.hidden, 0), w, bias, rows, embd, c.eps);
+            }
+            for l in &self.layers {
+                self.vit_block(e, l, &b, rows, gemma);
+            }
+            if gemma {
+                e.setComputePipelineState(&self.k.pool);
+                set(e, &b.hidden, 0, 0);
+                set(e, &mid, 0, 1);
+                bytes(
+                    e,
+                    &PoolParams {
+                        px: px as u32,
+                        py: py as u32,
+                        k: k as u32,
+                        dim: embd as u32,
+                        scale: (embd as f32).sqrt(),
+                        has_std: self.std.is_some() as u32,
+                    },
+                    2,
+                );
+                set(e, self.std.as_ref().map_or(&mid, |s| &s.0), 0, 3);
+                set(e, self.std.as_ref().map_or(&mid, |s| &s.1), 0, 4);
+                threads(e, out_rows * embd);
+                self.rms(e, At(&mid, 0), At(&mid, 0), None, out_rows, embd, 1, embd);
+                self.linear(e, &self.merger_out, At(&mid, 0), out_rows, At(&result, 0), out_dim);
+            } else {
+                e.setComputePipelineState(&self.k.merge);
+                set(e, &b.hidden, embd * 4, 0);
+                set(e, &mid, 0, 1);
+                bytes(
+                    e,
+                    &PoolParams {
+                        px: px as u32,
+                        py: py as u32,
+                        k: k as u32,
+                        dim: embd as u32,
+                        scale: 1.0,
+                        has_std: 0,
+                    },
+                    2,
+                );
+                threads(e, out_rows * mid_dim);
+                let m_in = self.merger_in.as_ref().unwrap();
+                self.linear(e, m_in, At(&mid, 0), out_rows, At(&hidden2, 0), m_in.rows);
+                self.unary(e, &self.k.gelu_erf, &hidden2, out_rows * m_in.rows);
+                self.linear(e, &self.merger_out, At(&hidden2, 0), out_rows, At(&result, 0), out_dim);
+            }
+        })?;
+        Ok(Embeddings {
+            data: Self::read(&result, out_rows * out_dim),
+            width: px / k,
+            height: py / k,
+            dim: out_dim,
+            bidirectional: c.bidirectional(),
+        })
+    }
+
+    /// gemma4uv: normalised patches projected, positions, norms, the projection.
+    fn encode_uv(&mut self, pixels: &Pixels) -> Result<Embeddings> {
+        let model = Arc::clone(&self.model);
+        let c = &model.config;
+        let g = vit::gather_gemma4uv(&model, pixels)?;
+        let n = g.px * g.py;
+        let embd = c.embedding_dim as usize;
+        let patch_dim = self.patch.cols;
+        let out_dim = c.output_dim as usize;
+        let Some(norms) = &self.patch_norms else {
+            return Err(fail("gemma4uv: no patch norms"));
+        };
+        const LN_EPS: f32 = 1e-5;
+        let patches_b = copy(&self.device, g.patches.as_ptr().cast(), g.patches.len() * 4)?;
+        let adds: Vec<Buf> = g
+            .adds
+            .iter()
+            .map(|a| copy(&self.device, a.as_ptr().cast(), a.len() * 4))
+            .collect::<Result<_>>()?;
+        let pn = self.make(n * patch_dim * 4)?;
+        let x = self.make(n * embd * 4)?;
+        let y = self.make(n * embd * 4)?;
+        let result = self.make(n * out_dim * 4)?;
+        self.run(n, |e| {
+            self.layer_norm_dim(
+                e,
+                At(&patches_b, 0),
+                At(&pn, 0),
+                &norms[0].0,
+                &norms[0].1,
+                n,
+                patch_dim,
+                LN_EPS,
+            );
+            self.linear(e, &self.patch, At(&pn, 0), n, At(&x, 0), embd);
+            self.layer_norm_dim(e, At(&x, 0), At(&y, 0), &norms[1].0, &norms[1].1, n, embd, LN_EPS);
+            for a in &adds {
+                self.add_at(e, At(&y, 0), a, n * embd);
+            }
+            self.layer_norm_dim(e, At(&y, 0), At(&x, 0), &norms[2].0, &norms[2].1, n, embd, LN_EPS);
+            self.rms(e, At(&x, 0), At(&x, 0), None, n, embd, 1, embd);
+            self.linear(e, &self.merger_out, At(&x, 0), n, At(&result, 0), out_dim);
+        })?;
+        Ok(Embeddings {
+            data: Self::read(&result, n * out_dim),
+            width: g.px,
+            height: g.py,
+            dim: out_dim,
+            bidirectional: c.bidirectional(),
+        })
+    }
+}
+
+/// A ViT block's buffers (rows of the image's tokens).
+struct BlockBuffers {
+    hidden: Buf,
+    normed: Buf,
+    qkv: Buf,
+    attended: Buf,
+    projected: Buf,
+    up: Buf,
+    gate: Buf,
+    k_half: Buf,
+    v_half: Buf,
+    angles: Buf,
 }

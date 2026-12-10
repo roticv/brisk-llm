@@ -1,7 +1,8 @@
 // Vision encoder kernels (brisk-metal's vision.rs): a float matrix product for
-// every projection and for attention's two products, LayerNorm, GELU, the
-// residual add, the 2D rotary positions and a row softmax. Compiled on its own
-// when a GPU image encoder starts.
+// every projection and for attention's two products, LayerNorm, RMS norm,
+// GELU (tanh, exact-erf, gated), the residual add, per-channel scales, the 2D
+// rotary positions, a row softmax, and Gemma 4's pooling and Inkling's patch
+// merge. Compiled on its own when a GPU image encoder starts.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -19,6 +20,9 @@ struct GemmParams {
     uint accumulate;
     float alpha;
     uint batch_a, batch_w, batch_c;
+    // Gemma 4's clippable projections: a clamped to [in_lo, in_hi], the product to [out_lo, out_hi].
+    uint clamp;
+    float in_lo, in_hi, out_lo, out_hi;
 };
 
 constant uint BM = 64;  // rows of a (tokens) per threadgroup
@@ -79,7 +83,10 @@ kernel void vit_gemm(device const float* a [[buffer(0)]], device const uchar* w 
             device const float* src = a + (ulong)gi * p.lda + gk;
             if (vec_a && gi < p.n && gk + 16 <= p.k) {
                 for (uint q = 0; q < 4; ++q) {
-                    const float4 v = *((device const float4*)src + q);
+                    float4 v = *((device const float4*)src + q);
+                    if (p.clamp) {
+                        v = min(max(v, p.in_lo), p.in_hi);
+                    }
                     dst[4 * q] = half(v.x);
                     dst[4 * q + 1] = half(v.y);
                     dst[4 * q + 2] = half(v.z);
@@ -87,7 +94,11 @@ kernel void vit_gemm(device const float* a [[buffer(0)]], device const uchar* w 
                 }
             } else {
                 for (uint q = 0; q < 16; ++q) {
-                    dst[q] = half(gi < p.n && gk + q < p.k ? src[q] : 0.0f);
+                    float v = gi < p.n && gk + q < p.k ? src[q] : 0.0f;
+                    if (p.clamp) {
+                        v = min(max(v, p.in_lo), p.in_hi);
+                    }
+                    dst[q] = half(v);
                 }
             }
         }
@@ -155,6 +166,9 @@ kernel void vit_gemm(device const float* a [[buffer(0)]], device const uchar* w 
                 const uint gi = i0 + si + x * 8 + e / 8, gr = r0 + sr + y * 8 + e % 8;
                 if (gi < p.n && gr < p.rows) {
                     float v = st[e] * p.alpha;
+                    if (p.clamp) {
+                        v = min(max(v, p.out_lo), p.out_hi);
+                    }
                     if (p.has_bias) {
                         v += bias[gr];
                     }
@@ -396,6 +410,9 @@ kernel void vit_add(device float* x [[buffer(0)]], device const float* y [[buffe
 // angles[t][i] = (cos, sin) precomputed per token and pair. One thread per (token, q or k head, pair).
 struct RopeParams {
     uint n, heads, d;
+    // Which dimensions pair j rotates: 0 (Qwen) j, j + d/2; 1 (Gemma 4) NeoX within each half;
+    // 2 (Inkling) adjacent pairs within each half (the first d/4 pairs in the first half).
+    uint mode;
 };
 
 kernel void vit_rope(device float* qkv [[buffer(0)]], device const float2* angles [[buffer(1)]],
@@ -409,9 +426,16 @@ kernel void vit_rope(device float* qkv [[buffer(0)]], device const float2* angle
     const uint h = rest / pairs, i = rest % pairs;
     device float* v = qkv + (ulong)t * 3 * p.heads * p.d + h * p.d;
     const float2 cs = angles[(ulong)t * pairs + i];
-    const float x0 = v[i], x1 = v[i + pairs];
-    v[i] = x0 * cs.x - x1 * cs.y;
-    v[i + pairs] = x0 * cs.y + x1 * cs.x;
+    uint a = i, b = i + pairs;
+    if (p.mode != 0) {
+        const uint q = p.d / 4;
+        const uint base = i < q ? 0 : p.d / 2, j = i < q ? i : i - q;
+        a = p.mode == 1 ? base + j : base + 2 * j;
+        b = p.mode == 1 ? base + j + q : base + 2 * j + 1;
+    }
+    const float x0 = v[a], x1 = v[b];
+    v[a] = x0 * cs.x - x1 * cs.y;
+    v[b] = x0 * cs.y + x1 * cs.x;
 }
 
 // Row softmax in place, one threadgroup (256 threads) per row (the scores already scaled).
@@ -453,4 +477,128 @@ kernel void vit_softmax(device float* x [[buffer(0)]], constant uint& cols [[buf
     for (uint i = tid; i < cols; i += 256) {
         v[i] *= inv;
     }
+}
+
+// RMS norm of rows of `dim` into out (may be x; one threadgroup per row, of 256 threads or,
+// for a head, 32), as
+// ggml's: x / sqrt(mean(x^2) + eps), times w where has_w. Row r lies at
+// (r / per) * ld + (r % per) * dim: whole rows (per 1, ld = dim), or each of a
+// token's `per` heads within rows ld apart.
+struct RmsParams {
+    uint dim, per, ld, has_w;
+    float eps;
+};
+
+kernel void vit_rms_norm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                         constant RmsParams& p [[buffer(2)]], device float* out [[buffer(3)]],
+                         uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint threads [[threads_per_threadgroup]]) {
+    threadgroup float partial[8];
+    const ulong at = (ulong)(row / p.per) * p.ld + (row % p.per) * p.dim;
+    device const float* v = x + at;
+    device float* o = out + at;
+    float sum = 0.0f;
+    for (uint i = tid; i < p.dim; i += threads) {
+        sum += v[i] * v[i];
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        partial[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint g = 0; g < threads / 32; ++g) {
+        total += partial[g];
+    }
+    const float scale = 1.0f / sqrt(total / float(p.dim) + p.eps);
+    // every thread has read its values into the sum before any writes (o may be v)
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = tid; i < p.dim; i += threads) {
+        o[i] = p.has_w ? v[i] * scale * w[i] : v[i] * scale;
+    }
+}
+
+constant float kErfP = 0.3275911f;
+constant float kErfA1 = 0.254829592f;
+constant float kErfA2 = -0.284496736f;
+constant float kErfA3 = 1.421413741f;
+constant float kErfA4 = -1.453152027f;
+constant float kErfA5 = 1.061405429f;
+
+// erf as llama.cpp's Metal kernels approximate it (Abramowitz and Stegun 7.1.26).
+inline float erf_approx(float x) {
+    const float s = sign(x);
+    x = fabs(x);
+    const float t = 1.0f / (1.0f + kErfP * x);
+    const float y = 1.0f - (((((kErfA5 * t + kErfA4) * t) + kErfA3) * t + kErfA2) * t + kErfA1) * t * exp(-x * x);
+    return s * y;
+}
+
+// GELU with erf (Inkling), in place.
+kernel void vit_gelu_erf(device float* x [[buffer(0)]], constant uint& count [[buffer(1)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (i < count) {
+        const float v = x[i];
+        x[i] = 0.5f * v * (1.0f + erf_approx(v * 0.70710678118654752f));
+    }
+}
+
+// Gemma 4's gated MLP: gate = gelu(gate) * up.
+kernel void vit_geglu(device float* gate [[buffer(0)]], device const float* up [[buffer(1)]],
+                      constant uint& count [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < count) {
+        const float v = gate[i];
+        gate[i] = 0.5f * v * (1.0f + precise::tanh(0.7978845608f * v * (1.0f + 0.044715f * v * v))) * up[i];
+    }
+}
+
+// x[i] *= w[i % dim] (Inkling's layer scales).
+kernel void vit_mul_rows(device float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                         constant uint2& dc [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < dc.y) {
+        x[i] *= w[i % dc.x];
+    }
+}
+
+// Gemma 4's pooling: each k x k block of a px x py grid of rows averaged (summed
+// in ggml's order, then divided), times `scale`; then (x - bias) * std where has_std.
+struct PoolParams {
+    uint px, py, k, dim;
+    float scale;
+    uint has_std;
+};
+
+kernel void vit_pool(device const float* x [[buffer(0)]], device float* out [[buffer(1)]],
+                     constant PoolParams& p [[buffer(2)]], device const float* bias [[buffer(3)]],
+                     device const float* std_scale [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    const uint ox = p.px / p.k, oy = p.py / p.k;
+    if (gid >= ox * oy * p.dim) {
+        return;
+    }
+    const uint e = gid % p.dim, o = gid / p.dim, bx = o % ox, by = o / ox;
+    float res = 0.0f;
+    for (uint ky = 0; ky < p.k; ++ky) {
+        for (uint kx = 0; kx < p.k; ++kx) {
+            res += x[((ulong)(by * p.k + ky) * p.px + bx * p.k + kx) * p.dim + e];
+        }
+    }
+    float v = res / float(p.k * p.k) * p.scale;
+    if (p.has_std) {
+        v = (v - bias[e]) * std_scale[e];
+    }
+    out[gid] = v;
+}
+
+// Inkling's merge: each k x k block of a px x py grid of rows concatenated
+// (the block's rows in order, each row's columns in order).
+kernel void vit_merge(device const float* x [[buffer(0)]], device float* out [[buffer(1)]],
+                      constant PoolParams& p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    const uint ox = p.px / p.k, oy = p.py / p.k, kk = p.k * p.k;
+    if (gid >= ox * oy * kk * p.dim) {
+        return;
+    }
+    const uint e = gid % p.dim, rest = gid / p.dim, part = rest % kk, o = rest / kk;
+    const uint bx = o % ox, by = o / ox, dy = part / p.k, dx = part % p.k;
+    out[gid] = x[((ulong)(by * p.k + dy) * p.px + bx * p.k + dx) * p.dim + e];
 }

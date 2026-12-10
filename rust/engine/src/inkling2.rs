@@ -990,8 +990,13 @@ impl Session {
             st.tau[t] = fmadd(x.ln(), ink.log_scale_alpha, 1.0);
         }
 
-        // The normalised token embeddings.
-        {
+        // The normalised token embeddings, or an image's rows as they are (llama.cpp
+        // normalises only token embeddings).
+        if !self.input_rows.is_null() {
+            // SAFETY: eval_image's rows, n of embd floats for this batch.
+            let rows = unsafe { std::slice::from_raw_parts(self.input_rows, n * embd) };
+            st.cur[..n * embd].copy_from_slice(rows);
+        } else {
             let cur = Shared::of(&mut st.cur);
             let norm = model.embedding_norm.as_slice();
             let eps = c.rms_epsilon;

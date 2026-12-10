@@ -1,9 +1,10 @@
 //! Image input: decoding a PNG or JPEG file into 8-bit RGB, and the vision
 //! encoders' preprocessing (`Preprocess`), as llama.cpp's libmtmd does it for
-//! the dynamic-resolution encoders (Qwen-VL): the size rounded to whole merged
-//! patches and brought within the encoder's pixel budget with the aspect ratio
-//! kept, a Pillow-compatible bicubic resize, then the file's per-channel mean
-//! and standard deviation.
+//! the dynamic-resolution encoders (Qwen-VL, Gemma 4): the size rounded to
+//! whole merged patches and brought within the encoder's pixel budget with the
+//! aspect ratio kept, a Pillow-compatible bicubic resize, then the file's
+//! per-channel mean and standard deviation; or (Inkling) the image kept at its
+//! size, shrunk only past the budget, and padded to whole merged patches.
 //!
 //! The bytes are untrusted (a file named on the command line, or a request's
 //! `data:` URL): the decoders are memory-safe Rust (`png`, `zune-jpeg`), the
@@ -134,6 +135,12 @@ pub struct Preprocess {
     pub max_pixels: usize,
     pub mean: [f32; 3],
     pub std: [f32; 3],
+    /// Sides rounded half to even (Qwen, as Python's round) or half away from zero (Gemma 4).
+    pub round_half_even: bool,
+    /// Inkling: no resize within the budget; the image padded (bottom and
+    /// right) to whole merged patches with the raw value -1, and normalised
+    /// on the 0-255 scale: (v - 255 mean) / (255 std).
+    pub pad: bool,
 }
 
 /// The resized size: each side rounded to a multiple of `align` (halves to
@@ -141,20 +148,48 @@ pub struct Preprocess {
 /// floored (over) or ceiled (under) to multiples. llama.cpp's
 /// `calc_size_preserved_ratio`, in its float arithmetic.
 pub fn target_size(width: usize, height: usize, p: &Preprocess) -> (usize, usize) {
-    let f = p.align as f32;
-    let round_by = |x: f32| (x / f).round_ties_even() as i64 * p.align as i64;
-    let ceil_by = |x: f32| (x / f).ceil() as i64 * p.align as i64;
-    let floor_by = |x: f32| (x / f).floor() as i64 * p.align as i64;
-    let align = p.align as i64;
+    if p.pad {
+        let (w, h) = content_size(width, height, p);
+        return (w.next_multiple_of(p.align), h.next_multiple_of(p.align));
+    }
+    calc_size(width, height, p.align, p.min_pixels, p.max_pixels, p.round_half_even)
+}
+
+/// Inkling: the size the image is drawn at before padding: its own, or
+/// within the budget when its padded size is over it (no minimum).
+pub fn content_size(width: usize, height: usize, p: &Preprocess) -> (usize, usize) {
+    let padded = width.next_multiple_of(p.align) as u64 * height.next_multiple_of(p.align) as u64;
+    if p.max_pixels > 0 && padded > p.max_pixels as u64 {
+        calc_size(width, height, p.align, 0, p.max_pixels, p.round_half_even)
+    } else {
+        (width, height)
+    }
+}
+
+/// llama.cpp's `calc_size_preserved_ratio` (no longest edge).
+fn calc_size(
+    width: usize,
+    height: usize,
+    align: usize,
+    min_pixels: usize,
+    max_pixels: usize,
+    even: bool,
+) -> (usize, usize) {
+    let f = align as f32;
+    let round = |q: f32| if even { q.round_ties_even() } else { q.round() };
+    let round_by = |x: f32| round(x / f) as i64 * align as i64;
+    let ceil_by = |x: f32| (x / f).ceil() as i64 * align as i64;
+    let floor_by = |x: f32| (x / f).floor() as i64 * align as i64;
+    let align = align as i64;
     let (w, h) = (width as f32, height as f32);
     let mut w_bar = align.max(round_by(w));
     let mut h_bar = align.max(round_by(h));
-    if p.max_pixels > 0 && h_bar * w_bar > p.max_pixels as i64 {
-        let beta = (h * width as f32 / p.max_pixels as f32).sqrt();
+    if max_pixels > 0 && h_bar * w_bar > max_pixels as i64 {
+        let beta = (h * width as f32 / max_pixels as f32).sqrt();
         h_bar = align.max(floor_by(h / beta));
         w_bar = align.max(floor_by(w / beta));
-    } else if p.min_pixels > 0 && h_bar * w_bar < p.min_pixels as i64 {
-        let beta = (p.min_pixels as f32 / (h * width as f32)).sqrt();
+    } else if min_pixels > 0 && h_bar * w_bar < min_pixels as i64 {
+        let beta = (min_pixels as f32 / (h * width as f32)).sqrt();
         h_bar = ceil_by(h * beta);
         w_bar = ceil_by(w * beta);
     }
@@ -285,9 +320,42 @@ pub fn normalize(img: &Rgb, p: &Preprocess) -> Vec<f32> {
 
 /// Decoded, resized and normalised: (planes, width, height).
 pub fn preprocess(img: &Rgb, p: &Preprocess) -> (Vec<f32>, usize, usize) {
+    if p.pad {
+        return pad(img, p);
+    }
     let (w, h) = target_size(img.width, img.height, p);
     let resized = resize(img, w, h);
     (normalize(&resized, p), w, h)
+}
+
+/// Inkling's preprocessing: (shrunk if over the budget,) padded with the raw
+/// value -1, then (v - 255 mean) / (255 std) on the 0-255 scale, as
+/// llama.cpp's fused rescale and normalisation.
+fn pad(img: &Rgb, p: &Preprocess) -> (Vec<f32>, usize, usize) {
+    let (cw, ch) = content_size(img.width, img.height, p);
+    let content = if (cw, ch) != (img.width, img.height) {
+        resize(img, cw, ch)
+    } else {
+        img.clone()
+    };
+    let (w, h) = (cw.next_multiple_of(p.align), ch.next_multiple_of(p.align));
+    let n = w * h;
+    let mut out = vec![0.0f32; 3 * n];
+    for c in 0..3 {
+        let (mean, std) = (p.mean[c] * 255.0f32, p.std[c] * 255.0f32);
+        let plane = &mut out[c * n..(c + 1) * n];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < cw && y < ch {
+                    content.data[(y * cw + x) * 3 + c] as f32
+                } else {
+                    -1.0f32
+                };
+                plane[y * w + x] = (v - mean) / std;
+            }
+        }
+    }
+    (out, w, h)
 }
 
 #[cfg(test)]
@@ -301,6 +369,8 @@ mod tests {
             max_pixels: 4096 * 1024,
             mean: [0.5; 3],
             std: [0.5; 3],
+            round_half_even: true,
+            pad: false,
         }
     }
 
@@ -320,6 +390,76 @@ mod tests {
         assert_eq!((w, h), (2432, 1696));
         // a very thin one keeps at least one unit a side
         assert_eq!(target_size(16384, 2, &p).1, 32);
+    }
+
+    #[test]
+    fn gemma4_and_inkling_sizes_follow_llama_cpp() {
+        let gemma = Preprocess {
+            align: 48,
+            min_pixels: 70 * 48 * 48,
+            max_pixels: 1120 * 48 * 48,
+            round_half_even: false,
+            ..qwen()
+        };
+        // the sizes llama.cpp chose for the test images
+        assert_eq!(target_size(320, 240, &gemma), (480, 384));
+        assert_eq!(target_size(416, 120, &gemma), (768, 240));
+        assert_eq!(target_size(160, 400, &gemma), (288, 672));
+        assert_eq!(target_size(640, 360, &gemma), (624, 384));
+        assert_eq!(target_size(2600, 1800, &gemma), (1920, 1296));
+        assert_eq!(target_size(12, 9, &gemma), (480, 384));
+        // halves: away from zero (Gemma 4) or to even (Qwen): 2.5 units
+        let plain = |even| Preprocess {
+            align: 48,
+            min_pixels: 0,
+            max_pixels: 0,
+            round_half_even: even,
+            ..qwen()
+        };
+        assert_eq!(target_size(120, 48, &plain(false)), (144, 48));
+        assert_eq!(target_size(120, 48, &plain(true)), (96, 48));
+        // Inkling: padded, shrunk only past 4096 tokens of 40 x 40
+        let ink = Preprocess {
+            align: 40,
+            min_pixels: 0,
+            max_pixels: 4096 * 1600,
+            round_half_even: false,
+            pad: true,
+            ..qwen()
+        };
+        assert_eq!(target_size(320, 240, &ink), (320, 240));
+        assert_eq!(target_size(416, 120, &ink), (440, 120));
+        assert_eq!(target_size(12, 9, &ink), (40, 40));
+        assert_eq!(content_size(4000, 3000, &ink), (2920, 2200));
+        assert_eq!(target_size(4000, 3000, &ink), (2920, 2200));
+        assert_eq!(target_size(16384, 2, &ink), (16400, 40));
+    }
+
+    #[test]
+    fn inkling_pads_with_minus_one() {
+        let p = Preprocess {
+            align: 4,
+            min_pixels: 0,
+            max_pixels: 1 << 20,
+            round_half_even: false,
+            pad: true,
+            ..qwen()
+        };
+        let img = Rgb {
+            width: 3,
+            height: 2,
+            data: vec![
+                255, 0, 51, 0, 255, 102, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120,
+            ],
+        };
+        let (planes, w, h) = preprocess(&img, &p);
+        assert_eq!((w, h, planes.len()), (4, 4, 48));
+        let at = |c: usize, x: usize, y: usize| planes[c * 16 + y * 4 + x];
+        assert_eq!(at(0, 0, 0), 1.0);
+        assert_eq!(at(1, 0, 0), -1.0);
+        assert_eq!(at(2, 0, 0), (51.0f32 - 127.5) / 127.5);
+        let pad = (-1.0f32 - 127.5) / 127.5;
+        assert_eq!((at(0, 3, 0), at(2, 0, 2), at(1, 3, 3)), (pad, pad, pad));
     }
 
     #[test]

@@ -142,6 +142,9 @@ pub struct Session {
     pub(crate) mrope: Positions,
     /// An image batch's rows (eval_image), in place of the tokens' embeddings; null otherwise.
     pub(crate) input_rows: *const f32,
+    /// During a bidirectional image's batch (Gemma 4's gemma4uv): the sliding
+    /// layers' tokens see the whole batch (false: causal everywhere).
+    pub(crate) bidirectional: bool,
 
     // Scratch, with one row per token of the current batch.
     pub(crate) hidden: Vec<f32>,
@@ -339,6 +342,7 @@ impl Session {
             inkling: None,
             mrope: Positions::new(),
             input_rows: std::ptr::null(),
+            bidirectional: false,
             kv_staging: filled(MAX_BATCH * c.kv_head_count as usize * c.head_dim as usize, 0.0),
             hidden: filled(MAX_BATCH * embd, 0.0),
             normed: filled(MAX_BATCH * embd, 0.0),
@@ -416,6 +420,33 @@ impl Session {
 
     pub fn model(&self) -> &Arc<Model> {
         &self.model
+    }
+
+    /// Grows the generic forward pass's per-token scratch to `rows` tokens (a
+    /// bidirectional image's batch, past MAX_BATCH). Kept for later images.
+    fn reserve_rows(&mut self, rows: usize) {
+        let embd = self.model.config.embedding_dim as usize;
+        let have = self.hidden.len() / embd;
+        if have >= rows {
+            return;
+        }
+        for buf in [
+            &mut self.hidden,
+            &mut self.normed,
+            &mut self.projected,
+            &mut self.query,
+            &mut self.attended,
+            &mut self.gate,
+            &mut self.up,
+            &mut self.kv_staging,
+            &mut self.rope,
+            &mut self.rope_local,
+            &mut self.ple,
+            &mut self.ple_gate,
+        ] {
+            let per_row = buf.len() / have;
+            buf.resize(per_row * rows, 0.0);
+        }
     }
 
     fn check_tokens(&self, tokens: &[Token]) -> Result<()> {
@@ -984,6 +1015,8 @@ impl Session {
         let sliding_window = c.sliding_window as usize;
         let qsa_block = c.qsa_block as usize;
         let qsa_budget = c.qsa_budget as usize;
+        // A bidirectional image (Gemma 4): its tokens see the whole batch in the sliding layers.
+        let both_ways = self.bidirectional && slides;
         // SAFETY: task (tile, kv) writes the score rows and attended slices of its
         // tokens' query heads of that kv head, and reads the cache.
         self.pool.run(token_tiles * kv_head_count, &|task| unsafe {
@@ -991,7 +1024,8 @@ impl Session {
             let kv = task % kv_head_count;
             let t0 = tile * TOKEN_TILE;
             let t1 = n.min(t0 + TOKEN_TILE);
-            let visible_last = position + t1; // positions seen by the tile's last token
+            // positions seen by the tile's last token
+            let visible_last = if both_ways { length } else { position + t1 };
             // Scores: one row per (token, query head) of the tile.
             let scores = scores_all.at((t0 * head_count + kv * heads_per_kv) * length);
             let score_row = |t: usize, g: usize| scores.add(((t - t0) * head_count + g) * length);
@@ -1020,13 +1054,15 @@ impl Session {
                 rows_out.as_ptr(),
             );
             for t in t0..t1 {
-                let visible = position + t + 1;
-                // A sliding-window layer sees only the last `sliding_window` positions.
-                let start = if slides && visible > sliding_window {
-                    visible - sliding_window
+                let own = position + t + 1;
+                // A sliding-window layer sees only the last `sliding_window` positions
+                // (and, in a bidirectional image, every later one of the batch).
+                let start = if slides && own > sliding_window {
+                    own - sliding_window
                 } else {
                     0
                 };
+                let visible = if both_ways { length } else { own };
                 // Sparse (Qwen4): only the token's chosen complete blocks and its incomplete one.
                 let visible_blocks = if qsa { visible / qsa_block } else { 0 };
                 if qsa_sparse && visible_blocks > qsa_budget / qsa_block {
@@ -1490,10 +1526,11 @@ impl Engine for Session {
         let c = &self.model.config;
         let embd = c.embedding_dim as usize;
         let n = image.width * image.height;
-        if !matches!(c.architecture, Architecture::Qwen35 | Architecture::Qwen4) || c.mtp {
+        let mrope = matches!(c.architecture, Architecture::Qwen35 | Architecture::Qwen4);
+        if !(mrope || matches!(c.architecture, Architecture::Gemma4 | Architecture::Inkling2)) || c.mtp {
             return fail("this model does not take image input");
         }
-        if c.rope_sections.iter().all(|&s| s == 0) {
+        if mrope && c.rope_sections.iter().all(|&s| s == 0) {
             return fail("the model has no rotary sections for image positions");
         }
         if n == 0 || image.rows.len() != n * embd {
@@ -1502,16 +1539,29 @@ impl Engine for Session {
         if n > self.max_context - self.position {
             return fail("context length exceeded");
         }
-        // The token an image row stands for where one is read (Qwen4's n-gram hash).
+        if image.bidirectional && c.architecture != Architecture::Gemma4 {
+            return fail("only Gemma 4 attends to an image in both directions");
+        }
+        // The token an image row stands for where one is read (Qwen4's n-gram hash;
+        // Gemma 4's per-layer embedding: the padding token's row, as llama.cpp).
         let stand_in = if c.ngram_image >= 0 { c.ngram_image } else { 0 };
-        let stand_ins = vec![stand_in; MAX_BATCH.min(n)];
-        self.mrope.place_image(self.position, image.width, image.height);
+        // A bidirectional image is one batch (its rows see each other), the scratch grown to it.
+        let batch = if image.bidirectional { n } else { MAX_BATCH };
+        if batch > MAX_BATCH {
+            self.reserve_rows(batch);
+        }
+        let stand_ins = vec![stand_in; batch.min(n)];
+        if mrope {
+            self.mrope.place_image(self.position, image.width, image.height);
+        }
         let mut begin = 0;
         while begin < n {
-            let count = MAX_BATCH.min(n - begin);
+            let count = batch.min(n - begin);
             self.input_rows = image.rows[begin * embd..].as_ptr();
+            self.bidirectional = image.bidirectional;
             let result = self.eval_batch(&stand_ins[..count], false);
             self.input_rows = std::ptr::null();
+            self.bidirectional = false;
             result?;
             begin += count;
         }

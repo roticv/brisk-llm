@@ -15,13 +15,23 @@ fuzz_target!(|data: &[u8]| {
     if img.width * img.height > 1 << 16 {
         return;
     }
-    let p = Preprocess {
-        align: 32,
-        min_pixels: 8 * 1024,
-        max_pixels: 4096 * 1024,
-        mean: [0.5; 3],
-        std: [0.5; 3],
-    };
-    let (planes, w, h) = image::preprocess(&img, &p);
-    assert!(w % 32 == 0 && h % 32 == 0 && w * h <= p.max_pixels && planes.len() == 3 * w * h);
+    // Qwen's budget (halves to even), Gemma 4's (halves away), Inkling's (padding, no minimum).
+    for (align, min_tokens, max_tokens, even, pad) in [
+        (32, 8, 4096, true, false),
+        (48, 70, 1120, false, false),
+        (40, 0, 4096, false, true),
+    ] {
+        let p = Preprocess {
+            align,
+            min_pixels: min_tokens * align * align,
+            max_pixels: max_tokens * align * align,
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            round_half_even: even,
+            pad,
+        };
+        let (planes, w, h) = image::preprocess(&img, &p);
+        assert!(w % align == 0 && h % align == 0 && w * h <= p.max_pixels && planes.len() == 3 * w * h);
+        assert_eq!((w, h), image::target_size(img.width, img.height, &p));
+    }
 });

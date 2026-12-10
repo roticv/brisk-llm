@@ -124,6 +124,7 @@ impl Engine {
             rows: &e.data,
             width: e.width,
             height: e.height,
+            bidirectional: e.bidirectional,
         };
         let logits = self.session().eval_image(&image).map_err(|e| fail(e.0))?;
         self.logits = (logits.as_ptr(), logits.len());

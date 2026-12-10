@@ -30,6 +30,7 @@ pub mod sampler;
 pub mod session;
 pub mod speculative;
 pub mod vision;
+pub mod vit;
 
 /// A token id (the tokenizer's).
 pub type Token = i32;

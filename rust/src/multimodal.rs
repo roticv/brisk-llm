@@ -1,8 +1,10 @@
 //! Prompts with images, as llama.cpp's libmtmd builds them: the text holds a
 //! marker (`MARKER`) where each image goes; each marker becomes the
-//! projector's opening text (Qwen: `<|vision_start|>`), the image's rows,
-//! and its closing text (`<|vision_end|>`), the text around tokenized piece by
-//! piece with special tokens parsed. And the encoding of an image: decoded,
+//! projector's opening text (Qwen: `<|vision_start|>`, Gemma 4: `<|image>`,
+//! Inkling: `<|content_image|>`), the image's rows, and its closing text
+//! (`<|vision_end|>`, `<image|>`, none), the text around tokenized piece by
+//! piece with special tokens parsed. Inkling's chat format gives each image
+//! a message block of its own (`split_media_blocks`). And the encoding of an image: decoded,
 //! preprocessed (`crate::image`), and run through the projector's encoder on
 //! the CPU (`brisk_engine::vision`) or the GPU.
 
@@ -11,7 +13,7 @@ use std::time::Instant;
 
 use brisk_engine::Token;
 use brisk_engine::engine::{Engine, ImageInput};
-use brisk_engine::vision::{CpuEncoder, Embeddings, Encoder, ImageEncoder, Pixels};
+use brisk_engine::vision::{CpuEncoder, Embeddings, Encoder, ImageEncoder, Pixels, ProjectorKind};
 
 use crate::image::{self, Rgb};
 use crate::metal::MetalBackend;
@@ -42,6 +44,13 @@ pub fn tokenize(tokenizer: &Tokenizer, text: &[u8], projector: &Projector) -> Ve
 
 /// As `tokenize`, with another marker.
 pub fn tokenize_at(tokenizer: &Tokenizer, text: &[u8], marker: &[u8], projector: &Projector) -> Vec<Piece> {
+    let split;
+    let text = if projector.model.config.kind == ProjectorKind::Inkling2V {
+        split = split_media_blocks(text, marker);
+        &split[..]
+    } else {
+        text
+    };
     let mut pieces = Vec::new();
     let mut current: Vec<Token> = Vec::new();
     if tokenizer.bos() >= 0 {
@@ -70,6 +79,76 @@ pub fn tokenize_at(tokenizer: &Tokenizer, text: &[u8], marker: &[u8], projector:
     pieces
 }
 
+fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    hay.get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| i + from)
+}
+
+fn rfind(hay: &[u8], needle: &[u8], before: usize) -> Option<usize> {
+    hay[..before].windows(needle.len()).rposition(|w| w == needle)
+}
+
+/// Inkling's chat format (llama.cpp's common/parsers/inkling.cpp): a message
+/// is a list of blocks, so an image marker inside a text block
+/// `<header><|content_text|>...<|end_message|>` gets a block of its own, the
+/// text around it the rest: `<header>M<|end_message|><header><|content_text|>
+/// text<|end_message|>` (the image's opening `<|content_image|>` comes with
+/// its rows). Markers outside such a block stay as they are.
+pub fn split_media_blocks(text: &[u8], marker: &[u8]) -> Vec<u8> {
+    const TEXT: &[u8] = b"<|content_text|>";
+    const END: &[u8] = b"<|end_message|>";
+    const HEADER: &[u8] = b"<|message_";
+    let mut out = Vec::with_capacity(text.len() + 64);
+    let mut pos = 0;
+    while let Some(m) = find(text, marker, pos) {
+        // The text block around the marker: its <|content_text|> (after pos), header and end.
+        let block = rfind(text, TEXT, m)
+            .filter(|&t| t >= pos && find(&text[..m], END, t).is_none())
+            .and_then(|t| rfind(text, HEADER, t).map(|h| (h, t)))
+            .and_then(|(h, t)| find(text, END, m).map(|e| (h, t, e)));
+        let Some((h, t, e)) = block else {
+            out.extend_from_slice(&text[pos..m + marker.len()]);
+            pos = m + marker.len();
+            continue;
+        };
+        let header = &text[h..t];
+        out.extend_from_slice(&text[pos..t]);
+        // The block's body in segments: each marker one, the text between the others.
+        let body = &text[t + TEXT.len()..e];
+        let mut segments: Vec<(&[u8], bool)> = Vec::new();
+        let mut at = 0;
+        while let Some(k) = find(body, marker, at) {
+            if k > at {
+                segments.push((&body[at..k], false));
+            }
+            segments.push((&body[k..k + marker.len()], true));
+            at = k + marker.len();
+        }
+        if at < body.len() {
+            segments.push((&body[at..], false));
+        }
+        let mut prev_text = false;
+        for (k, &(seg, media)) in segments.iter().enumerate() {
+            if k > 0 && (media || !prev_text) {
+                out.extend_from_slice(END);
+                out.extend_from_slice(header);
+                if !media {
+                    out.extend_from_slice(TEXT);
+                }
+            } else if k == 0 && !media {
+                out.extend_from_slice(TEXT);
+            }
+            out.extend_from_slice(seg);
+            prev_text = !media;
+        }
+        pos = e;
+    }
+    out.extend_from_slice(&text[pos..]);
+    out
+}
+
 /// The image's rows once encoded: width x height (merged patches) for a decoded image.
 pub fn grid_of(projector: &Projector, img: &Rgb) -> (usize, usize) {
     let (w, h) = image::target_size(img.width, img.height, &projector.preprocess);
@@ -86,12 +165,14 @@ pub struct Encoded {
     pub seconds: f64,
 }
 
-/// The encoder for a projector: the GPU's when `gpu` has one, else the CPU's.
+/// The encoder for a projector: the GPU's when `gpu` has one, else the CPU's
+/// (also with BRISK_CPU_IMAGE_ENCODER set: diagnostics).
 pub fn encoder_for(
     projector: &Projector,
     threads: usize,
     gpu: Option<MetalBackend>,
 ) -> Result<Box<dyn ImageEncoder + Send>, String> {
+    let gpu = gpu.filter(|_| std::env::var_os("BRISK_CPU_IMAGE_ENCODER").is_none());
     if let Some(make) = gpu.and_then(|b| b.encoder) {
         return make(&projector.model).map_err(|e| e.0);
     }
@@ -136,6 +217,7 @@ pub fn eval<'s>(
                         rows: &e.data,
                         width: e.width,
                         height: e.height,
+                        bidirectional: e.bidirectional,
                     })
                     .map_err(|e| e.0)?
             }
@@ -159,4 +241,53 @@ pub fn token_count(pieces: &[Piece], images: &[(usize, usize)]) -> usize {
             Piece::Image(i) => images[*i].0 * images[*i].1,
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inkling_media_get_blocks_of_their_own() {
+        let m = b"<M>".as_slice();
+        let t = |s: &str| String::from_utf8(split_media_blocks(s.as_bytes(), m)).unwrap();
+        let h = "<|message_user|>";
+        // an image before the text
+        assert_eq!(
+            t(&format!(
+                "<|message_system|><|content_text|>x<|end_message|>{h}<|content_text|><M>Describe.<|end_message|><|message_model|>"
+            )),
+            format!(
+                "<|message_system|><|content_text|>x<|end_message|>{h}<M><|end_message|>{h}<|content_text|>Describe.<|end_message|><|message_model|>"
+            )
+        );
+        // text, two images, text
+        assert_eq!(
+            t(&format!("{h}<|content_text|>Look:<M><M>ok<|end_message|>")),
+            format!(
+                "{h}<|content_text|>Look:<|end_message|>{h}<M><|end_message|>{h}<M><|end_message|>{h}<|content_text|>ok<|end_message|>"
+            )
+        );
+        // an image alone, and one after the text
+        assert_eq!(
+            t(&format!("{h}<|content_text|><M><|end_message|>")),
+            format!("{h}<M><|end_message|>")
+        );
+        assert_eq!(
+            t(&format!("{h}<|content_text|>a<M><|end_message|>")),
+            format!("{h}<|content_text|>a<|end_message|>{h}<M><|end_message|>")
+        );
+        // two messages with images
+        assert_eq!(
+            t(&format!(
+                "{h}<|content_text|><M>a<|end_message|>{h}<|content_text|>b<M><|end_message|>"
+            )),
+            format!(
+                "{h}<M><|end_message|>{h}<|content_text|>a<|end_message|>{h}<|content_text|>b<|end_message|>{h}<M><|end_message|>"
+            )
+        );
+        // outside a text block (a raw prompt): unchanged
+        assert_eq!(t("<M>hello"), "<M>hello");
+        assert_eq!(t("<|end_message|><M>x"), "<|end_message|><M>x");
+    }
 }

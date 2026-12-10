@@ -769,6 +769,9 @@ pub struct Session {
     mrope: Positions,
     /// An image batch's rows (eval_image), in place of the tokens' embeddings; null otherwise.
     image_rows: *const f32,
+    /// During a bidirectional image's batch (Gemma 4's gemma4uv): the sliding
+    /// layers' tokens see the whole batch.
+    bidirectional: bool,
 }
 
 // SAFETY: the session is used from one thread at a time (its owner's); Metal
@@ -868,6 +871,7 @@ impl Session {
             ink: None,
             mrope: Positions::new(),
             image_rows: std::ptr::null(),
+            bidirectional: false,
             model,
         };
         session.map_weights()?;
@@ -2452,6 +2456,11 @@ impl Session {
             qsa_blocks,
             qsa_block: c.qsa_block,
             mask_stride: self.mask_stride as u32,
+            span_end: if self.bidirectional && slides {
+                (self.position + n) as u32
+            } else {
+                0
+            },
         };
         if small {
             p.pipeline(&self.k.attention_small_by_kind[kind]);
@@ -3899,7 +3908,8 @@ impl Engine for Session {
         let c = &self.model.config;
         let embd = c.embedding_dim as usize;
         let n = image.width * image.height;
-        if self.s.rope_pos.is_none() || c.mtp {
+        let mrope = self.s.rope_pos.is_some();
+        if !(mrope || matches!(c.architecture, Architecture::Gemma4 | Architecture::Inkling2)) || c.mtp {
             return Err(fail("this model does not take image input"));
         }
         if n == 0 || image.rows.len() != n * embd {
@@ -3908,16 +3918,32 @@ impl Engine for Session {
         if n > self.max_context - self.position {
             return Err(fail("context length exceeded"));
         }
-        // The token an image row stands for where one is read (Qwen4's n-gram hash).
+        if image.bidirectional {
+            // The rows see each other: one batch, on the tiled attention kernel.
+            if c.architecture != Architecture::Gemma4 {
+                return Err(fail("only Gemma 4 attends to an image in both directions"));
+            }
+            if n > MAX_BATCH || (n > 1 && !self.tiled(n)) {
+                return Err(fail(format!(
+                    "a bidirectional image takes 2 to {MAX_BATCH} rows on the GPU (this one {n})"
+                )));
+            }
+        }
+        // The token an image row stands for where one is read (Qwen4's n-gram hash;
+        // Gemma 4's per-layer embedding: the padding token's row, as llama.cpp).
         let stand_in = if c.ngram_image >= 0 { c.ngram_image } else { 0 };
         let stand_ins = vec![stand_in; MAX_BATCH.min(n)];
-        self.mrope.place_image(self.position, image.width, image.height);
+        if mrope {
+            self.mrope.place_image(self.position, image.width, image.height);
+        }
         let mut begin = 0;
         while begin < n {
             let count = MAX_BATCH.min(n - begin);
             self.image_rows = image.rows[begin * embd..].as_ptr();
+            self.bidirectional = image.bidirectional;
             let result = self.batch(&stand_ins[..count], false);
             self.image_rows = std::ptr::null();
+            self.bidirectional = false;
             result?;
             begin += count;
         }

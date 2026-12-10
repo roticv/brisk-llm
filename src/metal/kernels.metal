@@ -157,6 +157,9 @@ struct AttentionParams {
     uint qsa_blocks;
     uint qsa_block;
     uint mask_stride;
+    // A bidirectional image (Gemma 4's sliding layers): every query sees the
+    // positions before span_end (its window start still its own); 0: causal.
+    uint span_end;
 };
 
 // Whether sparse attention hides position `pos` from token t of the batch
@@ -1744,7 +1747,7 @@ kernel void attention(device const float* q [[buffer(0)]], device const half* k_
     const uint queries = tokens * group;
     // This threadgroup's positions: [pos0, visible_last), a slice of what the block's last token sees.
     const uint pos0 = split * p.chunk;
-    const uint visible_last = min(p.position0 + t0 + tokens, pos0 + p.chunk);
+    const uint visible_last = min(max(p.position0 + t0 + tokens, p.span_end), pos0 + p.chunk);
     device const half* keys = k_cache + (ulong)kv * p.max_context * p.head_dim;
     device const half* values = v_cache + (ulong)kv * p.max_context * p.head_dim;
     // Score rows are indexed from pos0 so a split uses only `chunk` columns. Each
@@ -1792,7 +1795,7 @@ kernel void attention(device const float* q [[buffer(0)]], device const half* k_
     const uint padded = (visible_last + 7) / 8 * 8;
     for (uint qi = sg; qi < kMaxQueries; qi += 4) {
         const uint own = p.position0 + t0 + qi / group + 1;  // positions the query's token has seen
-        const uint visible = qi < queries ? min(own, visible_last) : 0;
+        const uint visible = qi < queries ? min(max(own, p.span_end), visible_last) : 0;
         const uint start = (p.window != 0 && own > p.window) ? own - p.window : 0;  // sliding window
         device float* row = sc + qi * row_stride;
         device half* rowh = sch + qi * row_stride;

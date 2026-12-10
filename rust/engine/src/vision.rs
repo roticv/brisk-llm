@@ -2,9 +2,9 @@
 //! rows in the language model's embedding space, which the sessions take in
 //! place of the image's placeholder tokens (`Engine::eval_image`).
 //!
-//! One kind so far, llama.cpp's `qwen3vl_merger` (the projector files of
-//! Qwen3.5 and Qwen4, as llama.cpp's tools/mtmd/models/qwen3vl.cpp builds
-//! it): 16 x 16 patches, each the sum of the two temporal patch kernels
+//! `qwen3vl_merger` (the projector files of Qwen3.5 and Qwen4, as llama.cpp's
+//! tools/mtmd/models/qwen3vl.cpp builds it), here; Gemma 4's `gemma4v` and
+//! `gemma4uv` and Inkling 2's `inkling2v` in `crate::vit`. Qwen: 16 x 16 patches, each the sum of the two temporal patch kernels
 //! applied to the image (a still image is two identical frames), plus a
 //! learned position embedding resized to the patch grid; pre-norm ViT blocks
 //! (LayerNorm, attention over every patch with a 2D rotary position: the
@@ -31,6 +31,27 @@ use crate::{Result, Shared, fail};
 pub enum ProjectorKind {
     /// Qwen3-VL's merger (Qwen3.5, Qwen4): GGUF `clip.projector_type` "qwen3vl_merger".
     Qwen3VlMerger,
+    /// Gemma 4 E2B/E4B (and the larger ones): a ViT with RMS norms, clamped
+    /// projections and 2D rotary positions, 3 x 3 average pooling, a projection.
+    Gemma4V,
+    /// Gemma 4 12B: no transformer; 48 x 48 patches normalised, projected, with
+    /// learned row and column positions, then projected again.
+    Gemma4UV,
+    /// Inkling 2: a ViT with a class token, learned positions resized to the
+    /// patch grid and 2D rotary positions; 2 x 2 patches merged and projected.
+    Inkling2V,
+}
+
+impl ProjectorKind {
+    /// The GGUF name (`clip.vision.projector_type`).
+    pub fn name(self) -> &'static str {
+        match self {
+            ProjectorKind::Qwen3VlMerger => "qwen3vl_merger",
+            ProjectorKind::Gemma4V => "gemma4v",
+            ProjectorKind::Gemma4UV => "gemma4uv",
+            ProjectorKind::Inkling2V => "inkling2v",
+        }
+    }
 }
 
 /// A vision encoder's shape (validated by `brisk::projector`).
@@ -43,12 +64,15 @@ pub struct VisionConfig {
     pub feed_forward_dim: u32,
     pub layer_count: u32,
     pub eps: f32,
-    /// Pixels per patch side, and patches per merged token side.
+    /// Pixels per patch side, and patches per merged token side (Qwen and
+    /// Inkling concatenate merge x merge patches, Gemma 4 averages them;
+    /// gemma4uv's patches are whole tokens: merge 1).
     pub patch_size: u32,
     pub merge: u32,
     /// The output rows' width (the language model's embedding width).
     pub output_dim: u32,
-    /// The learned position embedding's grid side (it has side^2 rows).
+    /// The learned position embedding's grid side (it has side^2 rows; Gemma 4:
+    /// the rows of each of its two tables, columns then rows).
     pub position_side: u32,
     /// The 2D rotary base.
     pub rope_base: f32,
@@ -62,6 +86,18 @@ impl VisionConfig {
     /// The merger's input width: merge^2 patches side by side.
     pub fn merged_dim(&self) -> usize {
         self.embedding_dim as usize * (self.merge * self.merge) as usize
+    }
+
+    /// Whether the language model attends among an image's rows in both
+    /// directions (llama.cpp's `mtmd_decode_use_non_causal`): gemma4uv, and
+    /// gemma4v but for E2B and E4B (outputs of 1536 and 2560), whose images
+    /// stay causal.
+    pub fn bidirectional(&self) -> bool {
+        match self.kind {
+            ProjectorKind::Gemma4UV => true,
+            ProjectorKind::Gemma4V => !matches!(self.output_dim, 1536 | 2560),
+            _ => false,
+        }
     }
 }
 
@@ -82,33 +118,115 @@ pub struct Linear {
     pub bias: Floats,
     pub rows: usize,
     pub cols: usize,
+    /// Gemma 4's clippable projections: the input clamped to [in_min, in_max]
+    /// and the product to [out_min, out_max].
+    pub clamp: Option<Clamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clamp {
+    pub in_min: f32,
+    pub in_max: f32,
+    pub out_min: f32,
+    pub out_max: f32,
+}
+
+impl Linear {
+    /// No projection (rows 0): a layer part the kind does not have.
+    pub const NONE: Linear = Linear {
+        weight: Weight::F32(Floats::EMPTY),
+        bias: Floats::EMPTY,
+        rows: 0,
+        cols: 0,
+        clamp: None,
+    };
+
+    pub fn is_none(&self) -> bool {
+        self.rows == 0
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct VisionLayer {
+    /// The norms' weights and (LayerNorm) biases; Gemma 4's are RMS norms (no bias).
     pub ln1_weight: Floats,
     pub ln1_bias: Floats,
-    /// q | k | v rows (3 x embedding_dim).
+    /// q | k | v rows (3 x embedding_dim): Qwen's fused projection; NONE where
+    /// the kind has separate `q`, `k`, `v`.
     pub qkv: Linear,
+    pub q: Linear,
+    pub k: Linear,
+    pub v: Linear,
+    /// Gemma 4: per-head RMS norms of q and k (head_dim weights each).
+    pub q_norm: Floats,
+    pub k_norm: Floats,
     pub out: Linear,
+    /// Gemma 4: RMS norms of the attention and MLP outputs.
+    pub attn_post_norm: Floats,
+    pub ffn_post_norm: Floats,
+    /// Inkling: per-channel scales of the attention and MLP outputs.
+    pub ls1: Floats,
+    pub ls2: Floats,
     pub ln2_weight: Floats,
     pub ln2_bias: Floats,
+    /// Gemma 4: the gate of a gated GELU MLP (gelu(gate x) * up x); NONE otherwise.
+    pub gate: Linear,
     pub up: Linear,
     pub down: Linear,
+}
+
+impl VisionLayer {
+    /// A layer with only the given parts set (the rest empty or NONE).
+    pub fn empty() -> VisionLayer {
+        VisionLayer {
+            ln1_weight: Floats::EMPTY,
+            ln1_bias: Floats::EMPTY,
+            qkv: Linear::NONE,
+            q: Linear::NONE,
+            k: Linear::NONE,
+            v: Linear::NONE,
+            q_norm: Floats::EMPTY,
+            k_norm: Floats::EMPTY,
+            out: Linear::NONE,
+            attn_post_norm: Floats::EMPTY,
+            ffn_post_norm: Floats::EMPTY,
+            ls1: Floats::EMPTY,
+            ls2: Floats::EMPTY,
+            ln2_weight: Floats::EMPTY,
+            ln2_bias: Floats::EMPTY,
+            gate: Linear::NONE,
+            up: Linear::NONE,
+            down: Linear::NONE,
+        }
+    }
 }
 
 /// An encoder's weights. The views point into the projector's mapped file or
 /// into `owned`; `keep_alive` holds the mapping.
 pub struct VisionModel {
     pub config: VisionConfig,
-    /// embedding_dim x (3 x patch^2): (channel, row, column) per input; the
-    /// two temporal kernels summed.
+    /// embedding_dim x (3 x patch^2): (channel, row, column) per input; Qwen:
+    /// the two temporal kernels summed.
     pub patch: Linear,
-    /// position_side^2 x embedding_dim.
+    /// position_side^2 x embedding_dim (Gemma 4: 2 x position_side x
+    /// embedding_dim, the column table then the row table).
     pub position: Floats,
+    /// Inkling: the class token's row (its embedding plus its position).
+    pub class: Floats,
+    /// Inkling: the LayerNorm before the blocks.
+    pub pre_ln_weight: Floats,
+    pub pre_ln_bias: Floats,
+    /// gemma4uv: the LayerNorms of the raw patches, of their projection, and
+    /// after the positions (weight, bias).
+    pub patch_norms: [(Floats, Floats); 3],
+    /// gemma4v (optional): the pooled rows become (x - std_bias) * std_scale.
+    pub std_bias: Floats,
+    pub std_scale: Floats,
     pub layers: Vec<VisionLayer>,
     pub post_ln_weight: Floats,
     pub post_ln_bias: Floats,
+    /// The projector: Qwen's and Inkling's two-layer GELU MLP over merged
+    /// patches; Gemma 4's single projection is `merger_out` (merger_in NONE).
     pub merger_in: Linear,
     pub merger_out: Linear,
     pub owned: Vec<Box<[f32]>>,
@@ -136,6 +254,9 @@ pub struct Embeddings {
     pub width: usize,
     pub height: usize,
     pub dim: usize,
+    /// The language model attends among these rows in both directions
+    /// (`VisionConfig::bidirectional`).
+    pub bidirectional: bool,
 }
 
 impl Embeddings {
@@ -177,7 +298,7 @@ impl ImageEncoder for CpuEncoder {
 
 /// The CPU encoder: a thread pool and scratch space.
 pub struct Encoder {
-    pool: ThreadPool,
+    pub(crate) pool: ThreadPool,
 }
 
 impl Encoder {
@@ -188,8 +309,22 @@ impl Encoder {
     }
 
     /// out (n x l.rows) = x (n x l.cols) l^T + bias.
-    fn linear(&self, l: &Linear, x: &[f32], n: usize, out: &mut [f32]) {
-        assert!(x.len() >= n * l.cols && out.len() >= n * l.rows);
+    pub(crate) fn linear(&self, l: &Linear, x: &[f32], n: usize, out: &mut [f32]) {
+        self.linear_to(l, x, n, out, l.rows);
+    }
+
+    /// As `linear`, the output rows `ldc` apart; a clamped projection's input
+    /// and product clamped (Gemma 4).
+    pub(crate) fn linear_to(&self, l: &Linear, x: &[f32], n: usize, out: &mut [f32], ldc: usize) {
+        assert!(x.len() >= n * l.cols && ldc >= l.rows && (n == 0 || out.len() >= (n - 1) * ldc + l.rows));
+        let clamped: Vec<f32>;
+        let x = match l.clamp {
+            Some(c) => {
+                clamped = x[..n * l.cols].iter().map(|v| v.max(c.in_min).min(c.in_max)).collect();
+                &clamped[..]
+            }
+            None => x,
+        };
         let xs = Shared(x.as_ptr().cast_mut());
         let os = Shared::of(out);
         match l.weight {
@@ -221,8 +356,8 @@ impl Encoder {
                                 w,
                                 rows_here,
                                 l.cols,
-                                os.at(t0 * l.rows + r0),
-                                l.rows,
+                                os.at(t0 * ldc + r0),
+                                ldc,
                                 false,
                                 &mut s.0,
                             )
@@ -230,14 +365,24 @@ impl Encoder {
                     });
                 });
             }
-            Weight::Quant(m) => self.quantized(&m, x, n, out),
+            // SAFETY: out holds n rows ldc apart (asserted).
+            Weight::Quant(m) => unsafe { self.quantized(&m, x, n, os.0, ldc) },
+        }
+        if let Some(c) = l.clamp {
+            let rows = l.rows;
+            // SAFETY: task t clamps its own row.
+            self.pool.run(n, &|t| unsafe {
+                for v in std::slice::from_raw_parts_mut(os.at(t * ldc), rows) {
+                    *v = v.max(c.out_min).min(c.out_max);
+                }
+            });
         }
         if !l.bias.is_empty() {
             let bias = l.bias.as_slice();
             let rows = l.rows;
             // SAFETY: task t adds the bias to its own row.
             self.pool.run(n, &|t| unsafe {
-                let row = std::slice::from_raw_parts_mut(os.at(t * rows), rows);
+                let row = std::slice::from_raw_parts_mut(os.at(t * ldc), rows);
                 for (v, b) in row.iter_mut().zip(bias) {
                     *v += b;
                 }
@@ -247,7 +392,10 @@ impl Encoder {
 
     /// A quantised matrix: the activations quantised to 8 bits as the LLM's
     /// passes do, batches of QUANT_BATCH tokens against chunks of rows.
-    fn quantized(&self, m: &Matrix, x: &[f32], n: usize, out: &mut [f32]) {
+    ///
+    /// # Safety
+    /// `out` writable for n rows of m.rows floats, `ldc` apart.
+    unsafe fn quantized(&self, m: &Matrix, x: &[f32], n: usize, out: *mut f32, ldc: usize) {
         let kernels = dispatch::kernels_for(m.format).expect("a quantised format has kernels");
         let cols = m.cols;
         let blocks = m.format.activation_blocks(cols);
@@ -294,7 +442,7 @@ impl Encoder {
         let group = 4;
         let chunk = (m.rows / (self.pool.size() * 4)).clamp(group, 64) / group * group;
         let row_tasks = m.rows.div_ceil(chunk);
-        let os = Shared::of(out);
+        let os = Shared(out);
         self.pool.run(row_tasks * batches, &|task| {
             let begin = (task % row_tasks) * chunk;
             let end = m.rows.min(begin + chunk);
@@ -314,7 +462,7 @@ impl Encoder {
                         end - begin,
                         cols,
                         acts.cast(),
-                        os.at(t0 * m.rows + begin),
+                        os.at(t0 * ldc + begin),
                     );
                 } else {
                     (kernels.matmul)(
@@ -323,14 +471,14 @@ impl Encoder {
                         cols,
                         acts.cast(),
                         count,
-                        os.at(t0 * m.rows + begin),
-                        m.rows,
+                        os.at(t0 * ldc + begin),
+                        ldc,
                     );
                 }
                 if m.scale != 1.0 {
                     for t in 0..count {
                         for r in begin..end {
-                            *os.at((t0 + t) * m.rows + r) *= m.scale;
+                            *os.at((t0 + t) * ldc + r) *= m.scale;
                         }
                     }
                 }
@@ -339,7 +487,16 @@ impl Encoder {
     }
 
     /// LayerNorm of n rows of dim: (x - mean) / sqrt(var + eps) * w + b.
-    fn layer_norm(&self, x: &[f32], n: usize, dim: usize, w: &Floats, b: &Floats, eps: f32, out: &mut [f32]) {
+    pub(crate) fn layer_norm(
+        &self,
+        x: &[f32],
+        n: usize,
+        dim: usize,
+        w: &Floats,
+        b: &Floats,
+        eps: f32,
+        out: &mut [f32],
+    ) {
         let os = Shared::of(out);
         let (w, b) = (w.as_slice(), b.as_slice());
         // SAFETY: task t writes its own row.
@@ -363,7 +520,7 @@ impl Encoder {
         });
     }
 
-    fn gelu(&self, x: &mut [f32]) {
+    pub(crate) fn gelu(&self, x: &mut [f32]) {
         let n = x.len();
         let xs = Shared::of(x);
         let chunk = 4096;
@@ -379,6 +536,15 @@ impl Encoder {
 
     /// Encodes one image: its embeddings, (width / patch / merge) x (height / patch / merge) rows.
     pub fn encode(&self, model: &VisionModel, pixels: &Pixels) -> Result<Embeddings> {
+        match model.config.kind {
+            ProjectorKind::Qwen3VlMerger => self.encode_qwen(model, pixels),
+            ProjectorKind::Gemma4V => self.encode_gemma4v(model, pixels),
+            ProjectorKind::Gemma4UV => self.encode_gemma4uv(model, pixels),
+            ProjectorKind::Inkling2V => self.encode_inkling2v(model, pixels),
+        }
+    }
+
+    fn encode_qwen(&self, model: &VisionModel, pixels: &Pixels) -> Result<Embeddings> {
         let c = &model.config;
         let p = c.patch_size as usize;
         let merge = c.merge as usize;
@@ -434,68 +600,7 @@ impl Encoder {
                     }
                 });
             }
-            {
-                // V transposed per head: vt[h][j][t], so the weighted sum is a product with rows of it.
-                let vs = Shared::of(&mut vt);
-                let qkv = &qkv;
-                // SAFETY: task (h, j) writes its own row of vt.
-                self.pool.run(heads * d, &|hj| unsafe {
-                    let dst = std::slice::from_raw_parts_mut(vs.at(hj * n), n);
-                    for (t, v) in dst.iter_mut().enumerate() {
-                        *v = qkv[t * 3 * embd + 2 * embd + hj];
-                    }
-                });
-            }
-            {
-                let blocks = n.div_ceil(QUERY_BLOCK);
-                let qkv = &qkv;
-                let vt = &vt;
-                let att = Shared::of(&mut attended);
-                self.pool.run(heads * blocks, &|task| {
-                    let h = task / blocks;
-                    let q0 = (task % blocks) * QUERY_BLOCK;
-                    let rows = QUERY_BLOCK.min(n - q0);
-                    SCRATCH.with(|s| {
-                        let mut s = s.borrow_mut();
-                        let (scratch, scores) = &mut *s;
-                        scores.resize(rows * n, 0.0);
-                        // SAFETY: reads within qkv and vt; writes the task's own rows of attended.
-                        unsafe {
-                            gemm::gemm(
-                                qkv.as_ptr().add(q0 * 3 * embd + h * d),
-                                3 * embd,
-                                rows,
-                                Rows::F32(qkv.as_ptr().add(embd + h * d), 3 * embd),
-                                n,
-                                d,
-                                scores.as_mut_ptr(),
-                                n,
-                                false,
-                                scratch,
-                            );
-                            for r in 0..rows {
-                                let row = &mut scores[r * n..(r + 1) * n];
-                                for v in row.iter_mut() {
-                                    *v *= scale;
-                                }
-                                softmax(row);
-                            }
-                            gemm::gemm(
-                                scores.as_ptr(),
-                                n,
-                                rows,
-                                Rows::F32(vt.as_ptr().add(h * d * n), n),
-                                d,
-                                n,
-                                att.at(q0 * embd + h * d),
-                                embd,
-                                false,
-                                scratch,
-                            );
-                        }
-                    });
-                });
-            }
+            self.attention(&qkv, n, embd, heads, scale, &mut vt, &mut attended);
             self.linear(&layer.out, &attended, n, &mut projected);
             add_rows(&self.pool, &mut hidden, &projected);
             self.layer_norm(&hidden, n, embd, &layer.ln2_weight, &layer.ln2_bias, c.eps, &mut normed);
@@ -529,7 +634,86 @@ impl Encoder {
             width: px / merge,
             height: py / merge,
             dim: out_dim,
+            bidirectional: false,
         })
+    }
+
+    /// Attention over every row: qkv rows of [q | k | v] (3 x embd wide), heads
+    /// of embd / heads, the scores scaled by `scale`; `vt` (n x embd) is scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention(
+        &self,
+        qkv: &[f32],
+        n: usize,
+        embd: usize,
+        heads: usize,
+        scale: f32,
+        vt: &mut [f32],
+        attended: &mut [f32],
+    ) {
+        let d = embd / heads;
+        {
+            // V transposed per head: vt[h][j][t], so the weighted sum is a product with rows of it.
+            let vs = Shared::of(vt);
+
+            // SAFETY: task (h, j) writes its own row of vt.
+            self.pool.run(heads * d, &|hj| unsafe {
+                let dst = std::slice::from_raw_parts_mut(vs.at(hj * n), n);
+                for (t, v) in dst.iter_mut().enumerate() {
+                    *v = qkv[t * 3 * embd + 2 * embd + hj];
+                }
+            });
+        }
+        {
+            let blocks = n.div_ceil(QUERY_BLOCK);
+
+            let vt = &*vt;
+            let att = Shared::of(attended);
+            self.pool.run(heads * blocks, &|task| {
+                let h = task / blocks;
+                let q0 = (task % blocks) * QUERY_BLOCK;
+                let rows = QUERY_BLOCK.min(n - q0);
+                SCRATCH.with(|s| {
+                    let mut s = s.borrow_mut();
+                    let (scratch, scores) = &mut *s;
+                    scores.resize(rows * n, 0.0);
+                    // SAFETY: reads within qkv and vt; writes the task's own rows of attended.
+                    unsafe {
+                        gemm::gemm(
+                            qkv.as_ptr().add(q0 * 3 * embd + h * d),
+                            3 * embd,
+                            rows,
+                            Rows::F32(qkv.as_ptr().add(embd + h * d), 3 * embd),
+                            n,
+                            d,
+                            scores.as_mut_ptr(),
+                            n,
+                            false,
+                            scratch,
+                        );
+                        for r in 0..rows {
+                            let row = &mut scores[r * n..(r + 1) * n];
+                            for v in row.iter_mut() {
+                                *v *= scale;
+                            }
+                            softmax(row);
+                        }
+                        gemm::gemm(
+                            scores.as_ptr(),
+                            n,
+                            rows,
+                            Rows::F32(vt.as_ptr().add(h * d * n), n),
+                            d,
+                            n,
+                            att.at(q0 * embd + h * d),
+                            embd,
+                            false,
+                            scratch,
+                        );
+                    }
+                });
+            });
+        }
     }
 }
 
@@ -714,6 +898,7 @@ pub fn test_model(half: bool, seed: u64) -> VisionModel {
                 bias,
                 rows,
                 cols,
+                clamp: None,
             }
         }
     }
@@ -750,6 +935,7 @@ pub fn test_model(half: bool, seed: u64) -> VisionModel {
             ln2_bias: g.floats(embd, 0.2, 0.0),
             up: g.linear(24, embd),
             down: g.linear(embd, 24),
+            ..VisionLayer::empty()
         });
     }
     let post_ln_weight = g.floats(embd, 0.5, 1.0);
@@ -760,6 +946,12 @@ pub fn test_model(half: bool, seed: u64) -> VisionModel {
         config,
         patch,
         position,
+        class: Floats::EMPTY,
+        pre_ln_weight: Floats::EMPTY,
+        pre_ln_bias: Floats::EMPTY,
+        patch_norms: [(Floats::EMPTY, Floats::EMPTY); 3],
+        std_bias: Floats::EMPTY,
+        std_scale: Floats::EMPTY,
         layers,
         post_ln_weight,
         post_ln_bias,

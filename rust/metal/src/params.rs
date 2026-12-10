@@ -91,6 +91,8 @@ pub struct AttentionParams {
     pub qsa_blocks: u32,
     pub qsa_block: u32,
     pub mask_stride: u32,
+    /// A bidirectional image's sliding layers: queries see the slots before this (0: causal).
+    pub span_end: u32,
 }
 
 #[repr(C)]
