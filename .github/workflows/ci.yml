@@ -65,6 +65,16 @@ jobs:
               echo "$f: exit $code"; cat "$RUNNER_TEMP/replay.err"; exit 1
             fi
           done
+          # Every file as a vision projector, and every file and test image as an image for one.
+          for f in tests/fuzz_corpus/* tests/images/*; do
+            for args in "$f tests/images/tiny.png" "tests/fuzz_corpus/qwen3vl_projector.gguf $f"; do
+              code=0
+              rust/target/debug/brisk encode $args > /dev/null 2> "$RUNNER_TEMP/replay.err" || code=$?
+              if [ "$code" -gt 1 ] || grep -q "Rust panic" "$RUNNER_TEMP/replay.err"; then
+                echo "encode $args: exit $code"; cat "$RUNNER_TEMP/replay.err"; exit 1
+              fi
+            done
+          done
 
       - name: Cache the test model
         id: model
