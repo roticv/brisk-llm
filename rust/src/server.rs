@@ -66,6 +66,8 @@ pub struct Options {
     pub lock: bool,
     /// Requests that may wait for the session; beyond that a 503 with Retry-After.
     pub max_queue: usize,
+    /// A vision projector (llama.cpp's mmproj GGUF) for image input; empty: none.
+    pub mmproj: Vec<u8>,
 }
 
 /// The largest request body read (cpp-httplib's limit; larger ones get a 413).
@@ -80,6 +82,7 @@ struct Server {
     architecture: Option<Vec<u8>>,
     format: Option<Format>,
     queue: Queue,
+    projector: Option<Arc<crate::projector::Projector>>,
     session: Mutex<Session>,
     /// Set by SIGINT/SIGTERM.
     stopping: AtomicBool,
@@ -114,7 +117,17 @@ pub fn serve(options: Options, metal: Option<MetalBackend>) -> Result<(), Fail> 
         let chat = ChatFile::of(&file);
         (tokenizer, chat.template.to_vec(), chat.architecture.map(<[u8]>::to_vec))
     };
+    let projector = if options.mmproj.is_empty() {
+        None
+    } else {
+        let p = crate::projector::load(&String::from_utf8_lossy(&options.mmproj)).map_err(String::into_bytes)?;
+        let file = Gguf::parse(engine.gguf_bytes()).map_err(|e| e.to_string().into_bytes())?;
+        let config = crate::model::parse_config(&file).map_err(String::into_bytes)?;
+        p.check_model(&config).map_err(String::into_bytes)?;
+        Some(Arc::new(p))
+    };
     let context = engine.load(options.threads, options.gpu, options.max_context)?;
+    engine.projector = projector.clone();
     let name = if options.name.is_empty() {
         basename_of(&options.model_path)
     } else {
@@ -154,9 +167,12 @@ pub fn serve(options: Options, metal: Option<MetalBackend>) -> Result<(), Fail> 
         template,
         architecture,
         format,
+        projector,
         session: Mutex::new(Session {
             engine,
             cached: Vec::new(),
+            cached_images: Vec::new(),
+            encoded: Vec::new(),
         }),
         stopping: AtomicBool::new(false),
     });
@@ -368,6 +384,7 @@ impl Server {
             },
             format: self.format,
             context: self.context,
+            projector: self.projector.as_deref(),
         };
         request::parse_request(&model, body, chat)
     }

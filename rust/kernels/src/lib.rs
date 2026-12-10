@@ -29,6 +29,7 @@
 
 pub mod dispatch;
 pub mod f32;
+pub mod gemm;
 pub mod half;
 pub mod quant;
 

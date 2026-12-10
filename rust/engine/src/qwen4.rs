@@ -33,6 +33,7 @@ use brisk_kernels::{BlockQ4_0, BlockQ8_0, BlockQ8_K, WeightFormat};
 
 use crate::cxx::partial_sort;
 use crate::model::{HcMixer, apply_rope_raw, embedding_row, rms_norm_raw};
+use crate::mrope;
 use crate::session::{GroupedTarget, MAX_BATCH, SNAPSHOT_STEPS, Session, Target, add_time, chunk_rows, multiply_rows};
 use crate::{Result, Shared, Token, cxx_max, fail, filled, fmadd, sin_cos};
 
@@ -871,6 +872,8 @@ impl Session {
         let end_block = (position + n) / block; // complete after this batch
         let k_norm = layer.index_k_norm.as_slice();
         let rope_base = c.rope_base;
+        let mrope = &self.mrope;
+        let sections = c.rope_sections;
         // SAFETY: task i pools its own block.
         self.pool.run(end_block.saturating_sub(first_block), &|i| unsafe {
             let b = first_block + i;
@@ -889,7 +892,14 @@ impl Session {
             }
             rms_norm_raw(k, dim, k_norm, eps, k);
             let mut rope = [0.0f32; 512];
-            rope_at(b * block, rope_dim, rope_base, &mut rope);
+            if mrope.active_before(b * block + 1) {
+                // rotated to its first member's position (llama.cpp's pools: t, y, x, t)
+                let p = mrope.at(b * block);
+                let pos = mrope::Pos { e: p.t, ..p };
+                mrope::angles(pos, sections, rope_dim, rope_base, 1.0, 1.0, &mut rope[..rope_dim]);
+            } else {
+                rope_at(b * block, rope_dim, rope_base, &mut rope);
+            }
             apply_rope_raw(k, &rope[..rope_dim], true);
         });
         self.qsa_sparse = end_block > budget;
@@ -958,8 +968,26 @@ impl Session {
 
         // RoPE angles for the batch (the rotated part of a head), as eval_batch builds them.
         let rope_dim = c.rope_dim_of() as usize;
-        for t in 0..n {
-            rope_at(position + t, rope_dim, c.rope_base, &mut self.rope[t * rope_dim..]);
+        if self.input_rows.is_null() {
+            self.mrope.place_text(position, n);
+        }
+        if self.mrope.active_before(position + n) {
+            for t in 0..n {
+                let pos = self.mrope.at(position + t);
+                mrope::angles(
+                    pos,
+                    c.rope_sections,
+                    rope_dim,
+                    c.rope_base,
+                    1.0,
+                    1.0,
+                    &mut self.rope[t * rope_dim..],
+                );
+            }
+        } else {
+            for t in 0..n {
+                rope_at(position + t, rope_dim, c.rope_base, &mut self.rope[t * rope_dim..]);
+            }
         }
         self.scores.resize(n * c.head_count as usize * (position + n), 0.0);
 
@@ -969,12 +997,17 @@ impl Session {
             }
             self.head_input(tokens)?;
         } else {
-            // The residual starts as copies of the embedding in every stream.
+            // The residual starts as copies of the embedding (or an image's row) in every stream.
             let hidden = Shared::of(&mut self.hidden);
-            // SAFETY: task t writes its own token's residual.
+            let rows = Shared(self.input_rows.cast_mut());
+            // SAFETY: task t writes its own token's residual; an image batch's rows are n of embd.
             self.pool.run(n, &|t| unsafe {
                 let h = std::slice::from_raw_parts_mut(hidden.at(t * residual), residual);
-                embedding_row(&model.token_embedding, tokens[t] as usize, &mut h[..embd]);
+                if rows.ptr().is_null() {
+                    embedding_row(&model.token_embedding, tokens[t] as usize, &mut h[..embd]);
+                } else {
+                    h[..embd].copy_from_slice(std::slice::from_raw_parts(rows.at(t * embd), embd));
+                }
                 for s in 1..streams {
                     h.copy_within(0..embd, s * embd);
                 }

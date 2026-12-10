@@ -14,9 +14,11 @@
 mod params;
 mod session;
 mod standalone;
+mod vision;
 
 pub use session::Session;
 pub use standalone::{gemv_cold_seconds, gemv_tq2_0_seconds, matmul, matmul_q4_0_seconds, matmul_seconds};
+pub use vision::VisionEncoder;
 
 use std::ffi::c_void;
 use std::ptr::NonNull;

@@ -105,7 +105,34 @@ struct RopeParams {
     uint value_norm;    // Gemma 4: V is RMS-normalised (no weight) before the cache copy
     uint rope_dim;      // dimensions rotated per head (head_dim, or fewer for Phi)
     float attn_factor;  // LongRoPE: the rotated values are scaled by this
+    uint mrope_first;   // Qwen3.5/4 with an image: slots from here take rope_pos (0xFFFFFFFF: none)
+    uint sections[4];   // the interleaved multi-section RoPE's sections
 };
+
+// A cache slot's rotary position (time, row, column, extra): from the table once
+// an image is in the sequence (slot >= first), else the slot's own as text.
+inline int4 rope_position(uint slot, uint first, device const int* table) {
+    if (slot < first) {
+        return int4(int(slot), int(slot), int(slot), 0);
+    }
+    return int4(table[slot * 4], table[slot * 4 + 1], table[slot * 4 + 2], table[slot * 4 + 3]);
+}
+
+// The position pair i rotates by (llama.cpp's IMROPE sections).
+inline int rope_pick(int4 pos, uint i, constant uint* sections) {
+    const uint dims = max(sections[0] + sections[1] + sections[2] + sections[3], 1u);
+    const uint sector = i % dims;
+    if (sector % 3 == 1 && sector < 3 * sections[1]) {
+        return pos.y;
+    }
+    if (sector % 3 == 2 && sector < 3 * sections[2]) {
+        return pos.z;
+    }
+    if (sector % 3 == 0 && sector < 3 * sections[0]) {
+        return pos.x;
+    }
+    return pos.w;
+}
 
 struct AttentionParams {
     uint n;
@@ -1603,8 +1630,9 @@ kernel void qk_norm_rope(device float* q [[buffer(0)]], device float* k_stage [[
                          device half* v_cache [[buffer(6)]], constant RopeParams& p [[buffer(7)]],
                          device const float* q_bias [[buffer(8)]], device const float* k_bias [[buffer(9)]],
                          device const float* v_bias [[buffer(10)]], device const float* factors [[buffer(11)]],
-                         device float* v_stage_out [[buffer(12)]], uint tg [[threadgroup_position_in_grid]],
-                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                         device float* v_stage_out [[buffer(12)]], device const int* rope_pos [[buffer(13)]],
+                         uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
     const uint item = tg * 4 + sg;
     const uint heads = p.head_count + (p.has_kv ? p.kv_head_count : 0);
     if (item >= p.n * heads) {
@@ -1644,8 +1672,11 @@ kernel void qk_norm_rope(device float* q [[buffer(0)]], device float* k_stage [[
     // Only the first rope_dim dimensions rotate (all of them unless the model
     // rotates part of the head, as Phi does); the rotated values take attn_factor.
     const uint half_dim = p.rope_dim / 2;
+    const bool mrope = position >= p.mrope_first;
+    const int4 mpos = mrope ? rope_position(position, p.mrope_first, rope_pos) : int4(0);
     for (uint i = lane; i < half_dim; i += 32) {
-        float theta = float(position) * p.rope_scale * pow(p.rope_base, -2.0f * float(i) / float(p.rope_dim));
+        const float at = mrope ? float(rope_pick(mpos, i, p.sections)) : float(position);
+        float theta = at * p.rope_scale * pow(p.rope_base, -2.0f * float(i) / float(p.rope_dim));
         if (p.has_factors) {
             theta /= factors[i];
         }
@@ -2452,6 +2483,8 @@ kernel void ngram_conv(device float* h [[buffer(0)]], device const float* gated 
 struct QsaParams {
     uint n, position0, dim, heads, block, budget, rope_dim, mask_stride;
     float eps, rope_base, scale;
+    uint mrope_first;  // as RopeParams
+    uint sections[4];
 };
 
 kernel void qsa_store(device const float* k [[buffer(0)]], device float* raw [[buffer(1)]],
@@ -2462,10 +2495,12 @@ kernel void qsa_store(device const float* k [[buffer(0)]], device float* raw [[b
 }
 
 // RoPE (NeoX pairs i, i + rope_dim / 2) of a dim-vector in threadgroup memory at `position`; thread i < rope_dim / 2.
-inline void qsa_rope(threadgroup float* v, uint i, uint position, constant QsaParams& p) {
+// With an image in the sequence, pair i turns by its section's coordinate of `mpos`.
+inline void qsa_rope(threadgroup float* v, uint i, uint position, constant QsaParams& p, bool mrope, int4 mpos) {
     const uint half_dim = p.rope_dim / 2;
     if (i < half_dim) {
-        const float theta = float(position) * pow(p.rope_base, -2.0f * float(i) / float(p.rope_dim));
+        const float at = mrope ? float(rope_pick(mpos, i, p.sections)) : float(position);
+        const float theta = at * pow(p.rope_base, -2.0f * float(i) / float(p.rope_dim));
         const float c = cos(theta), s = sin(theta);
         const float x0 = v[i], x1 = v[i + half_dim];
         v[i] = x0 * c - x1 * s;
@@ -2476,8 +2511,9 @@ inline void qsa_rope(threadgroup float* v, uint i, uint position, constant QsaPa
 // One threadgroup of dim (128) threads per block completed by the batch, from block first_block = position0 / block on.
 kernel void qsa_pool(device const float* raw [[buffer(0)]], device float* pooled [[buffer(1)]],
                      device const float* k_norm [[buffer(2)]], constant QsaParams& p [[buffer(3)]],
-                     uint tg [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]],
-                     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+                     device const int* rope_pos [[buffer(7)]], uint tg [[threadgroup_position_in_grid]],
+                     uint d [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float v[256];
     threadgroup float red[8];
     const uint b = p.position0 / p.block + tg;
@@ -2497,7 +2533,12 @@ kernel void qsa_pool(device const float* raw [[buffer(0)]], device float* pooled
     }
     v[d] = mean * rsqrt(total / float(p.dim) + p.eps) * k_norm[d];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    qsa_rope(v, d, b * p.block, p);
+    // a pool turns at its first member's position (llama.cpp's planes t, y, x, t)
+    const uint first = b * p.block;
+    const bool mrope = first >= p.mrope_first;
+    int4 mpos = mrope ? rope_position(first, p.mrope_first, rope_pos) : int4(0);
+    mpos.w = mpos.x;
+    qsa_rope(v, d, first, p, mrope, mpos);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     pooled[(ulong)b * p.dim + d] = v[d];
 }
@@ -2511,9 +2552,9 @@ kernel void qsa_pool(device const float* raw [[buffer(0)]], device float* pooled
 // threadgroup of 256 threads per token). Tokens that see no more than `budget`
 // complete blocks are left alone (their attention is dense).
 kernel void qsa_qprep(device float* q [[buffer(0)]], device const float* q_norm [[buffer(2)]],
-                      constant QsaParams& p [[buffer(5)]], uint t [[threadgroup_position_in_grid]],
-                      uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                      uint sg [[simdgroup_index_in_threadgroup]]) {
+                      constant QsaParams& p [[buffer(5)]], device const int* rope_pos [[buffer(7)]],
+                      uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float qn[8 * 256];
     threadgroup float scratch[8];
     const uint position = p.position0 + t;
@@ -2528,9 +2569,11 @@ kernel void qsa_qprep(device float* q [[buffer(0)]], device const float* q_norm 
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool mrope = position >= p.mrope_first;
+    const int4 mpos = mrope ? rope_position(position, p.mrope_first, rope_pos) : int4(0);
     for (uint h = 0; h < p.heads; ++h) {
         if (tid < p.rope_dim / 2) {
-            qsa_rope(qn + h * p.dim, tid, position, p);
+            qsa_rope(qn + h * p.dim, tid, position, p, mrope, mpos);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

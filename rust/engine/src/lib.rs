@@ -23,11 +23,13 @@ mod cxx;
 pub mod engine;
 mod inkling2;
 pub mod model;
+pub mod mrope;
 pub mod pool;
 mod qwen4;
 pub mod sampler;
 pub mod session;
 pub mod speculative;
+pub mod vision;
 
 /// A token id (the tokenizer's).
 pub type Token = i32;

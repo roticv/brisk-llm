@@ -99,6 +99,26 @@ fn fail<T>(what: impl AsRef<str>) -> Result<T> {
     Err(format!("model: {}", what.as_ref()))
 }
 
+/// The multi-section RoPE's sections (up to four; zeros when the key is
+/// missing), each at most the rotary width.
+fn rope_sections<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(meta: &Meta<'_, 'a, F>, key: &str) -> Result<[u32; 4]> {
+    let mut out = [0u32; 4];
+    if meta.array(key).is_none() {
+        return Ok(out);
+    }
+    let values = meta.integers(key)?;
+    if values.len() > 4 {
+        return fail(format!("'{key}' has more than four sections"));
+    }
+    for (o, &v) in out.iter_mut().zip(&values) {
+        if v > u64::from(MAX_HEAD_DIM) {
+            return fail(format!("'{key}' has a section wider than a head"));
+        }
+        *o = v as u32;
+    }
+    Ok(out)
+}
+
 const ELEMENT_TYPE_MISMATCH: &str = "gguf: array element type mismatch";
 
 /// The metadata and tensor lookups, as the C++ parser read them: a value of
@@ -420,6 +440,7 @@ fn parse_general<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(
         }
         c.attention_gate = true;
         c.rope_dim = meta.u32(&key("rope.dimension_count")).unwrap_or(0);
+        c.rope_sections = rope_sections(meta, &key("rope.dimension_sections"))?;
     }
     for l in 0..c.layer_count as usize {
         let kv = c.kv_head_count_of(l);
@@ -500,6 +521,7 @@ fn parse_qwen4<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(
     c.rms_epsilon = meta.require_f32(&key("attention.layer_norm_rms_epsilon"))?;
     // The file's interleaved multi-section RoPE reduces to NeoX RoPE for text (all sections see the same position).
     c.rope_dim = meta.require_u32(&key("rope.dimension_count"))?;
+    c.rope_sections = rope_sections(meta, &key("rope.dimension_sections"))?;
     c.rope_neox = true;
     c.attention_gate = true;
     c.ssm_sigmoid_gate = true;
@@ -627,6 +649,12 @@ fn parse_qwen4<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(
         c.ngram_dim = meta.require_u32(&key("embedding_length_per_layer_input"))?;
         c.ngram_conv = meta.require_u32(&key("ple.conv_kernel"))?;
         c.ngram_eos = meta.require_u32(&key("ple.eos_token_id"))? as i32;
+        // Optional (older files): an image row hashes as the EOS then, as in llama.cpp.
+        c.ngram_image = match meta.u32(&key("ple.image_token_id")) {
+            Some(0) | None => c.ngram_eos,
+            Some(v) if v <= i32::MAX as u32 => v as i32,
+            Some(_) => return fail("qwen4: ple.image_token_id is out of range"),
+        };
         c.ngram_multipliers = meta.integers(&key("ple.layer_multipliers"))?;
         c.ngram_offsets = meta.integers(&key("ple.head_offsets"))?;
         c.ngram_vocab = meta.integers(&key("ple.head_vocab_sizes"))?;

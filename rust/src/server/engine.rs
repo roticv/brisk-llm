@@ -4,13 +4,17 @@
 
 use std::sync::Arc;
 
+use brisk_engine::engine::ImageInput;
 use brisk_engine::session::Session;
+use brisk_engine::vision::{Embeddings, ImageEncoder};
 
 use crate::memory::{check_memory, estimate_memory};
 use crate::metal::MetalBackend;
 use crate::model;
 use crate::model_config::ModelConfig;
 use crate::model_files::ModelFiles;
+use crate::multimodal;
+use crate::projector::Projector;
 use crate::tokenizer::Token;
 
 pub use brisk_engine::sampler::SamplerConfig;
@@ -29,6 +33,11 @@ pub struct Engine {
     files: Arc<ModelFiles>,
     metal: Option<MetalBackend>,
     session: Option<Backend>,
+    /// The vision projector, and the CPU threads and backend its encoder runs on.
+    pub projector: Option<Arc<Projector>>,
+    encoder: Option<Box<dyn ImageEncoder + Send>>,
+    threads: usize,
+    gpu: bool,
     /// The logits of the last eval, as the session returned them: valid until
     /// the session's next call (cleared by `rollback`, the only other call).
     logits: (*const f32, usize),
@@ -47,6 +56,10 @@ impl Engine {
             files: Arc::new(files),
             metal,
             session: None,
+            projector: None,
+            encoder: None,
+            threads: 1,
+            gpu: false,
             logits: (std::ptr::null(), 0),
         })
     }
@@ -77,13 +90,15 @@ impl Engine {
         let n = context_for(&model.config);
         let session: Backend = if gpu {
             match self.metal {
-                Some(backend) => backend(&model, &self.files, n).map_err(|e| fail(e.0))?,
+                Some(backend) => (backend.session)(&model, &self.files, n).map_err(|e| fail(e.0))?,
                 None => return Err(fail("this build has no GPU backend")),
             }
         } else {
             Box::new(Session::new(model, threads, n).map_err(|e| fail(e.0))?)
         };
         self.session = Some(session);
+        self.threads = threads;
+        self.gpu = gpu;
         Ok(n)
     }
 
@@ -101,6 +116,32 @@ impl Engine {
         let logits = self.session().eval(tokens).map_err(|e| fail(e.0))?;
         self.logits = (logits.as_ptr(), logits.len());
         Ok(())
+    }
+
+    /// Appends an image's rows; the logits after them are kept for `sample`.
+    pub fn eval_image(&mut self, e: &Embeddings) -> Result<(), Fail> {
+        let image = ImageInput {
+            rows: &e.data,
+            width: e.width,
+            height: e.height,
+        };
+        let logits = self.session().eval_image(&image).map_err(|e| fail(e.0))?;
+        self.logits = (logits.as_ptr(), logits.len());
+        Ok(())
+    }
+
+    /// Encodes a decoded image with the projector (its encoder made on first use).
+    pub fn encode(&mut self, img: &crate::image::Rgb) -> Result<Embeddings, Fail> {
+        let Some(p) = &self.projector else {
+            return Err(fail("no projector"));
+        };
+        if self.encoder.is_none() {
+            self.encoder =
+                Some(multimodal::encoder_for(p, self.threads, if self.gpu { self.metal } else { None }).map_err(fail)?);
+        }
+        let encoder = self.encoder.as_deref_mut().expect("made above");
+        let encoded = multimodal::encode(p, img, encoder).map_err(fail)?;
+        Ok(encoded.embeddings)
     }
 
     /// Forgets everything from `position` on.

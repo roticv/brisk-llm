@@ -3,20 +3,86 @@
 //! end, a stop string or the limit, the text split into the answer, the
 //! reasoning and tool calls as it goes, and the calls parsed at the end.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+use brisk_engine::vision::Embeddings;
 
 use crate::chat::json::{self, Json};
 use crate::chat::{self, find, find_from};
 use crate::tokenizer::{Token, Tokenizer};
 
 use super::engine::Engine;
-use super::request::{Fail, Request, object, string};
+use super::request::{Fail, IMAGE_TOKEN, Request, RequestImage, object, string};
 
 /// The session and the tokens it holds.
 pub struct Session {
     pub engine: Engine,
+    /// The tokens the session holds; an image's rows are runs of IMAGE_TOKEN.
     pub cached: Vec<Token>,
+    /// The images among them: where each starts, and the image (its bytes say which).
+    pub cached_images: Vec<(usize, Arc<RequestImage>)>,
+    /// Encoded images kept for reuse (the latest few), by their files' bytes.
+    pub encoded: Vec<(Arc<RequestImage>, Arc<Embeddings>)>,
+}
+
+/// Encoded images kept for a conversation's next turns.
+const ENCODED_KEPT: usize = 4;
+
+/// The images of a prompt with where each starts.
+fn image_starts(prompt: &[Token], images: &[Arc<RequestImage>]) -> Vec<(usize, Arc<RequestImage>)> {
+    let mut out = Vec::with_capacity(images.len());
+    let mut i = 0;
+    let mut next = 0;
+    while i < prompt.len() && next < images.len() {
+        if prompt[i] == IMAGE_TOKEN {
+            let img = &images[next];
+            out.push((i, Arc::clone(img)));
+            i += img.width * img.height;
+            next += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The tokens two prompts share from the start, images compared by their bytes
+/// (and never split: a prefix ends before an image or after it).
+fn common_prefix(
+    a: &[Token],
+    a_images: &[(usize, Arc<RequestImage>)],
+    b: &[Token],
+    b_images: &[(usize, Arc<RequestImage>)],
+) -> usize {
+    let mut i = 0;
+    let (mut ia, mut ib) = (0, 0);
+    while i < a.len() && i < b.len() && a[i] == b[i] {
+        if a[i] == IMAGE_TOKEN {
+            let (Some((sa, xa)), Some((sb, xb))) = (a_images.get(ia), b_images.get(ib)) else {
+                return i;
+            };
+            let same = *sa == i
+                && *sb == i
+                && xa.width == xb.width
+                && xa.height == xb.height
+                && (Arc::ptr_eq(xa, xb) || xa.bytes == xb.bytes);
+            if !same {
+                return i;
+            }
+            let n = xa.width * xa.height;
+            if i + n > a.len() || i + n > b.len() {
+                return i;
+            }
+            i += n;
+            ia += 1;
+            ib += 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
 }
 
 #[derive(Debug)]
@@ -88,21 +154,76 @@ impl Session {
     /// Evaluates the prompt, reusing whatever prefix the session already holds
     /// (the previous turns of the same conversation, typically), leaving the
     /// logits for the next token; returns the tokens reused.
-    fn prefill(&mut self, prompt: &[Token]) -> Result<usize, Fail> {
-        let mut common = prompt.iter().zip(&self.cached).take_while(|(a, b)| a == b).count();
-        // The logits after the last prompt token are needed, so at least that
-        // token is evaluated again.
+    fn prefill(&mut self, prompt: &[Token], images: &[Arc<RequestImage>]) -> Result<usize, Fail> {
+        if images.is_empty() && self.cached_images.is_empty() {
+            let mut common = prompt.iter().zip(&self.cached).take_while(|(a, b)| a == b).count();
+            // The logits after the last prompt token are needed, so at least that
+            // token is evaluated again.
+            if common == prompt.len() {
+                common -= 1;
+            }
+            // The last token of an answer cut short (by the limit or a stop string) is
+            // cached but was never evaluated.
+            common = common.min(self.engine.position());
+            self.engine.rollback(common)?;
+            let common = self.engine.position(); // a recurrent model may only be able to restart (Qwen3.5)
+            self.cached = prompt[..common].to_vec();
+            self.engine.eval(&prompt[common..])?;
+            self.cached = prompt.to_vec();
+            return Ok(common);
+        }
+        let starts = image_starts(prompt, images);
+        let mut common = common_prefix(prompt, &starts, &self.cached, &self.cached_images);
         if common == prompt.len() {
             common -= 1;
         }
-        // The last token of an answer cut short (by the limit or a stop string) is
-        // cached but was never evaluated.
         common = common.min(self.engine.position());
+        // Never inside an image: back to its start (its rows are evaluated together).
+        for (start, img) in &starts {
+            if *start < common && common < start + img.width * img.height {
+                common = *start;
+            }
+        }
         self.engine.rollback(common)?;
-        let common = self.engine.position(); // a recurrent model may only be able to restart (Qwen3.5)
+        let common = self.engine.position();
         self.cached = prompt[..common].to_vec();
-        self.engine.eval(&prompt[common..])?;
+        self.cached_images = starts.iter().filter(|(s, _)| *s < common).cloned().collect();
+        // The rest: runs of text, and the images (encoded, or reused from an earlier request).
+        let mut i = common;
+        while i < prompt.len() {
+            if prompt[i] == IMAGE_TOKEN {
+                let Some((_, img)) = starts.iter().find(|(s, _)| *s == i) else {
+                    return Err(b"an image's rows out of place".to_vec());
+                };
+                let reuse = self
+                    .encoded
+                    .iter()
+                    .find(|(e, _)| e.bytes == img.bytes)
+                    .map(|(_, rows)| Arc::clone(rows));
+                let rows = match reuse {
+                    Some(rows) => rows,
+                    None => {
+                        let rows = Arc::new(self.engine.encode(&img.rgb)?);
+                        if self.encoded.len() == ENCODED_KEPT {
+                            self.encoded.remove(0);
+                        }
+                        self.encoded.push((Arc::clone(img), Arc::clone(&rows)));
+                        rows
+                    }
+                };
+                self.engine.eval_image(&rows)?;
+                i += img.width * img.height;
+            } else {
+                let end = prompt[i..]
+                    .iter()
+                    .position(|&t| t == IMAGE_TOKEN)
+                    .map_or(prompt.len(), |p| i + p);
+                self.engine.eval(&prompt[i..end])?;
+                i = end;
+            }
+        }
         self.cached = prompt.to_vec();
+        self.cached_images = starts;
         Ok(common)
     }
 
@@ -123,7 +244,7 @@ impl Session {
                 .ok_or_else(|| b"tokenizer: invalid token id".to_vec())
         };
         let prompt_start = Instant::now();
-        let reused = self.prefill(&r.prompt)?;
+        let reused = self.prefill(&r.prompt, &r.images)?;
         let prompt_seconds = prompt_start.elapsed().as_secs_f64();
         let gen_start = Instant::now();
         let mut g = Generated {
@@ -442,6 +563,46 @@ pub fn tool_calls_of(g: &mut Generated, r: &Request, id: &str) -> Result<Vec<Jso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn image(bytes: &[u8], width: usize, height: usize) -> Arc<RequestImage> {
+        Arc::new(RequestImage {
+            bytes: bytes.to_vec(),
+            rgb: crate::image::Rgb {
+                width: 1,
+                height: 1,
+                data: vec![0; 3],
+            },
+            width,
+            height,
+        })
+    }
+
+    #[test]
+    fn prefixes_compare_images_by_their_bytes() {
+        const I: Token = IMAGE_TOKEN;
+        let a = image(b"first", 2, 2);
+        let a_again = image(b"first", 2, 2);
+        let b = image(b"second", 2, 2);
+        let prompt = [1, 2, I, I, I, I, 3, 4];
+        let cached = [1, 2, I, I, I, I, 3, 5];
+        let starts = |img: &Arc<RequestImage>| vec![(2usize, Arc::clone(img))];
+        // the same image (another request's copy of its bytes): the prefix runs past it
+        assert_eq!(common_prefix(&prompt, &starts(&a), &cached, &starts(&a_again)), 7);
+        // another image of the same size at the same place: the prefix ends before it
+        assert_eq!(common_prefix(&prompt, &starts(&a), &cached, &starts(&b)), 2);
+        // an image against text, and text against nothing
+        assert_eq!(common_prefix(&prompt, &starts(&a), &[1, 2, 9], &[]), 2);
+        assert_eq!(common_prefix(&[1, 2], &[], &[], &[]), 0);
+        // the same bytes as a different grid (another projector setting) are not the same rows
+        let wide = image(b"first", 4, 1);
+        assert_eq!(common_prefix(&prompt, &starts(&a), &cached, &starts(&wide)), 2);
+        // an image cut off by the end of one prompt is not shared
+        assert_eq!(common_prefix(&prompt[..4], &starts(&a), &cached, &starts(&a_again)), 2);
+        // starts are found in order
+        let two = [I, I, 7, I, I, I, I];
+        let found = image_starts(&two, &[image(b"x", 2, 1), image(b"y", 2, 2)]);
+        assert_eq!(found.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![0, 3]);
+    }
 
     fn generated(text: &str, calls: &[&str]) -> Generated {
         Generated {

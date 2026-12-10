@@ -112,6 +112,10 @@ pub struct ModelConfig {
     pub rope_factors_long: Vec<f32>,
     pub rope_original_context: u32,
     pub rope_dim: u32,
+    /// Qwen3.5 and Qwen4: the interleaved multi-section RoPE's sections (pairs
+    /// at the token's time, row, column and extra position), which only an
+    /// image's tokens tell apart (`crate::mrope`); zeros when the file has none.
+    pub rope_sections: [u32; 4],
     pub rope_attn_factor: f32,
     pub sliding_window: u32,
     pub rope_base_local: f32,
@@ -152,6 +156,8 @@ pub struct ModelConfig {
     pub ngram_dim: u32,
     pub ngram_conv: u32,
     pub ngram_eos: i32,
+    /// The token an image's rows hash as (`ple.image_token_id`, else the EOS; -1 without n-grams).
+    pub ngram_image: i32,
     pub ngram_multipliers: Vec<u64>,
     pub ngram_offsets: Vec<u64>,
     pub ngram_vocab: Vec<u64>,
@@ -182,6 +188,7 @@ impl ModelConfig {
             rope_factors_long: Vec::new(),
             rope_original_context: 0,
             rope_dim: 0,
+            rope_sections: [0; 4],
             rope_attn_factor: 1.0,
             sliding_window: 0,
             rope_base_local: 10000.0,
@@ -222,6 +229,7 @@ impl ModelConfig {
             ngram_dim: 0,
             ngram_conv: 0,
             ngram_eos: -1,
+            ngram_image: -1,
             ngram_multipliers: Vec::new(),
             ngram_offsets: Vec::new(),
             ngram_vocab: Vec::new(),

@@ -457,6 +457,29 @@ fn parses_qwen35() {
 }
 
 #[test]
+fn qwen35_rope_sections() {
+    let c = qwen35()
+        .set("qwen35.rope.dimension_sections", Val::ArrI32(vec![11, 11, 10, 0]))
+        .parse()
+        .unwrap();
+    assert_eq!(c.rope_sections, [11, 11, 10, 0]);
+    assert_eq!(qwen35().parse().unwrap().rope_sections, [0; 4]);
+    let short = qwen35()
+        .set("qwen35.rope.dimension_sections", Val::ArrU32(vec![8, 8]))
+        .parse()
+        .unwrap();
+    assert_eq!(short.rope_sections, [8, 8, 0, 0]);
+    for (v, want) in [
+        (Val::ArrI32(vec![1, 2, 3, 4, 5]), "more than four sections"),
+        (Val::ArrI32(vec![1, -2]), "negative value"),
+        (Val::ArrU32(vec![1, 1 << 30]), "wider than a head"),
+        (Val::ArrF32(vec![1.0]), "not an integer array"),
+    ] {
+        assert_error(&qwen35().set("qwen35.rope.dimension_sections", v), want);
+    }
+}
+
+#[test]
 fn parses_lfm2() {
     let c = lfm2().parse().unwrap();
     assert_eq!(c.kv_head_counts, vec![0, 1, 0]);
@@ -1114,7 +1137,10 @@ fn real_models_validate() {
     };
     let mut names: Vec<String> = entries
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".gguf") && !n.contains("-0000") || n.contains("-00001-of-"))
+        // (vision projectors, "mmproj" files, are not models)
+        .filter(|n| {
+            (n.ends_with(".gguf") && !n.contains("-0000") || n.contains("-00001-of-")) && !n.starts_with("mmproj")
+        })
         .collect();
     names.sort();
     let dir = std::path::Path::new(&dir);

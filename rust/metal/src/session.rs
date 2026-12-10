@@ -11,8 +11,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use brisk_engine::config::{Architecture, ModelConfig};
-use brisk_engine::engine::{Engine, HiddenSink, MAX_SCORED_TOKENS};
+use brisk_engine::engine::{Engine, HiddenSink, ImageInput, MAX_SCORED_TOKENS};
 use brisk_engine::model::{Floats, HcMixer, Matrix, Model};
+use brisk_engine::mrope::Positions;
 use brisk_engine::{Result, Token};
 use brisk_kernels::half::float_to_half;
 use brisk_kernels::{BlockQ4_0, BlockQ8_0, WeightFormat, quant};
@@ -421,6 +422,8 @@ struct Scratch {
     logits: Option<Retained<Buffer>>,
     k_cache: Option<Retained<Buffer>>,
     v_cache: Option<Retained<Buffer>>,
+    /// Qwen3.5/4: every slot's rotary position (t, y, x, e) once an image is in the sequence.
+    rope_pos: Option<Retained<Buffer>>,
 }
 
 /// A buffer's contents as a pointer to `T`.
@@ -762,6 +765,10 @@ pub struct Session {
     hidden_sink: Option<HiddenSink>,
     /// Inkling 2: its weights, caches and scratch.
     ink: Option<Box<inkling::Ink>>,
+    /// The rotary positions from the first image on (`brisk_engine::mrope`).
+    mrope: Positions,
+    /// An image batch's rows (eval_image), in place of the tokens' embeddings; null otherwise.
+    image_rows: *const f32,
 }
 
 // SAFETY: the session is used from one thread at a time (its owner's); Metal
@@ -859,6 +866,8 @@ impl Session {
             residency: None,
             hidden_sink: None,
             ink: None,
+            mrope: Positions::new(),
+            image_rows: std::ptr::null(),
             model,
         };
         session.map_weights()?;
@@ -1381,6 +1390,11 @@ impl Session {
             tokens: self.make(MAX_BATCH * 4)?,
             ..Scratch::default()
         };
+        if matches!(c.architecture, Architecture::Qwen35 | Architecture::Qwen4)
+            && c.rope_sections.iter().any(|&x| x != 0)
+        {
+            s.rope_pos = self.make(max_context * 4 * 4)?;
+        }
         if c.architecture == Architecture::Qwen4 {
             if c.expert_count > 1024 || c.expert_used > 32 || c.hc_count > 16 {
                 return Err(fail(
@@ -2164,7 +2178,10 @@ impl Session {
             eps: c.rms_epsilon,
             rope_base: c.rope_base,
             scale: 1.0f32 / (dim as f32).sqrt(),
+            mrope_first: self.mrope_first(),
+            sections: c.rope_sections,
         };
+        let rope_pos = s.rope_pos.as_deref().or(s.idx_k.as_deref()); // unused without an image
         self.matmul(
             p,
             &[Target {
@@ -2189,6 +2206,7 @@ impl Session {
             p.set_b(g.index_pooled.as_deref(), 1);
             p.set(&g.index_k_norm, 2);
             p.bytes(&qp, 3);
+            p.set_b(rope_pos, 7);
             p.groups(end_block - first_block, dim);
         }
         if end_block <= budget {
@@ -2211,6 +2229,7 @@ impl Session {
         p.set_b(s.idx_q.as_deref(), 0);
         p.set(&g.index_q_norm, 2);
         p.bytes(&qp, 5);
+        p.set_b(rope_pos, 7);
         p.groups(n, 256);
         const SCORE_BLOCKS: usize = 64; // kQsaScoreBlocks
         let chunks = end_block.div_ceil(SCORE_BLOCKS) as u32;
@@ -2360,6 +2379,8 @@ impl Session {
                 (c.rope_dim_of() as usize).min(head_dim) as u32
             },
             attn_factor: c.rope_attn_factor,
+            mrope_first: self.mrope_first(),
+            sections: c.rope_sections,
         };
         p.bytes(&rp, 7);
         // unused when has_bias is 0
@@ -2375,6 +2396,8 @@ impl Session {
             11,
         );
         p.set_b(s.v_stage.as_deref(), 12);
+        // unused without an image
+        p.set_b(s.rope_pos.as_deref().or(s.v_stage.as_deref()), 13);
         p.groups(
             (n * (c.head_count as usize + if g.own_kv { kv_head_count } else { 0 })).div_ceil(4),
             128,
@@ -3014,14 +3037,16 @@ impl Session {
         let logits_a = act_f(&s.logits);
         let x = s.x.as_deref().unwrap();
 
-        p.pipeline(self.embed_for(self.token_embd.format));
-        p.set(&self.token_embd, 0);
-        p.set_b(s.tokens.as_deref(), 1);
-        p.set_b(s.x.as_deref(), 2);
-        let embd32 = embd as u32;
-        p.bytes(&embd32, 3);
-        p.bytes(&c.embedding_scale, 4);
-        p.threads_2d(embd / 32, n, 32);
+        if self.image_rows.is_null() {
+            p.pipeline(self.embed_for(self.token_embd.format));
+            p.set(&self.token_embd, 0);
+            p.set_b(s.tokens.as_deref(), 1);
+            p.set_b(s.x.as_deref(), 2);
+            let embd32 = embd as u32;
+            p.bytes(&embd32, 3);
+            p.bytes(&c.embedding_scale, 4);
+            p.threads_2d(embd / 32, n, 32);
+        } // else eval_batch copied the image's rows into x
 
         if c.ple_dim != 0 {
             // Per-layer embedding inputs (Gemma 4): the projected input embedding, scaled and
@@ -3426,6 +3451,20 @@ impl Session {
         let ids = contents::<i32>(&self.s.tokens);
         // SAFETY: the tokens buffer holds MAX_BATCH ids; n <= MAX_BATCH.
         unsafe { std::ptr::copy_nonoverlapping(toks.as_ptr(), ids, n) };
+        if self.image_rows.is_null() {
+            self.mrope.place_text(self.position, n);
+        } else {
+            // SAFETY: eval_image's rows, n of embd floats; x holds MAX_BATCH rows.
+            unsafe { std::ptr::copy_nonoverlapping(self.image_rows, contents::<f32>(&self.s.x), n * embd) };
+        }
+        if self.mrope.active_before(self.position + n) && self.s.rope_pos.is_some() {
+            let table = contents::<i32>(&self.s.rope_pos);
+            for slot in self.position.max(self.mrope.first())..self.position + n {
+                let p = self.mrope.at(slot);
+                // SAFETY: the table holds 4 values per slot of the context.
+                unsafe { std::ptr::copy_nonoverlapping([p.t, p.y, p.x, p.e].as_ptr(), table.add(slot * 4), 4) };
+            }
+        }
         if c.mtp {
             if self.head_rows.is_null() {
                 return Err(fail("a prediction head evaluates through eval_head"));
@@ -3603,6 +3642,15 @@ impl Session {
             sink(tokens, self.position - tokens.len(), rows, self.position)?;
         }
         Ok(())
+    }
+
+    /// The first slot whose rotary position the table holds (u32::MAX: no image in the sequence).
+    fn mrope_first(&self) -> u32 {
+        if self.mrope.active_before(self.max_context + 1) {
+            self.mrope.first() as u32
+        } else {
+            u32::MAX
+        }
     }
 
     fn check_tokens(&self, tokens: &[Token]) -> Result<()> {
@@ -3847,6 +3895,35 @@ impl Engine for Session {
         Ok(if logits { &self.logits_out } else { &[] })
     }
 
+    fn eval_image(&mut self, image: &ImageInput) -> Result<&[f32]> {
+        let c = &self.model.config;
+        let embd = c.embedding_dim as usize;
+        let n = image.width * image.height;
+        if self.s.rope_pos.is_none() || c.mtp {
+            return Err(fail("this model does not take image input"));
+        }
+        if n == 0 || image.rows.len() != n * embd {
+            return Err(fail("eval_image takes width x height rows of the embedding width"));
+        }
+        if n > self.max_context - self.position {
+            return Err(fail("context length exceeded"));
+        }
+        // The token an image row stands for where one is read (Qwen4's n-gram hash).
+        let stand_in = if c.ngram_image >= 0 { c.ngram_image } else { 0 };
+        let stand_ins = vec![stand_in; MAX_BATCH.min(n)];
+        self.mrope.place_image(self.position, image.width, image.height);
+        let mut begin = 0;
+        while begin < n {
+            let count = MAX_BATCH.min(n - begin);
+            self.image_rows = image.rows[begin * embd..].as_ptr();
+            let result = self.batch(&stand_ins[..count], false);
+            self.image_rows = std::ptr::null();
+            result?;
+            begin += count;
+        }
+        Ok(&self.logits_out)
+    }
+
     fn rollback(&mut self, position: usize) -> Result<()> {
         if position > self.position {
             return Err(fail("cannot roll forward"));
@@ -3892,6 +3969,7 @@ impl Engine for Session {
             }
         }
         self.position = position;
+        self.mrope.rollback(position);
         Ok(())
     }
 

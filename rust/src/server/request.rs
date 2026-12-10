@@ -2,8 +2,13 @@
 //! nlohmann/json: the same fields, defaults and checks, and the same error
 //! messages (nlohmann's own for a field of the wrong type).
 
+use std::sync::Arc;
+
 use crate::chat::json::{self, Json};
 use crate::chat::{self, ChatFile, Format, Message, Options, ToolCall};
+use crate::image::{self, Rgb};
+use crate::multimodal::{self, Piece};
+use crate::projector::Projector;
 use crate::tokenizer::{Token, Tokenizer};
 
 use super::engine::SamplerConfig;
@@ -131,10 +136,75 @@ struct OwnedMessage {
 pub struct ChatRequest {
     pub text: Vec<u8>,
     pub tools: Vec<Vec<u8>>,
+    /// The images' bytes (`image_url` parts), in the order of their markers in `text`.
+    pub images: Vec<Vec<u8>>,
 }
 
 /// Renders an OpenAI chat request (messages, tools, enable_thinking, ...) into the model's prompt.
 pub fn render_chat_request(file: &ChatFile, body: &Json) -> Result<ChatRequest, Fail> {
+    render_chat_request_with(file, body, None)
+}
+
+/// The bytes of an `image_url` part's `data:` URL (base64).
+fn image_bytes(part: &Json) -> Result<Vec<u8>, Fail> {
+    let url = match part.get("image_url") {
+        Some(Json::Str(u)) => u.clone(),
+        Some(obj) if obj.is_object() => value_str(obj, "url", b"")?,
+        _ => return Err(b"an image_url part needs a url".to_vec()),
+    };
+    let Some(rest) = url.strip_prefix(b"data:") else {
+        return Err(b"images must be data: URLs (base64); remote URLs are not fetched".to_vec());
+    };
+    let Some(comma) = rest.iter().position(|&c| c == b',') else {
+        return Err(b"malformed data: URL".to_vec());
+    };
+    if !rest[..comma].ends_with(b";base64") {
+        return Err(b"image data: URLs must be base64".to_vec());
+    }
+    base64_decode(&rest[comma + 1..]).ok_or_else(|| b"invalid base64 in an image data: URL".to_vec())
+}
+
+/// Standard base64 (padding optional, whitespace skipped).
+pub fn base64_decode(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut acc = 0u32;
+    let mut bits = 0;
+    let mut padding = 0;
+    for &c in text {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                padding += 1;
+                continue;
+            }
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        if padding != 0 {
+            return None; // data after padding
+        }
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    if padding > 2 || bits >= 6 {
+        return None;
+    }
+    Some(out)
+}
+
+/// As `render_chat_request`; with a marker, `image_url` parts become the marker in
+/// their message's text (the parts joined with newlines, but none next to a marker,
+/// as llama.cpp joins them) and their bytes are returned. Without one they are refused.
+pub fn render_chat_request_with(file: &ChatFile, body: &Json, marker: Option<&[u8]>) -> Result<ChatRequest, Fail> {
+    let mut images = Vec::new();
     let Some(items) = array_of(body, "messages") else {
         return Err(b"'messages' must be an array".to_vec());
     };
@@ -165,10 +235,40 @@ pub fn render_chat_request(file: &ChatFile, body: &Json) -> Result<ChatRequest, 
             None | Some(Json::Null) => {}
             Some(Json::Str(s)) => msg.content = s.clone(),
             Some(Json::Array(parts)) => {
-                // Content parts: the text ones are joined.
+                let mut has_image = false;
                 for part in parts {
-                    if value_str(part, "type", b"")? == b"text" {
-                        msg.content.extend_from_slice(&value_str(part, "text", b"")?);
+                    if value_str(part, "type", b"")? == b"image_url" {
+                        has_image = true;
+                    }
+                }
+                if !has_image {
+                    // Content parts: the text ones are joined.
+                    for part in parts {
+                        if value_str(part, "type", b"")? == b"text" {
+                            msg.content.extend_from_slice(&value_str(part, "text", b"")?);
+                        }
+                    }
+                } else {
+                    let Some(marker) = marker else {
+                        return Err(b"this server takes no images (start it with --mmproj)".to_vec());
+                    };
+                    let mut last_was_image = false;
+                    for part in parts {
+                        match value_str(part, "type", b"")?.as_slice() {
+                            b"text" => {
+                                if !last_was_image && !msg.content.is_empty() {
+                                    msg.content.push(b'\n');
+                                }
+                                msg.content.extend_from_slice(&value_str(part, "text", b"")?);
+                                last_was_image = false;
+                            }
+                            b"image_url" => {
+                                images.push(image_bytes(part)?);
+                                msg.content.extend_from_slice(marker);
+                                last_was_image = true;
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -282,15 +382,30 @@ pub fn render_chat_request(file: &ChatFile, body: &Json) -> Result<ChatRequest, 
         })
         .collect();
     let text = chat::render_file(file, &messages, co)?;
-    Ok(ChatRequest { text, tools })
+    Ok(ChatRequest { text, tools, images })
 }
 
 // ---- requests ----
 
+/// An image of a request: its file's bytes (what identifies it), decoded, and
+/// the grid of rows it encodes to.
+#[derive(Debug)]
+pub struct RequestImage {
+    pub bytes: Vec<u8>,
+    pub rgb: Rgb,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// The id that stands for an image's rows in `Request::prompt`.
+pub const IMAGE_TOKEN: Token = -1;
+
 /// What a request asks for, after the OpenAI fields are read.
 #[derive(Debug, Default)]
 pub struct Request {
+    /// The prompt's tokens; an image's rows are runs of IMAGE_TOKEN (width x height each, in `images` order).
     pub prompt: Vec<Token>,
+    pub images: Vec<Arc<RequestImage>>,
     pub max_tokens: usize,
     pub sampler: SamplerConfig,
     pub stop: Vec<Vec<u8>>,
@@ -313,6 +428,8 @@ pub struct Model<'a> {
     pub chat: ChatFile<'a>,
     pub format: Option<Format>,
     pub context: usize,
+    /// The vision projector (`--mmproj`), if the server has one.
+    pub projector: Option<&'a Projector>,
 }
 
 /// A seed for a request that sends none.
@@ -325,8 +442,12 @@ fn time_seed() -> u64 {
 
 pub fn parse_request(model: &Model, body: &Json, chat: bool) -> Result<Request, Fail> {
     let mut r = Request::default();
+    // A marker no client text contains: random per request.
+    let marker = format!("<__brisk_image_{:016x}__>", time_seed() ^ 0x9E37_79B9_7F4A_7C15).into_bytes();
+    let mut image_files = Vec::new();
     let text = if chat {
-        let rendered = render_chat_request(&model.chat, body)?;
+        let rendered = render_chat_request_with(&model.chat, body, model.projector.map(|_| marker.as_slice()))?;
+        image_files = rendered.images;
         let text = rendered.text;
         r.thinking_open = text.ends_with(b"<think>\n") || text.ends_with(b"<think>"); // Qwen3.5, Qwen4
         r.tools = !rendered.tools.is_empty();
@@ -347,9 +468,35 @@ pub fn parse_request(model: &Model, body: &Json, chat: bool) -> Result<Request, 
             _ => return Err(b"'prompt' must be a string".to_vec()),
         }
     };
-    r.prompt = model.tokenizer.encode(&text, true);
-    if model.tokenizer.bos() >= 0 {
-        r.prompt.insert(0, model.tokenizer.bos());
+    if image_files.is_empty() {
+        r.prompt = model.tokenizer.encode(&text, true);
+        if model.tokenizer.bos() >= 0 {
+            r.prompt.insert(0, model.tokenizer.bos());
+        }
+    } else {
+        let projector = model.projector.expect("images are only read with a projector");
+        for bytes in image_files {
+            let rgb = image::decode(&bytes).map_err(String::into_bytes)?;
+            let (width, height) = multimodal::grid_of(projector, &rgb);
+            r.images.push(Arc::new(RequestImage {
+                bytes,
+                rgb,
+                width,
+                height,
+            }));
+        }
+        for piece in multimodal::tokenize_at(model.tokenizer, &text, &marker, projector) {
+            match piece {
+                Piece::Tokens(t) => r.prompt.extend_from_slice(&t),
+                Piece::Image(i) => {
+                    let Some(img) = r.images.get(i) else {
+                        return Err(b"an image marker without an image".to_vec());
+                    };
+                    let n = img.width * img.height;
+                    r.prompt.extend(std::iter::repeat_n(IMAGE_TOKEN, n));
+                }
+            }
+        }
     }
     if r.prompt.is_empty() {
         return Err(b"the prompt is empty".to_vec());
@@ -427,6 +574,55 @@ mod tests {
             err(value_f32(&j, "s", 0.7)),
             "[json.exception.type_error.302] type must be number, but is string"
         );
+    }
+
+    #[test]
+    fn base64_as_data_urls_use_it() {
+        assert_eq!(base64_decode(b"aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64_decode(b"aGVsbG8").unwrap(), b"hello");
+        assert_eq!(base64_decode(b"aGVs\nbG8h").unwrap(), b"hello!");
+        assert_eq!(base64_decode(b"").unwrap(), b"");
+        assert!(base64_decode(b"aGVsbG8=x").is_none());
+        assert!(base64_decode(b"a").is_none());
+        assert!(base64_decode(b"a===").is_none());
+        assert!(base64_decode(b"aGV*").is_none());
+    }
+
+    #[test]
+    fn image_parts_become_markers() {
+        let file = ChatFile {
+            template: b"{% for message in messages %}<|im_start|>",
+            architecture: Some(b"qwen3"),
+        };
+        let png = "data:image/png;base64,iVBORw0KGgo=";
+        let body = parse(&format!(
+            r#"{{"messages": [{{"role": "user", "content": [{{"type": "text", "text": "a"}},
+               {{"type": "image_url", "image_url": {{"url": "{png}"}}}}, {{"type": "text", "text": "b"}},
+               {{"type": "text", "text": "c"}}, {{"type": "image_url", "image_url": "{png}"}}]}}]}}"#
+        ));
+        let r = render_chat_request_with(&file, &body, Some(b"<M>")).unwrap();
+        // joined as llama.cpp joins parts with media: newlines between texts, none next to a marker
+        assert!(
+            r.text.windows(10).any(|w| w == b"a<M>b\nc<M>"),
+            "{}",
+            String::from_utf8_lossy(&r.text)
+        );
+        assert_eq!(r.images, vec![b"\x89PNG\r\n\x1a\n".to_vec(); 2]);
+        // without a projector, or with remote or malformed URLs: refused
+        let err = |b: &Json, m: Option<&[u8]>| {
+            String::from_utf8(render_chat_request_with(&file, b, m).err().unwrap()).unwrap()
+        };
+        assert!(err(&body, None).contains("--mmproj"));
+        let remote = parse(
+            r#"{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://x/y.png"}}]}]}"#,
+        );
+        assert!(err(&remote, Some(b"<M>")).contains("not fetched"));
+        let plain = parse(
+            r#"{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png,abc"}}]}]}"#,
+        );
+        assert!(err(&plain, Some(b"<M>")).contains("base64"));
+        let missing = parse(r#"{"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}"#);
+        assert!(err(&missing, Some(b"<M>")).contains("needs a url"));
     }
 
     #[test]

@@ -21,13 +21,16 @@ fn main() {
 fn metal() -> Option<MetalBackend> {
     use std::sync::Arc;
 
-    Some(|model, files, max_context| {
-        let shards = files.shards();
-        let keep_alive = Arc::clone(files) as Arc<dyn std::any::Any + Send + Sync>;
-        // SAFETY: the shards are `files`' mappings, which `keep_alive` keeps mapped
-        // (and unchanged) for as long as the session holds it.
-        let session = unsafe { brisk_metal::Session::new(Arc::clone(model), &shards, keep_alive, max_context) }?;
-        Ok(Box::new(session))
+    Some(MetalBackend {
+        session: |model, files, max_context| {
+            let shards = files.shards();
+            let keep_alive = Arc::clone(files) as Arc<dyn std::any::Any + Send + Sync>;
+            // SAFETY: the shards are `files`' mappings, which `keep_alive` keeps mapped
+            // (and unchanged) for as long as the session holds it.
+            let session = unsafe { brisk_metal::Session::new(Arc::clone(model), &shards, keep_alive, max_context) }?;
+            Ok(Box::new(session))
+        },
+        encoder: Some(|model| Ok(Box::new(brisk_metal::VisionEncoder::new(Arc::clone(model))?))),
     })
 }
 

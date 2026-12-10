@@ -53,3 +53,17 @@ path = "fuzz_targets/model_config.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "projector"
+path = "fuzz_targets/projector.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image"
+path = "fuzz_targets/image.rs"
+test = false
+doc = false
+bench = false

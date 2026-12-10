@@ -1,0 +1,789 @@
+//! A vision projector file (`--mmproj`, llama.cpp's "mmproj" GGUF files of
+//! architecture `clip`): its configuration, validated as the model configs
+//! are (the file comes from the internet: every size the encoder allocates or
+//! indexes by is bounded and consistent, or the file gets a clean error), its
+//! weights checked against the shapes the configuration implies, and what
+//! the prompt needs around an image (the text before and after its rows).
+//!
+//! Supported: `qwen3vl_merger` (Qwen3.5, Qwen4). The encoder itself is
+//! `brisk_engine::vision`; the preprocessing `crate::image`.
+
+use std::sync::Arc;
+
+use brisk_engine::model::{Bytes, Floats, Matrix};
+use brisk_engine::vision::{Linear, ProjectorKind, VisionConfig, VisionLayer, VisionModel, Weight};
+use brisk_kernels::{WeightFormat, half};
+
+use crate::gguf::{Gguf, Tensor, Type, Value, tensor_type_name};
+use crate::image::Preprocess;
+use crate::model_config::{Architecture, ModelConfig};
+use crate::model_files::ModelFiles;
+
+type Result<T> = std::result::Result<T, String>;
+
+fn fail<T>(what: impl AsRef<str>) -> Result<T> {
+    Err(format!("projector: {}", what.as_ref()))
+}
+
+/// Bounds on what sizes the encoder's memory (each far above the files in use:
+/// Qwen4's 27 blocks of 1152 with 16 heads, an MLP of 4304, a 48 x 48 position grid).
+pub const MAX_VISION_EMBD: u32 = 1 << 13;
+pub const MAX_VISION_LAYERS: u32 = 1 << 8;
+pub const MAX_VISION_FF: u32 = 1 << 16;
+pub const MAX_VISION_HEAD_DIM: u32 = 1 << 9;
+pub const MAX_PATCH: u32 = 64;
+pub const MAX_POSITION_SIDE: u32 = 1 << 10;
+pub const MAX_OUTPUT_DIM: u32 = 1 << 16;
+/// The largest pixel budget a file may set (llama.cpp's default for Qwen-VL is
+/// 4096 merged patches, 4.2 M pixels; Qwen2.5-VL's processor allows 12.8 M).
+pub const MAX_BUDGET_PIXELS: u64 = 1 << 24;
+
+/// A loaded projector.
+pub struct Projector {
+    pub model: Arc<VisionModel>,
+    pub preprocess: Preprocess,
+    /// The text that precedes and follows an image's rows in the prompt.
+    pub image_begin: &'static str,
+    pub image_end: &'static str,
+    /// The `general.name` of the file, for messages.
+    pub name: String,
+}
+
+fn get_f32(file: &Gguf, key: &str) -> Option<f32> {
+    match file.get(key) {
+        Some(Value::F32(v)) => Some(v),
+        _ => None,
+    }
+}
+
+fn require_u32(file: &Gguf, key: &str) -> Result<u32> {
+    match file.get_u32(key) {
+        Some(v) => Ok(v),
+        None => fail(format!("missing metadata '{key}'")),
+    }
+}
+
+fn floats3(file: &Gguf, key: &str) -> Result<[f32; 3]> {
+    let Some(a) = file.get_array(key) else {
+        return fail(format!("missing metadata '{key}'"));
+    };
+    if a.elem_type != Type::F32 || a.count != 3 {
+        return fail(format!("'{key}' must be three floats"));
+    }
+    let v = a.values::<f32>().map_err(|e| format!("projector: {e}"))?;
+    if v.iter().any(|x| !x.is_finite()) {
+        return fail(format!("'{key}' is not finite"));
+    }
+    Ok([v[0], v[1], v[2]])
+}
+
+/// The configuration and preprocessing a projector file describes, validated.
+pub fn parse_config(file: &Gguf) -> Result<(VisionConfig, Preprocess)> {
+    if file.get_str("general.architecture") != Some(b"clip".as_slice()) {
+        return fail("not a projector file (general.architecture is not \"clip\")");
+    }
+    if file.get_bool("clip.has_vision_encoder") != Some(true) {
+        return fail("the file has no vision encoder");
+    }
+    let kind = match file.get_str("clip.projector_type") {
+        Some(b"qwen3vl_merger") => ProjectorKind::Qwen3VlMerger,
+        Some(other) => {
+            return fail(format!(
+                "projector type '{}' is not supported (qwen3vl_merger is)",
+                String::from_utf8_lossy(other)
+            ));
+        }
+        None => return fail("missing metadata 'clip.projector_type'"),
+    };
+    let embd = require_u32(file, "clip.vision.embedding_length")?;
+    let heads = require_u32(file, "clip.vision.attention.head_count")?;
+    let ff = require_u32(file, "clip.vision.feed_forward_length")?;
+    let layers = require_u32(file, "clip.vision.block_count")?;
+    let patch = require_u32(file, "clip.vision.patch_size")?;
+    let merge = file.get_u32("clip.vision.spatial_merge_size").unwrap_or(2);
+    let output_dim = require_u32(file, "clip.vision.projection_dim")?;
+    let Some(eps) = get_f32(file, "clip.vision.attention.layer_norm_epsilon") else {
+        return fail("missing metadata 'clip.vision.attention.layer_norm_epsilon'");
+    };
+    if embd == 0 || embd > MAX_VISION_EMBD || heads == 0 || embd % heads != 0 {
+        return fail("unsupported embedding width or head count");
+    }
+    let head_dim = embd / heads;
+    if head_dim % 4 != 0 || head_dim > MAX_VISION_HEAD_DIM {
+        return fail("the head size must be a multiple of 4 (two rotary sections) and at most 512");
+    }
+    if ff == 0 || ff > MAX_VISION_FF || layers == 0 || layers > MAX_VISION_LAYERS {
+        return fail("unsupported MLP width or block count");
+    }
+    if patch == 0 || patch > MAX_PATCH {
+        return fail("unsupported patch size");
+    }
+    if merge != 2 {
+        return fail("spatial_merge_size must be 2");
+    }
+    if output_dim == 0 || output_dim > MAX_OUTPUT_DIM {
+        return fail("unsupported projection width");
+    }
+    if !(eps.is_finite() && eps > 0.0 && eps < 1.0) {
+        return fail("the layer norm epsilon is out of range");
+    }
+    if file.get_bool("clip.use_gelu") != Some(true) {
+        return fail("only GELU encoders are supported (clip.use_gelu)");
+    }
+    if let Some(a) = file.get_array("clip.vision.is_deepstack_layers") {
+        if a.elem_type != Type::Bool {
+            return fail("'clip.vision.is_deepstack_layers' must be booleans");
+        }
+        if a.data.iter().take(a.count as usize).any(|&b| b != 0) {
+            return fail("deepstack layers are not supported");
+        }
+    }
+    let mean = floats3(file, "clip.vision.image_mean")?;
+    let std = floats3(file, "clip.vision.image_std")?;
+    if std.iter().any(|s| s.abs() < 1e-6) {
+        return fail("'clip.vision.image_std' has a zero");
+    }
+    let Some(position) = file.tensor("v.position_embd.weight") else {
+        return fail("missing tensor 'v.position_embd.weight'");
+    };
+    let rows = position.dims.get(1).copied().unwrap_or(0);
+    let side = (rows as f64).sqrt() as u64;
+    if position.dims.len() != 2 || side * side != rows || side == 0 || side > u64::from(MAX_POSITION_SIDE) {
+        return fail("the position embedding is not a square grid");
+    }
+    // The pixel budget: the file's, or llama.cpp's for Qwen-VL (8 to 4096 merged patches).
+    let unit = u64::from(patch) * u64::from(merge);
+    let area = unit * unit;
+    let min_pixels = file
+        .get_u32("clip.vision.image_min_pixels")
+        .map(u64::from)
+        .unwrap_or(8 * area);
+    let max_pixels = file
+        .get_u32("clip.vision.image_max_pixels")
+        .map(u64::from)
+        .unwrap_or(4096 * area);
+    if min_pixels > max_pixels || max_pixels < area || max_pixels > MAX_BUDGET_PIXELS {
+        return fail("the image pixel budget is out of range");
+    }
+    let config = VisionConfig {
+        kind,
+        embedding_dim: embd,
+        head_count: heads,
+        feed_forward_dim: ff,
+        layer_count: layers,
+        eps,
+        patch_size: patch,
+        merge,
+        output_dim,
+        position_side: side as u32,
+        rope_base: 10000.0,
+    };
+    let preprocess = Preprocess {
+        align: unit as usize,
+        min_pixels: min_pixels as usize,
+        max_pixels: max_pixels as usize,
+        mean,
+        std,
+    };
+    Ok((config, preprocess))
+}
+
+const F32: u32 = 0;
+const F16: u32 = 1;
+const BF16: u32 = 30;
+
+fn quant_format(kind: u32) -> Option<WeightFormat> {
+    Some(match kind {
+        2 => WeightFormat::Q4_0,
+        3 => WeightFormat::Q4_1,
+        6 => WeightFormat::Q5_0,
+        8 => WeightFormat::Q8_0,
+        12 => WeightFormat::Q4_K,
+        13 => WeightFormat::Q5_K,
+        14 => WeightFormat::Q6_K,
+        _ => return None,
+    })
+}
+
+struct Loader<'f> {
+    file: &'f Gguf<'f>,
+    owned: Vec<Box<[f32]>>,
+}
+
+impl<'f> Loader<'f> {
+    fn tensor(&self, name: &str) -> Result<&'f Tensor<'f>> {
+        match self.file.tensor(name) {
+            Some(t) => Ok(t),
+            None => fail(format!("missing tensor '{name}'")),
+        }
+    }
+
+    fn own(&mut self, values: Box<[f32]>) -> Floats {
+        // SAFETY: the box is kept in the model and never moves its contents.
+        let view = unsafe { Floats::new(values.as_ptr(), values.len()) };
+        self.owned.push(values);
+        view
+    }
+
+    /// The tensor's values as floats (any float type, widened or copied as needed).
+    fn widened(&self, t: &Tensor, count: usize) -> Result<Box<[f32]>> {
+        let mut out = vec![0.0f32; count].into_boxed_slice();
+        match t.kind {
+            F32 => {
+                for (o, c) in out.iter_mut().zip(t.data[..count * 4].chunks_exact(4)) {
+                    *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                }
+            }
+            // SAFETY: the tensor holds `count` 16-bit values (checked by the caller's element count).
+            F16 => unsafe { half::widen_f16(t.data.as_ptr(), out.as_mut_ptr(), count) },
+            // SAFETY: as above.
+            BF16 => unsafe { half::widen_bf16(t.data.as_ptr(), out.as_mut_ptr(), count) },
+            kind => {
+                return fail(format!(
+                    "tensor '{}' has type {}; F32, F16 or BF16 is needed",
+                    String::from_utf8_lossy(t.name),
+                    tensor_type_name(kind)
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// A float vector of `len` values.
+    fn vector(&mut self, name: &str, len: usize) -> Result<Floats> {
+        let t = self.tensor(name)?;
+        if t.dims.len() != 1 && !(t.dims.len() == 2 && t.dims[1] == 1) || t.n_elements() != len as u64 {
+            return fail(format!("tensor '{name}' has an unexpected shape"));
+        }
+        self.floats(t, len)
+    }
+
+    fn floats(&mut self, t: &Tensor, len: usize) -> Result<Floats> {
+        if t.kind == F32 && t.data.len() >= len * 4 && t.data.as_ptr() as usize % 4 == 0 {
+            // SAFETY: `len` floats inside the tensor's bytes, aligned, in the mapping the model keeps alive.
+            return Ok(unsafe { Floats::new(t.data.as_ptr().cast(), len) });
+        }
+        let values = self.widened(t, len)?;
+        Ok(self.own(values))
+    }
+
+    /// A rows x cols matrix (GGUF dims {cols, rows}) with an optional bias of `rows`.
+    fn linear(&mut self, name: &str, rows: usize, cols: usize, bias: bool) -> Result<Linear> {
+        let w = format!("{name}.weight");
+        let t = self.tensor(&w)?;
+        if t.dims.len() != 2 || t.dims[0] != cols as u64 || t.dims[1] != rows as u64 {
+            return fail(format!("tensor '{w}' has an unexpected shape"));
+        }
+        let weight = match t.kind {
+            F32 => Weight::F32(self.floats(t, rows * cols)?),
+            F16 => {
+                if t.data.len() < rows * cols * 2 || t.data.as_ptr() as usize % 2 != 0 {
+                    return fail(format!("tensor '{w}' has unexpected data"));
+                }
+                // SAFETY: the tensor's bytes, in the mapping the model keeps alive.
+                Weight::F16(unsafe { Bytes::new(t.data.as_ptr(), rows * cols * 2) })
+            }
+            BF16 => {
+                let values = self.widened(t, rows * cols)?;
+                Weight::F32(self.own(values))
+            }
+            kind => {
+                let Some(format) = quant_format(kind) else {
+                    return fail(format!(
+                        "tensor '{w}' has type {}, which the encoder does not take",
+                        tensor_type_name(kind)
+                    ));
+                };
+                if cols % format.block_elements() != 0 {
+                    return fail(format!("tensor '{w}' row length is not a multiple of its block size"));
+                }
+                let mut m = Matrix {
+                    format,
+                    rows,
+                    cols,
+                    ..Matrix::default()
+                };
+                let bytes = rows * m.row_bytes();
+                if t.data.len() != bytes || t.data.as_ptr() as usize % 4 != 0 {
+                    return fail(format!("tensor '{w}' has unexpected quantised data"));
+                }
+                // SAFETY: the tensor's bytes, in the mapping the model keeps alive.
+                m.bytes = unsafe { Bytes::new(t.data.as_ptr(), bytes) };
+                Weight::Quant(m)
+            }
+        };
+        let bias = if bias {
+            self.vector(&format!("{name}.bias"), rows)?
+        } else {
+            Floats::EMPTY
+        };
+        Ok(Linear {
+            weight,
+            bias,
+            rows,
+            cols,
+        })
+    }
+}
+
+/// Loads and checks a projector file.
+pub fn load(path: &str) -> Result<Projector> {
+    let files = Arc::new(ModelFiles::open(path)?);
+    let keep_alive = Arc::clone(&files) as Arc<dyn std::any::Any + Send + Sync>;
+    // SAFETY: the index's bytes are `files`' mappings, which keep_alive holds.
+    unsafe { load_parsed(files.gguf(), keep_alive) }
+}
+
+/// Loads and checks a parsed projector file.
+///
+/// # Safety
+/// `file`'s bytes must stay valid and unchanged for as long as `keep_alive`
+/// lives (the model keeps views into them).
+pub unsafe fn load_parsed(file: &Gguf, keep_alive: Arc<dyn std::any::Any + Send + Sync>) -> Result<Projector> {
+    let (config, preprocess) = parse_config(file)?;
+    let mut l = Loader {
+        file,
+        owned: Vec::new(),
+    };
+    let embd = config.embedding_dim as usize;
+    let p = config.patch_size as usize;
+    let patch_dim = 3 * p * p;
+    // The two temporal kernels of the patch convolution, summed: a still image is
+    // two identical frames. GGUF dims {p, p, 3, embd}: (column, row, channel) per output.
+    let mut patch = vec![0.0f32; embd * patch_dim].into_boxed_slice();
+    for name in ["v.patch_embd.weight", "v.patch_embd.weight.1"] {
+        let t = l.tensor(name)?;
+        if t.dims != [p as u64, p as u64, 3, embd as u64] {
+            return fail(format!("tensor '{name}' has an unexpected shape"));
+        }
+        let values = l.widened(t, embd * patch_dim)?;
+        for (s, v) in patch.iter_mut().zip(values.iter()) {
+            *s += v;
+        }
+    }
+    let patch = Linear {
+        weight: Weight::F32(l.own(patch)),
+        bias: l.vector("v.patch_embd.bias", embd)?,
+        rows: embd,
+        cols: patch_dim,
+    };
+    let side = config.position_side as usize;
+    let position = {
+        let t = l.tensor("v.position_embd.weight")?;
+        if t.dims != [embd as u64, (side * side) as u64] {
+            return fail("tensor 'v.position_embd.weight' has an unexpected shape");
+        }
+        l.floats(t, side * side * embd)?
+    };
+    let ff = config.feed_forward_dim as usize;
+    let mut layers = Vec::with_capacity(config.layer_count as usize);
+    for i in 0..config.layer_count {
+        let n = |s: &str| format!("v.blk.{i}.{s}");
+        layers.push(VisionLayer {
+            ln1_weight: l.vector(&n("ln1.weight"), embd)?,
+            ln1_bias: l.vector(&n("ln1.bias"), embd)?,
+            qkv: l.linear(&n("attn_qkv"), 3 * embd, embd, true)?,
+            out: l.linear(&n("attn_out"), embd, embd, true)?,
+            ln2_weight: l.vector(&n("ln2.weight"), embd)?,
+            ln2_bias: l.vector(&n("ln2.bias"), embd)?,
+            up: l.linear(&n("ffn_up"), ff, embd, true)?,
+            down: l.linear(&n("ffn_down"), embd, ff, true)?,
+        });
+    }
+    let merged = config.merged_dim();
+    let model = VisionModel {
+        patch,
+        position,
+        layers,
+        post_ln_weight: l.vector("v.post_ln.weight", embd)?,
+        post_ln_bias: l.vector("v.post_ln.bias", embd)?,
+        merger_in: l.linear("mm.0", merged, merged, true)?,
+        merger_out: l.linear("mm.2", config.output_dim as usize, merged, true)?,
+        config,
+        owned: std::mem::take(&mut l.owned),
+        keep_alive: Some(keep_alive),
+    };
+    let name = file
+        .get_str("general.name")
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .unwrap_or_default();
+    Ok(Projector {
+        model: Arc::new(model),
+        preprocess,
+        image_begin: "<|vision_start|>",
+        image_end: "<|vision_end|>",
+        name,
+    })
+}
+
+impl Projector {
+    /// Whether the language model can take this projector's images.
+    pub fn check_model(&self, c: &ModelConfig) -> Result<()> {
+        if !matches!(c.architecture, Architecture::Qwen35 | Architecture::Qwen4) || c.mtp {
+            return fail("image input is supported for Qwen3.5 and Qwen4 models");
+        }
+        if c.rope_sections.iter().all(|&s| s == 0) {
+            return fail("the model has no multi-section rotary positions (rope.dimension_sections) for images");
+        }
+        if self.model.config.output_dim != c.embedding_dim {
+            return fail(format!(
+                "the projector's output ({}) does not match the model's embedding width ({})",
+                self.model.config.output_dim, c.embedding_dim
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone)]
+    enum Val {
+        U32(u32),
+        F32(f32),
+        Bool(bool),
+        Str(&'static str),
+        ArrF32(Vec<f32>),
+        ArrBool(Vec<bool>),
+    }
+
+    /// A projector file under construction: metadata, and tensors (F32 = 0 or F16 = 1).
+    #[derive(Clone)]
+    struct Builder {
+        kv: Vec<(String, Val)>,
+        tensors: Vec<(String, Vec<u64>, u32)>,
+    }
+
+    impl Builder {
+        fn set(mut self, key: &str, v: Val) -> Builder {
+            match self.kv.iter_mut().find(|(k, _)| k == key) {
+                Some(e) => e.1 = v,
+                None => self.kv.push((key.to_string(), v)),
+            }
+            self
+        }
+
+        fn unset(mut self, key: &str) -> Builder {
+            self.kv.retain(|(k, _)| k != key);
+            self
+        }
+
+        fn tensor(mut self, name: &str, dims: &[u64], kind: u32) -> Builder {
+            self.tensors.retain(|(n, _, _)| n != name);
+            self.tensors.push((name.to_string(), dims.to_vec(), kind));
+            self
+        }
+
+        fn untensor(mut self, name: &str) -> Builder {
+            self.tensors.retain(|(n, _, _)| n != name);
+            self
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            fn string(b: &mut Vec<u8>, s: &str) {
+                b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                b.extend_from_slice(s.as_bytes());
+            }
+            let mut b = b"GGUF".to_vec();
+            b.extend_from_slice(&3u32.to_le_bytes());
+            b.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+            b.extend_from_slice(&(self.kv.len() as u64).to_le_bytes());
+            for (k, v) in &self.kv {
+                string(&mut b, k);
+                match v {
+                    Val::U32(x) => {
+                        b.extend_from_slice(&4u32.to_le_bytes());
+                        b.extend_from_slice(&x.to_le_bytes());
+                    }
+                    Val::F32(x) => {
+                        b.extend_from_slice(&6u32.to_le_bytes());
+                        b.extend_from_slice(&x.to_le_bytes());
+                    }
+                    Val::Bool(x) => {
+                        b.extend_from_slice(&7u32.to_le_bytes());
+                        b.push(u8::from(*x));
+                    }
+                    Val::Str(s) => {
+                        b.extend_from_slice(&8u32.to_le_bytes());
+                        string(&mut b, s);
+                    }
+                    Val::ArrF32(a) => {
+                        b.extend_from_slice(&9u32.to_le_bytes());
+                        b.extend_from_slice(&6u32.to_le_bytes());
+                        b.extend_from_slice(&(a.len() as u64).to_le_bytes());
+                        a.iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
+                    }
+                    Val::ArrBool(a) => {
+                        b.extend_from_slice(&9u32.to_le_bytes());
+                        b.extend_from_slice(&7u32.to_le_bytes());
+                        b.extend_from_slice(&(a.len() as u64).to_le_bytes());
+                        a.iter().for_each(|&x| b.push(u8::from(x)));
+                    }
+                }
+            }
+            let width = |kind: u32| if kind == 1 { 2 } else { 4 };
+            let mut offset = 0u64;
+            for (name, dims, kind) in &self.tensors {
+                string(&mut b, name);
+                b.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+                dims.iter().for_each(|d| b.extend_from_slice(&d.to_le_bytes()));
+                b.extend_from_slice(&kind.to_le_bytes());
+                b.extend_from_slice(&offset.to_le_bytes());
+                offset += (dims.iter().product::<u64>() * width(*kind)).next_multiple_of(32);
+            }
+            while b.len() % 32 != 0 {
+                b.push(0);
+            }
+            for (i, (_, dims, kind)) in self.tensors.iter().enumerate() {
+                let n = dims.iter().product::<u64>();
+                for j in 0..n {
+                    let v = 0.01 * ((i as u64 * 7 + j) % 13) as f32;
+                    if *kind == 1 {
+                        b.extend_from_slice(&half::float_to_half(v).to_le_bytes());
+                    } else {
+                        b.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                while b.len() % 32 != 0 {
+                    b.push(0);
+                }
+            }
+            b
+        }
+
+        fn config(&self) -> Result<(VisionConfig, Preprocess)> {
+            let bytes = self.bytes();
+            let file = Gguf::parse(&bytes).map_err(|e| e.to_string())?;
+            parse_config(&file)
+        }
+
+        fn error(&self) -> String {
+            match self.config() {
+                Ok(c) => panic!("parsed: {:?}", c.0),
+                Err(e) => e,
+            }
+        }
+
+        fn load(&self, name: &str) -> Result<Projector> {
+            let path = std::env::temp_dir().join(format!("brisk-projector-test-{}-{name}.gguf", std::process::id()));
+            std::fs::write(&path, self.bytes()).unwrap();
+            let result = load(path.to_str().unwrap());
+            let _ = std::fs::remove_file(&path);
+            result
+        }
+    }
+
+    /// A tiny qwen3vl_merger: 16 wide, 2 heads, MLP 24, 1 block, patches of 2, output 8, a 3 x 3 position grid.
+    fn tiny(kind: u32) -> Builder {
+        let mut b = Builder {
+            kv: Vec::new(),
+            tensors: Vec::new(),
+        }
+        .set("general.architecture", Val::Str("clip"))
+        .set("clip.has_vision_encoder", Val::Bool(true))
+        .set("clip.projector_type", Val::Str("qwen3vl_merger"))
+        .set("clip.vision.embedding_length", Val::U32(16))
+        .set("clip.vision.attention.head_count", Val::U32(2))
+        .set("clip.vision.feed_forward_length", Val::U32(24))
+        .set("clip.vision.block_count", Val::U32(1))
+        .set("clip.vision.patch_size", Val::U32(2))
+        .set("clip.vision.spatial_merge_size", Val::U32(2))
+        .set("clip.vision.projection_dim", Val::U32(8))
+        .set("clip.vision.attention.layer_norm_epsilon", Val::F32(1e-6))
+        .set("clip.use_gelu", Val::Bool(true))
+        .set("clip.vision.image_mean", Val::ArrF32(vec![0.5; 3]))
+        .set("clip.vision.image_std", Val::ArrF32(vec![0.5; 3]))
+        .set("clip.vision.is_deepstack_layers", Val::ArrBool(vec![false]))
+        .tensor("v.patch_embd.weight", &[2, 2, 3, 16], kind)
+        .tensor("v.patch_embd.weight.1", &[2, 2, 3, 16], kind)
+        .tensor("v.patch_embd.bias", &[16], 0)
+        .tensor("v.position_embd.weight", &[16, 9], 0)
+        .tensor("v.post_ln.weight", &[16], 0)
+        .tensor("v.post_ln.bias", &[16], 0)
+        .tensor("mm.0.weight", &[64, 64], kind)
+        .tensor("mm.0.bias", &[64], 0)
+        .tensor("mm.2.weight", &[64, 8], kind)
+        .tensor("mm.2.bias", &[8], 0);
+        for (name, dims) in [
+            ("ln1.weight", vec![16]),
+            ("ln1.bias", vec![16]),
+            ("ln2.weight", vec![16]),
+            ("ln2.bias", vec![16]),
+            ("attn_qkv.weight", vec![16, 48]),
+            ("attn_qkv.bias", vec![48]),
+            ("attn_out.weight", vec![16, 16]),
+            ("attn_out.bias", vec![16]),
+            ("ffn_up.weight", vec![16, 24]),
+            ("ffn_up.bias", vec![24]),
+            ("ffn_down.weight", vec![24, 16]),
+            ("ffn_down.bias", vec![16]),
+        ] {
+            let k = if dims.len() == 2 { kind } else { 0 };
+            b = b.tensor(&format!("v.blk.0.{name}"), &dims, k);
+        }
+        b
+    }
+
+    #[test]
+    fn parses_and_loads_a_projector() {
+        let (c, p) = tiny(0).config().unwrap();
+        assert_eq!(
+            (c.embedding_dim, c.head_dim(), c.merged_dim(), c.position_side),
+            (16, 8, 64, 3)
+        );
+        assert_eq!((p.align, p.min_pixels, p.max_pixels), (4, 8 * 16, 4096 * 16));
+        for kind in [0, 1] {
+            let proj = tiny(kind).load(&format!("ok{kind}")).unwrap();
+            assert_eq!(proj.model.layers.len(), 1);
+            assert_eq!(proj.image_begin, "<|vision_start|>");
+            // and it encodes: a 4 x 4 image is one merged token
+            let img = crate::image::Rgb {
+                width: 9,
+                height: 5,
+                data: vec![128; 9 * 5 * 3],
+            };
+            let mut encoder = crate::multimodal::encoder_for(&proj, 1, None).unwrap();
+            let e = crate::multimodal::encode(&proj, &img, &mut *encoder).unwrap();
+            assert_eq!(e.embeddings.dim, 8);
+            assert!(e.embeddings.data.iter().all(|v| v.is_finite()));
+        }
+        // the file's own pixel budget
+        let (_, p) = tiny(0)
+            .set("clip.vision.image_min_pixels", Val::U32(64))
+            .set("clip.vision.image_max_pixels", Val::U32(1024))
+            .config()
+            .unwrap();
+        assert_eq!((p.min_pixels, p.max_pixels), (64, 1024));
+    }
+
+    #[test]
+    fn hostile_projectors_fail_cleanly() {
+        let cases: Vec<(Builder, &str)> = vec![
+            (
+                tiny(0).set("general.architecture", Val::Str("llama")),
+                "not a projector file",
+            ),
+            (
+                tiny(0).set("clip.has_vision_encoder", Val::Bool(false)),
+                "no vision encoder",
+            ),
+            (
+                tiny(0).set("clip.projector_type", Val::Str("gemma4v")),
+                "'gemma4v' is not supported",
+            ),
+            (tiny(0).unset("clip.projector_type"), "clip.projector_type"),
+            (tiny(0).unset("clip.vision.embedding_length"), "missing metadata"),
+            (
+                tiny(0).set("clip.vision.embedding_length", Val::F32(16.0)),
+                "missing metadata",
+            ),
+            (
+                tiny(0).set("clip.vision.attention.head_count", Val::U32(0)),
+                "head count",
+            ),
+            (
+                tiny(0).set("clip.vision.attention.head_count", Val::U32(3)),
+                "head count",
+            ),
+            (
+                tiny(0).set("clip.vision.attention.head_count", Val::U32(8)),
+                "multiple of 4",
+            ),
+            (
+                tiny(0).set("clip.vision.embedding_length", Val::U32(1 << 20)),
+                "embedding width",
+            ),
+            (tiny(0).set("clip.vision.block_count", Val::U32(0)), "block count"),
+            (
+                tiny(0).set("clip.vision.block_count", Val::U32(u32::MAX)),
+                "block count",
+            ),
+            (
+                tiny(0).set("clip.vision.feed_forward_length", Val::U32(u32::MAX)),
+                "MLP width",
+            ),
+            (tiny(0).set("clip.vision.patch_size", Val::U32(0)), "patch size"),
+            (tiny(0).set("clip.vision.patch_size", Val::U32(1 << 30)), "patch size"),
+            (
+                tiny(0).set("clip.vision.spatial_merge_size", Val::U32(3)),
+                "merge_size must be 2",
+            ),
+            (
+                tiny(0).set("clip.vision.projection_dim", Val::U32(0)),
+                "projection width",
+            ),
+            (
+                tiny(0).set("clip.vision.attention.layer_norm_epsilon", Val::F32(f32::NAN)),
+                "epsilon",
+            ),
+            (
+                tiny(0).set("clip.vision.attention.layer_norm_epsilon", Val::F32(-1.0)),
+                "epsilon",
+            ),
+            (tiny(0).set("clip.use_gelu", Val::Bool(false)), "GELU"),
+            (
+                tiny(0).set("clip.vision.is_deepstack_layers", Val::ArrBool(vec![true])),
+                "deepstack",
+            ),
+            (
+                tiny(0).set("clip.vision.image_mean", Val::ArrF32(vec![0.5; 2])),
+                "three floats",
+            ),
+            (tiny(0).set("clip.vision.image_mean", Val::U32(1)), "image_mean"),
+            (
+                tiny(0).set("clip.vision.image_std", Val::ArrF32(vec![0.5, 0.0, 0.5])),
+                "has a zero",
+            ),
+            (
+                tiny(0).set("clip.vision.image_std", Val::ArrF32(vec![0.5, f32::INFINITY, 0.5])),
+                "not finite",
+            ),
+            (tiny(0).tensor("v.position_embd.weight", &[16, 8], 0), "square grid"),
+            (tiny(0).tensor("v.position_embd.weight", &[16], 0), "square grid"),
+            (tiny(0).untensor("v.position_embd.weight"), "missing tensor"),
+            (tiny(0).set("clip.vision.image_max_pixels", Val::U32(8)), "budget"),
+            (tiny(0).set("clip.vision.image_min_pixels", Val::U32(1 << 20)), "budget"),
+            (
+                tiny(0).set("clip.vision.image_max_pixels", Val::U32(u32::MAX)),
+                "budget",
+            ),
+            (
+                tiny(0).set("clip.vision.image_max_pixels", Val::U32((1 << 24) + 1)),
+                "budget",
+            ),
+        ];
+        for (b, want) in cases {
+            let e = b.error();
+            assert!(e.starts_with("projector: ") && e.contains(want), "{e:?} lacks {want:?}");
+        }
+        // what loading checks: the tensors against the configuration
+        let load_cases: Vec<(Builder, &str)> = vec![
+            (
+                tiny(0).untensor("v.patch_embd.weight.1"),
+                "missing tensor 'v.patch_embd.weight.1'",
+            ),
+            (
+                tiny(0).tensor("v.patch_embd.weight", &[2, 2, 3, 15], 0),
+                "unexpected shape",
+            ),
+            (
+                tiny(0).tensor("v.blk.0.attn_qkv.weight", &[16, 47], 0),
+                "unexpected shape",
+            ),
+            (tiny(0).tensor("v.blk.0.attn_qkv.bias", &[47], 0), "unexpected shape"),
+            (tiny(0).tensor("mm.2.weight", &[64, 9], 0), "unexpected shape"),
+            (tiny(0).untensor("mm.0.bias"), "missing tensor 'mm.0.bias'"),
+            (tiny(0).untensor("v.blk.0.ln2.weight"), "missing tensor"),
+            (tiny(0).tensor("v.blk.0.ln1.weight", &[2, 8], 0), "unexpected shape"),
+        ];
+        for (i, (b, want)) in load_cases.into_iter().enumerate() {
+            let e = match b.load(&format!("bad{i}")) {
+                Ok(_) => panic!("loaded case {i}"),
+                Err(e) => e,
+            };
+            assert!(e.contains(want), "{e:?} lacks {want:?}");
+        }
+    }
+}

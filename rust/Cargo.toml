@@ -26,6 +26,9 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 bytes = "1.12.2"
 http-body = "1.1.0"
 libc = "0.2"
+# Image input (pure Rust, no SIMD paths in the JPEG decoder: the decoders read untrusted files).
+png = { version = "=0.18.1", default-features = false }
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "signal", "sync"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

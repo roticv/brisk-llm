@@ -25,6 +25,15 @@ pub struct Profile {
     pub activation: f64,
 }
 
+/// An image's rows in the model's embedding space (a vision encoder's output,
+/// `crate::vision::Embeddings`): width x height merged patches in raster order.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageInput<'a> {
+    pub rows: &'a [f32],
+    pub width: usize,
+    pub height: usize,
+}
+
 pub trait Engine {
     /// Appends tokens to the sequence and returns the logits for the token
     /// after the last one. Fails past the session's context length.
@@ -40,6 +49,14 @@ pub trait Engine {
     /// `logits`. The hidden sink gets the head's own rows.
     fn eval_head(&mut self, _tokens: &[Token], _hidden: &[f32], _logits: bool) -> Result<&[f32]> {
         Err(Error("this session is not a prediction head's".to_string()))
+    }
+
+    /// Appends an image: its rows take the places of width x height tokens
+    /// (positions advance by that many), and the logits after the last are
+    /// returned. How the model positions them is the session's (Qwen3.5 and
+    /// Qwen4: `crate::mrope`). Models without image input fail.
+    fn eval_image(&mut self, _image: &ImageInput) -> Result<&[f32]> {
+        Err(Error("this model does not take image input".to_string()))
     }
 
     /// Forgets everything from `position` on, so the next eval continues there.

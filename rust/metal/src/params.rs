@@ -66,6 +66,9 @@ pub struct RopeParams {
     pub value_norm: u32,
     pub rope_dim: u32,
     pub attn_factor: f32,
+    /// Slots from here take their rotary positions from the rope_pos table (u32::MAX: none).
+    pub mrope_first: u32,
+    pub sections: [u32; 4],
 }
 
 #[repr(C)]
@@ -104,6 +107,8 @@ pub struct QsaParams {
     pub eps: f32,
     pub rope_base: f32,
     pub scale: f32,
+    pub mrope_first: u32,
+    pub sections: [u32; 4],
 }
 
 #[repr(C)]

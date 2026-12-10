@@ -26,7 +26,7 @@ use crate::model;
 use crate::model_config::Architecture;
 use crate::model_files::{MappedFile, ModelFiles, clear_errno};
 use crate::tokenizer::{Token, Tokenizer};
-use crate::{catalog, server};
+use crate::{catalog, image, multimodal, projector, server};
 
 /// An error: the message `main` prints after "error: " (bytes: a chat
 /// template's errors may quote the conversation).
@@ -61,8 +61,10 @@ const USAGE: &str =
        brisk tokenize <model.gguf> [--no-special] (--batch <strings.bin> | <text>)
        brisk generate <model.gguf> (-p <prompt> | -f <prompt-file>) [options]
        brisk perplexity <model.gguf> -f <text-file> [-t <threads>] [--gpu]
+       brisk encode <mmproj.gguf> <image> [-t <threads>] [--gpu] [--rgb <file>] [--pixels <file>] [--embeddings <file>]
+                  an image through a vision projector (diagnostics: the decoded, preprocessed and encoded image)
        brisk serve <model.gguf> [--host <addr>] [--port <n>] [-t <threads>] [--gpu] [--ctx <tokens>]
-                  [--name <id>] [-v] [--no-prefetch] [--mlock] [--queue <n>]
+                  [--name <id>] [-v] [--no-prefetch] [--mlock] [--queue <n>] [--mmproj <mmproj.gguf>]
                   OpenAI-compatible API (/v1/chat/completions, /v1/models); the weights are paged in at start
        brisk template <model.gguf> (<role> <content>)...   the rendered chat prompt
        brisk pull [<name>...] [--dir <dir>]   download a verified model file (no name: list them)
@@ -86,6 +88,9 @@ generate options:
                         own prediction head (Qwen4: mtp-*.gguf), or by looking up
                         repeats in the text (greedy sampling only)
   --draft-tokens <k>    guesses per round (default 5; 1 for a prediction head)
+  --mmproj <file>       a vision projector for the model (llama.cpp's mmproj GGUF: Qwen3.5, Qwen4)
+  --image <file>        a PNG or JPEG image (repeatable); it goes where the prompt says <__media__>,
+                        or before the prompt
 ";
 
 fn usage() -> Result<i32> {
@@ -390,6 +395,41 @@ fn print_ids(ids: &[Token]) {
     }
 }
 
+/// A prompt with images as `--ids` shows it: text ids, an image as "[image w x h: n tokens]".
+fn print_pieces(pieces: &[multimodal::Piece], grids: &[(usize, usize)]) {
+    let mut first = true;
+    for piece in pieces {
+        match piece {
+            multimodal::Piece::Tokens(ids) => {
+                for &id in ids {
+                    // SAFETY: printf with matching arguments.
+                    unsafe { libc::printf(if first { c"%d".as_ptr() } else { c" %d".as_ptr() }, id as c_int) };
+                    first = false;
+                }
+            }
+            multimodal::Piece::Image(i) => {
+                let (w, h) = grids[*i];
+                // SAFETY: printf with matching arguments.
+                unsafe {
+                    libc::printf(
+                        if first {
+                            c"[image %zu x %zu: %zu tokens]".as_ptr()
+                        } else {
+                            c" [image %zu x %zu: %zu tokens]".as_ptr()
+                        },
+                        w,
+                        h,
+                        w * h,
+                    )
+                };
+                first = false;
+            }
+        }
+    }
+    // SAFETY: a literal format.
+    unsafe { libc::printf(c"\n".as_ptr()) };
+}
+
 /// `batch_path` names a file of [u32 length][bytes] records, one line of ids
 /// printed per record; it exists so tests can cover text with any bytes in it.
 fn cmd_tokenize(model_path: &str, parse_special: bool, batch_path: &str, text: &str) -> Result<i32> {
@@ -442,6 +482,9 @@ struct GenerateOptions {
     /// Guesses per round; 0: the drafter's default (a prediction head 1, others 5).
     draft_tokens: usize,
     sampler: SamplerConfig,
+    /// A vision projector (--mmproj) and the images it encodes (--image).
+    mmproj: String,
+    images: Vec<String>,
 }
 
 fn seconds_since(start: Instant) -> f64 {
@@ -464,7 +507,7 @@ fn session_for(
             return fail("this build has no GPU backend");
         };
         files.prefetch(false); // the GPU pins the weights: read them in at the disk's speed first
-        return backend(model, files, max_context).or_fail();
+        return (backend.session)(model, files, max_context).or_fail();
     }
     Ok(Box::new(
         Session::new(Arc::clone(model), threads, max_context).or_fail()?,
@@ -522,7 +565,41 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     let file = files.gguf();
     let tokenizer = Tokenizer::new(file).or_fail()?;
 
-    let mut text = o.prompt.clone();
+    // Image input: the projector, and each image decoded (encoded once the model is loaded).
+    let projector = if o.mmproj.is_empty() {
+        if !o.images.is_empty() {
+            return fail("--image needs a vision projector (--mmproj)");
+        }
+        None
+    } else {
+        Some(projector::load(&o.mmproj).or_fail()?)
+    };
+    let mut decoded = Vec::with_capacity(o.images.len());
+    for path in &o.images {
+        let bytes = read_file(path).ok_or_else(|| format!("cannot open '{path}'").into_bytes())?;
+        decoded.push(image::decode(&bytes).map_err(|e| format!("{path}: {e}").into_bytes())?);
+    }
+    let mut user_text = o.prompt.clone();
+    if !decoded.is_empty() {
+        if !o.draft.is_empty() {
+            return fail("--draft does not take image input yet");
+        }
+        if multimodal::count_markers(&user_text) == 0 {
+            // As llama-mtmd-cli: the images before the prompt.
+            let mut t = multimodal::MARKER.repeat(decoded.len());
+            t.extend_from_slice(&user_text);
+            user_text = t;
+        }
+        let markers = multimodal::count_markers(&user_text);
+        if markers != decoded.len() {
+            return fail(format!(
+                "the prompt has {markers} image markers (<__media__>) for {} images",
+                decoded.len()
+            ));
+        }
+    }
+
+    let mut text = user_text.clone();
     if o.chat {
         let chat_file = ChatFile::of(file);
         let inkling = matches!(chat::format_of(&chat_file), Ok(chat::Format::Inkling));
@@ -539,28 +616,53 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
         };
         let user = Message {
             role: b"user",
-            content: &o.prompt,
+            content: &user_text,
             ..Message::default()
         };
         text = chat::render_file(&chat_file, &[user], options)?;
     }
-    let mut prompt = tokenizer.encode(&text, true);
-    if tokenizer.bos() >= 0 {
-        prompt.insert(0, tokenizer.bos());
-    }
-    if prompt.is_empty() {
+    let config = model::parse_config(file).or_fail()?;
+    // The prompt: text tokens, and with images the pieces around them.
+    let (prompt, pieces, grids) = match &projector {
+        Some(p) if !decoded.is_empty() => {
+            p.check_model(&config).or_fail()?;
+            let pieces = multimodal::tokenize(&tokenizer, &text, p);
+            let grids: Vec<(usize, usize)> = decoded.iter().map(|img| multimodal::grid_of(p, img)).collect();
+            let tokens: Vec<Token> = pieces
+                .iter()
+                .flat_map(|piece| match piece {
+                    multimodal::Piece::Tokens(t) => t.clone(),
+                    multimodal::Piece::Image(_) => Vec::new(),
+                })
+                .collect();
+            (tokens, pieces, grids)
+        }
+        _ => {
+            let mut prompt = tokenizer.encode(&text, true);
+            if tokenizer.bos() >= 0 {
+                prompt.insert(0, tokenizer.bos());
+            }
+            let pieces = vec![multimodal::Piece::Tokens(prompt.clone())];
+            (prompt, pieces, Vec::new())
+        }
+    };
+    let prompt_len = multimodal::token_count(&pieces, &grids);
+    if prompt_len == 0 {
         return fail("the prompt is empty");
     }
-    let config = model::parse_config(file).or_fail()?;
-    if prompt.len() + o.max_tokens > config.context_length as usize {
+    if prompt_len + o.max_tokens > config.context_length as usize {
         return fail("prompt plus generated tokens exceed the model's context length");
     }
     if o.print_ids {
-        print_ids(&prompt);
+        if grids.is_empty() {
+            print_ids(&prompt);
+        } else {
+            print_pieces(&pieces, &grids);
+        }
     }
 
     // Room for the prompt, the answer, and a round of speculative guesses.
-    let max_context = prompt.len() + o.max_tokens + if o.draft_tokens != 0 { o.draft_tokens } else { 5 } + 1;
+    let max_context = prompt_len + o.max_tokens + if o.draft_tokens != 0 { o.draft_tokens } else { 5 } + 1;
     check_memory(
         &estimate_memory(file, &config, !o.gpu, max_context),
         max_context,
@@ -569,6 +671,36 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     .or_fail()?;
     let model = Arc::new(model::load(&files, !o.gpu).or_fail()?);
     let load_seconds = seconds_since(load_start);
+    let mut images = Vec::with_capacity(decoded.len());
+    if let Some(p) = &projector {
+        let mut encoder = if decoded.is_empty() {
+            None
+        } else {
+            Some(multimodal::encoder_for(p, o.threads, if o.gpu { metal } else { None }).or_fail()?)
+        };
+        for (path, img) in o.images.iter().zip(&decoded) {
+            let encoder = encoder.as_deref_mut().expect("an encoder for the images");
+            let encoded = multimodal::encode(p, img, encoder).or_fail()?;
+            let e = &encoded.embeddings;
+            let path = c_text(path);
+            // SAFETY: fprintf with matching arguments.
+            unsafe {
+                libc::fprintf(
+                    stderr(),
+                    c"image %s: %zu x %zu -> %zu x %zu pixels, %zu x %zu tokens, encoded in %.2f s\n".as_ptr(),
+                    path.as_ptr(),
+                    img.width,
+                    img.height,
+                    encoded.pixel_width,
+                    encoded.pixel_height,
+                    e.width,
+                    e.height,
+                    encoded.seconds,
+                );
+            }
+            images.push(encoded.embeddings);
+        }
+    }
     let mut session = session_for(metal, o.gpu, &files, &model, o.threads, max_context)?;
 
     // The drafter is made before the prompt is evaluated: a prediction head follows every batch.
@@ -616,11 +748,11 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     if o.warmup {
         // Like llama-bench: an untimed pass first, so the timed one sees warmed
         // clocks and resident weights.
-        session.eval(&prompt).or_fail()?;
+        multimodal::eval(&mut *session, &pieces, &images).or_fail()?;
         session.rollback(0).or_fail()?;
     }
     let prompt_start = Instant::now();
-    let first_logits = session.eval(&prompt).or_fail()?;
+    let first_logits = multimodal::eval(&mut *session, &pieces, &images).or_fail()?;
     let prompt_seconds = seconds_since(prompt_start);
 
     if !o.logits_path.is_empty() {
@@ -684,8 +816,8 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
                 c"load %.2f s | prompt %zu tokens, %.1f tokens/s | generation %zu tokens, %.1f tokens/s | %zu drafted rounds + %zu plain, %zu of %zu guesses accepted | %zu threads, %.*s kernels\n"
                     .as_ptr(),
                 load_seconds,
-                prompt.len(),
-                prompt.len() as f64 / prompt_seconds,
+                prompt_len,
+                prompt_len as f64 / prompt_seconds,
                 generated.len(),
                 generated.len() as f64 / generate_seconds,
                 st.rounds,
@@ -760,8 +892,8 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
             c"load %.2f s | prompt %zu tokens, %.1f tokens/s | generation %zu tokens, %.1f tokens/s | %zu threads, %.*s kernels\n"
                 .as_ptr(),
             load_seconds,
-            prompt.len(),
-            prompt.len() as f64 / prompt_seconds,
+            prompt_len,
+            prompt_len as f64 / prompt_seconds,
             generated.len(),
             if timed > 0 { timed as f64 / generate_seconds } else { 0.0 },
             o.threads,
@@ -813,6 +945,86 @@ fn cmd_perplexity(
             -log_likelihood / scored,
             (-log_likelihood / scored).exp(),
             seconds_since(start),
+        );
+    }
+    Ok(0)
+}
+
+// ---- encode ----
+
+/// Writes u32 a, u32 b, then the values' bytes (the reference tool's dump format).
+fn write_dump(path: &str, dims: [usize; 2], bytes: &[u8]) -> Result<()> {
+    let mut out = Vec::with_capacity(8 + bytes.len());
+    out.extend_from_slice(&(dims[0] as u32).to_le_bytes());
+    out.extend_from_slice(&(dims[1] as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+    std::fs::write(path, &out).map_err(|_| format!("cannot write '{path}'").into_bytes())
+}
+
+fn float_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// An image through a projector: the sizes and the encode time, and optionally
+/// the decoded RGB, the preprocessed planes and the embeddings as files (u32
+/// width or rows, u32 height or width, then the data), as tests/ref/mtmd_ref writes them.
+fn cmd_encode(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
+    if args.len() < 3 {
+        return usage();
+    }
+    let mut threads = hardware_concurrency();
+    let mut gpu = false;
+    let (mut rgb_path, mut pixels_path, mut embd_path) = (String::new(), String::new(), String::new());
+    let mut i = 3;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if flag == "--gpu" {
+            gpu = true;
+        } else if i + 1 < args.len() && matches!(flag, "-t" | "--rgb" | "--pixels" | "--embeddings") {
+            i += 1;
+            let value = args[i].clone();
+            match flag {
+                "-t" => threads = parse_unsigned("-t", &value, usize::MAX as u64)? as usize,
+                "--rgb" => rgb_path = value,
+                "--pixels" => pixels_path = value,
+                _ => embd_path = value,
+            }
+        } else {
+            return usage();
+        }
+        i += 1;
+    }
+    let projector = projector::load(&args[1]).or_fail()?;
+    let bytes = read_file(&args[2]).ok_or_else(|| format!("cannot open '{}'", args[2]).into_bytes())?;
+    let img = image::decode(&bytes).or_fail()?;
+    if !rgb_path.is_empty() {
+        write_dump(&rgb_path, [img.width, img.height], &img.data)?;
+    }
+    if !pixels_path.is_empty() {
+        let (planes, w, h) = image::preprocess(&img, &projector.preprocess);
+        write_dump(&pixels_path, [w, h], &float_bytes(&planes))?;
+    }
+    if gpu && metal.and_then(|m| m.encoder).is_none() {
+        return fail("this build has no GPU encoder");
+    }
+    let mut encoder = multimodal::encoder_for(&projector, threads, if gpu { metal } else { None }).or_fail()?;
+    let encoded = multimodal::encode(&projector, &img, &mut *encoder).or_fail()?;
+    let e = &encoded.embeddings;
+    if !embd_path.is_empty() {
+        write_dump(&embd_path, [e.rows(), e.dim], &float_bytes(&e.data))?;
+    }
+    // SAFETY: printf with matching arguments.
+    unsafe {
+        libc::printf(
+            c"%zu x %zu -> %zu x %zu pixels, %zu x %zu tokens of %zu, encoded in %.3f s\n".as_ptr(),
+            img.width,
+            img.height,
+            encoded.pixel_width,
+            encoded.pixel_height,
+            e.width,
+            e.height,
+            e.dim,
+            encoded.seconds,
         );
     }
     Ok(0)
@@ -959,6 +1171,7 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             prefetch: true,
             lock: false,
             max_queue: 8,
+            mmproj: Vec::new(),
         };
         let mut i = 2;
         while i < args.len() {
@@ -982,6 +1195,7 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
                 "--mlock" => o.lock = true,
                 // requests that may wait (default 8); more get a 503
                 "--queue" => o.max_queue = stoul(&value()?)?,
+                "--mmproj" => o.mmproj = value()?.into_bytes(),
                 _ => return usage(),
             }
             i += 1;
@@ -1049,6 +1263,10 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
         return cmd_tokenize(&args[1], parse_special, &batch_path, &text);
     }
 
+    if command == "encode" {
+        return cmd_encode(args, metal);
+    }
+
     if command == "perplexity" {
         if args.len() < 4 || args[2] != "-f" {
             return usage();
@@ -1091,6 +1309,8 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             draft: String::new(),
             draft_tokens: 0,
             sampler: SamplerConfig::default(),
+            mmproj: String::new(),
+            images: Vec::new(),
         };
         let mut have_prompt = false;
         let mut i = 2;
@@ -1107,7 +1327,7 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
                 "--warmup" => o.warmup = true,
                 _ if !has_value => return usage(),
                 "-p" | "-f" | "-n" | "-t" | "--temp" | "--top-k" | "--top-p" | "--seed" | "--dump-logits"
-                | "--draft" | "--draft-tokens" => {
+                | "--draft" | "--draft-tokens" | "--mmproj" | "--image" => {
                     i += 1;
                     let value = args[i].as_str();
                     match flag {
@@ -1127,6 +1347,8 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
                         "--seed" => o.sampler.seed = parse_unsigned(flag, value, u64::MAX)?,
                         "--dump-logits" => o.logits_path = value.to_string(),
                         "--draft" => o.draft = value.to_string(),
+                        "--mmproj" => o.mmproj = value.to_string(),
+                        "--image" => o.images.push(value.to_string()),
                         _ => o.draft_tokens = parse_unsigned(flag, value, usize::MAX as u64)? as usize,
                     }
                 }
