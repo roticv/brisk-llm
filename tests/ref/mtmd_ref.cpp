@@ -16,8 +16,11 @@
 // LLAMA_REF_GPU=1 runs the encoder and the model on Metal; LLAMA_REF_THREADS sets
 // the threads (default 4); LLAMA_REF_CTX the context (default 4096);
 // LLAMA_REF_UBATCH the micro-batch (default 512, llama.cpp's; an image of more
-// tokens is split, which changes Qwen4's n-gram hashes at the split).
+// tokens is split, which changes Qwen4's n-gram hashes at the split; a projector
+// that needs non-causal attention has its images capped to it, as llama.cpp's
+// front ends do).
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -67,9 +70,9 @@ void quiet_log(ggml_log_level level, const char* text, void*) {
 }
 
 // The first im2col of the encode pass is the patch convolution's: rows of
-// 3*p*p values (channel, ky, kx) per patch (row-major over the patch grid).
+// 3*p*p values (channel, ky, kx) per patch (row-major over the patch grid);
+// the patch size is read from its width.
 struct Capture {
-    int patch = 0;
     int nx = 0, ny = 0;
     std::vector<float> pixels;  // [3][ny][nx]
     bool done = false;
@@ -83,8 +86,11 @@ bool on_eval(ggml_tensor* t, bool ask, void* user) {
     if (ask) {
         return true;
     }
-    const int p = cap->patch;
     const int64_t k = t->ne[0], ow = t->ne[1], oh = t->ne[2];
+    int p = 1;
+    while (3 * (p + 1) * (p + 1) <= k) {
+        ++p;
+    }
     if (k != 3 * p * p) {
         return true;
     }
@@ -165,12 +171,21 @@ int main(int argc, char** argv) {
     mparams.warmup = false;
     mparams.cb_eval = on_eval;
     mparams.cb_eval_user_data = &cap;
+    {
+        // As llama-mtmd-cli and llama-server: a projector that needs non-causal attention over an
+        // image (Gemma 4's gemma4uv) has its images capped to one micro-batch.
+        const mtmd_memory_usage mem = mtmd_get_memory_usage(argv[2], mparams);
+        if (mem.use_non_causal && mem.image_max_tokens > n_ubatch) {
+            std::fprintf(stderr, "image tokens capped at %d (n_ubatch)\n", n_ubatch);
+            mparams.image_max_tokens = n_ubatch;
+            mparams.image_min_tokens = std::min(mparams.image_min_tokens, n_ubatch);
+        }
+    }
     mtmd_context* mctx = mtmd_init_from_file(argv[2], model, mparams);
     if (mctx == nullptr) {
         std::fprintf(stderr, "cannot load %s\n", argv[2]);
         return 1;
     }
-    cap.patch = 16;
 
     mtmd_helper_bitmap_wrapper bw = mtmd_helper_bitmap_init_from_file(mctx, argv[3], false, mtmd_helper_init_opt_default());
     if (bw.bitmap == nullptr) {
@@ -186,7 +201,8 @@ int main(int argc, char** argv) {
     }
 
     const std::string prompt = read_file(argv[4]);
-    mtmd_input_text text = {prompt.data(), prompt.size(), /*add_special=*/false, /*parse_special=*/true};
+    // add_special as llama-mtmd-cli sets it for a first message: the vocabulary's BOS, if it has one.
+    mtmd_input_text text = {prompt.data(), prompt.size(), /*add_special=*/true, /*parse_special=*/true};
     mtmd_input_chunks* chunks = mtmd_input_chunks_init();
     const mtmd_bitmap* bitmaps[1] = {bw.bitmap};
     if (mtmd_tokenize(mctx, chunks, &text, bitmaps, 1) != 0) {
