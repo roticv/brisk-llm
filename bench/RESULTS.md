@@ -108,6 +108,26 @@ brisk (working tree after `1025f3c`) against llama.cpp `230c2d5d` Metal (llama-b
 
 Reading: brisk leads by 10% on the prompt, 12% on generation and 1.9x at depth (its attention reads only the positions a token sees: the 1,024-position window on 40 of the 48 layer evaluations, a lane per position with the relative-position bias computed in place). A generated token is 53.6 ms of GPU time: the experts about 22 ms (1.85 GB, about 82 GB/s, through an NVFP4 gemv after ggml's `kernel_mul_mv_nvfp4_f32`), the loop controllers 1.9 ms (all of a layer's Q, K and V controllers in three dispatches; they were 5.8 ms as five dispatches each), the attention about 1 ms, the rest the Q8_0 projections and output (1.9 GB) and the serial chain of small dispatches of 48 layer evaluations (about 25 each). The prompt's time is mostly the grouped expert tiles (about two thirds); decoding E2M1 by the half-bit trick instead of a table lookup took it from 144 to 160 tokens/s. Correctness: perplexity 3.8856 on `tests/perplexity_text.txt` (llama.cpp Metal 3.8735, CPU 3.8929; brisk CPU 3.8869), one token at a time 3.8834, prompt512 1.4316 (llama.cpp Metal 1.4325); the logits after the eight `compare_logits.py` prompts are closer to llama.cpp Metal's (top token the same on all eight, greedy output identical for 48 tokens on six) than llama.cpp's CPU and Metal backends are to each other.
 
+### Image input on the M4 (2026-12-09)
+
+Image encode time (preprocessing and the vision encoder; the language model not included), brisk `encode` against llama.cpp's libmtmd (`tests/ref/mtmd_ref`, `mtmd_encode_chunk` of the image, first encode of the process like brisk's), alternating, 20 s pauses, medians of 3, under `caffeinate -dims`; CPU 4 threads on both. The 220-token image is `tests/images/sunset.jpg` (640 x 360, encoded at 640 x 352: 880 patches); the 4,028-token one `tests/images/large.png` (2600 x 1800, scaled to 2432 x 1696: 16,112 patches).
+
+| Projector | Image | brisk CPU | llama.cpp CPU | brisk GPU | llama.cpp Metal |
+|---|---|---|---|---|---|
+| Qwen3.5-0.8B mmproj Q8_0 (12 x 768) | 220 tokens | 0.444 s | 0.616 s | 0.110 s | 0.091 s |
+| Qwen3.5-0.8B mmproj Q8_0 | 4,028 tokens | 78.6 s | 55.8 s | 6.03 s | 6.26 s |
+| Qwen4-35B-A3B mmproj F16 (27 x 1152) | 220 tokens | 3.50 s | 5.51 s | 0.379 s | 0.416 s |
+
+On the CPU brisk's encoder is 1.4-1.6x llama.cpp's on ordinary images (8-bit kernels for Q8_0 weights, a blocked NEON float GEMM for F16) and 0.7x on a 4,000-token image, where attention dominates (brisk computes it as two products per block of queries; llama.cpp fuses it). On the GPU the encoder (simdgroup-matrix GEMM in half tiles, a flash-attention kernel) is level with llama.cpp's Metal backend. The Pi 4 encodes Qwen3.5's 80-token `shapes.png` in 2.3 s and the 220-token `sunset.jpg` in 9.5 s.
+
+Correctness against llama.cpp (same files; brisk's KV cache is half precision, the reference's float):
+
+- Prompt tokens identical on every image (`<|vision_start|>` + rows + `<|vision_end|>` where the prompt says `<__media__>`). Preprocessed pixels identical on every PNG (llama.cpp's patch input holds them as F16; brisk's rounded the same way match exactly); JPEG decodes (`zune-jpeg` against stb_image) differ by at most 3-4 levels on 1-5% of the bytes.
+- Qwen3.5-0.8B on the GPU, six images: embeddings cosine 0.999985-0.999997 against llama.cpp Metal (identical RGB); logits after the prompt 0.99999-0.999999, same top token, 60 greedy tokens identical on 5 of 6 images (on the sixth brisk's token 5 is the one llama.cpp's own batched pass picks; its single-token pass is 0.001 away).
+- Qwen3.5-0.8B on the CPU (8-bit activations on both sides): embeddings cosine 0.994-0.9997, logits 0.995-0.9987, same top token on all six; llama.cpp's own CPU against its Metal backend: 0.991-0.999 and 0.9964. Greedy 60/60 on two images, 4-24 tokens on the others (near ties).
+- Qwen4-35B-A3B, two images: embeddings 0.999999 (PNG) and 0.99984 (JPEG decode) on both backends. Its logits differ between engines by more for text alone (cosine 0.91-0.93 on a 100-token text prompt) than with an image (0.96-0.97 GPU, 0.87-0.97 CPU); llama.cpp's own CPU and Metal backends: 0.96. Descriptions correct on every image tried.
+- Text-only output byte-identical to the build before image input (56243b7) for all 24 model files in `models/`, CPU and GPU, three prompts each (144 of 144).
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |
