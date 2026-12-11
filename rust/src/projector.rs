@@ -6,13 +6,18 @@
 //! the prompt needs around an image (the text before and after its rows).
 //!
 //! Supported: `qwen3vl_merger` (Qwen3.5, Qwen4), `gemma4v` (Gemma 4 E2B,
-//! E4B), `gemma4uv` (Gemma 4 12B) and `inkling2v` (Inkling 2); a file's audio
-//! encoder (Gemma 4's `gemma4a`, `gemma4ua`) is ignored. The encoders
-//! themselves are `brisk_engine::vision` and `brisk_engine::vit`; the
-//! preprocessing `crate::image`.
+//! E4B), `gemma4uv` (Gemma 4 12B) and `inkling2v` (Inkling 2) for images;
+//! for audio, Gemma 4's `gemma4a` (E2B, E4B) and `gemma4ua` (12B). A file
+//! needs a vision encoder; its audio encoder is optional, and when it is
+//! unusable (an unsupported type, or broken: missing or misshapen tensors,
+//! out-of-range sizes) the file still loads for images and audio input fails
+//! with the reason (`Projector::audio`). The encoders themselves are
+//! `brisk_engine::vision`, `brisk_engine::vit` and `brisk_engine::audio`; the
+//! preprocessing `crate::image` and `crate::audio`.
 
 use std::sync::Arc;
 
+use brisk_engine::audio::{AudioConfig, AudioKind, AudioLayer, AudioModel};
 use brisk_engine::model::{Bytes, Floats, Matrix};
 use brisk_engine::vision::{Clamp, Linear, ProjectorKind, VisionConfig, VisionLayer, VisionModel, Weight};
 use brisk_kernels::{WeightFormat, half};
@@ -52,6 +57,15 @@ pub const BIDIRECTIONAL_MAX_TOKENS: u64 = 512;
 /// Inkling's image tokens at most (llama.cpp's limit).
 const INKLING_MAX_TOKENS: u64 = 4096;
 
+/// Bounds on the audio encoder's sizes (gemma4a's files: 128 mel bins,
+/// convolutions of 128 and 32 channels, a depthwise kernel of 5).
+pub const MAX_MEL_BINS: u32 = 256;
+pub const MAX_CONV_CHANNELS: u64 = 1024;
+pub const MAX_CONV_KERNEL: u64 = 64;
+/// gemma4ua's frame: 640 samples (40 ms at 16 kHz), llama.cpp's constant (the
+/// files' num_mel_bins is not it).
+pub const GEMMA4UA_FRAME: u32 = 640;
+
 /// A loaded projector.
 pub struct Projector {
     pub model: Arc<VisionModel>,
@@ -61,6 +75,17 @@ pub struct Projector {
     pub image_end: &'static str,
     /// The `general.name` of the file, for messages.
     pub name: String,
+    /// The audio encoder, or why there is none to use (the file has none, its
+    /// type is not supported, or it is broken).
+    pub audio: std::result::Result<Audio, String>,
+}
+
+/// A projector's audio encoder.
+pub struct Audio {
+    pub model: Arc<AudioModel>,
+    /// The text that precedes and follows an audio clip's rows in the prompt.
+    pub begin: &'static str,
+    pub end: &'static str,
 }
 
 fn get_f32(file: &Gguf, key: &str) -> Option<f32> {
@@ -582,13 +607,242 @@ pub unsafe fn load_parsed(file: &Gguf, keep_alive: Arc<dyn std::any::Any + Send 
         ProjectorKind::Gemma4V | ProjectorKind::Gemma4UV => ("<|image>", "<image|>"),
         ProjectorKind::Inkling2V => ("<|content_image|>", ""),
     };
+    // SAFETY: as this function's own contract.
+    let audio = match unsafe { load_audio(file, keep_alive_of(&model)) } {
+        Ok(Some(model)) => Ok(Audio {
+            model: Arc::new(model),
+            begin: "<|audio>",
+            end: "<audio|>",
+        }),
+        Ok(None) => Err("the projector has no audio encoder".to_string()),
+        Err(e) => Err(format!("the projector's audio encoder is unusable: {e}")),
+    };
     Ok(Projector {
         model: Arc::new(model),
         preprocess,
         image_begin,
         image_end,
         name,
+        audio,
     })
+}
+
+fn keep_alive_of(model: &VisionModel) -> Arc<dyn std::any::Any + Send + Sync> {
+    Arc::clone(model.keep_alive.as_ref().expect("set by load_parsed"))
+}
+
+/// The audio encoder's configuration the file describes, validated; None when
+/// it has no audio encoder.
+pub fn parse_audio_config(file: &Gguf) -> Result<Option<AudioConfig>> {
+    if file.get_bool("clip.has_audio_encoder") != Some(true) {
+        return Ok(None);
+    }
+    let kind = match file.get_str("clip.audio.projector_type") {
+        Some(b"gemma4a") => AudioKind::Gemma4A,
+        Some(b"gemma4ua") => AudioKind::Gemma4UA,
+        Some(other) => {
+            return fail(format!(
+                "audio projector type '{}' is not supported (gemma4a and gemma4ua are)",
+                String::from_utf8_lossy(other)
+            ));
+        }
+        None => return fail("missing metadata 'clip.audio.projector_type'"),
+    };
+    let output_dim = require_u32(file, "clip.audio.projection_dim")?;
+    if output_dim == 0 || output_dim > MAX_OUTPUT_DIM {
+        return fail("unsupported audio projection width");
+    }
+    // llama.cpp's constant for both (the files' layer_norm_epsilon is a conversion mistake).
+    let eps = 1e-6;
+    if kind == AudioKind::Gemma4UA {
+        return Ok(Some(AudioConfig {
+            kind,
+            feature_dim: GEMMA4UA_FRAME,
+            embedding_dim: GEMMA4UA_FRAME,
+            head_count: 0,
+            feed_forward_dim: 0,
+            layer_count: 0,
+            conv_channels: [0, 0],
+            conv_kernel: 0,
+            hidden_dim: GEMMA4UA_FRAME,
+            output_dim,
+            eps,
+        }));
+    }
+    let embd = require_u32(file, "clip.audio.embedding_length")?;
+    let heads = require_u32(file, "clip.audio.attention.head_count")?;
+    let ff = require_u32(file, "clip.audio.feed_forward_length")?;
+    let layers = require_u32(file, "clip.audio.block_count")?;
+    let mel = require_u32(file, "clip.audio.num_mel_bins")?;
+    if embd == 0 || embd > MAX_VISION_EMBD || heads == 0 || embd % heads != 0 || embd / heads > MAX_VISION_HEAD_DIM {
+        return fail("unsupported audio embedding width or head count");
+    }
+    if embd % 2 != 0 {
+        return fail("the audio embedding width must be even (sine and cosine halves)");
+    }
+    if ff == 0 || ff > MAX_VISION_FF || layers == 0 || layers > MAX_VISION_LAYERS {
+        return fail("unsupported audio MLP width or block count");
+    }
+    if mel == 0 || mel > MAX_MEL_BINS {
+        return fail("the mel bin count must be in [1, 256]");
+    }
+    // The shapes the metadata does not give: the convolutions' channels, the
+    // depthwise kernel, the conformer's output width.
+    let dims = |name: &str| -> Result<Vec<u64>> {
+        match file.tensor(name) {
+            Some(t) => Ok(t.dims.clone()),
+            None => fail(format!("missing tensor '{name}'")),
+        }
+    };
+    let conv0 = dims("a.conv1d.0.weight")?;
+    let conv1 = dims("a.conv1d.1.weight")?;
+    let channels_ok = |c: u64| c > 0 && c <= MAX_CONV_CHANNELS;
+    if conv0.len() != 4 || conv0[..3] != [3, 3, 1] || !channels_ok(conv0[3]) {
+        return fail("tensor 'a.conv1d.0.weight' is not a 3 x 3 convolution of one channel");
+    }
+    if conv1.len() != 4 || conv1[..3] != [3, 3, conv0[3]] || !channels_ok(conv1[3]) {
+        return fail("tensor 'a.conv1d.1.weight' is not a 3 x 3 convolution of the first's channels");
+    }
+    let dw = dims("a.blk.0.conv_dw.weight")?;
+    if dw.len() != 2 || dw[0] == 0 || dw[0] > MAX_CONV_KERNEL || dw[1] != u64::from(embd) {
+        return fail("tensor 'a.blk.0.conv_dw.weight' is not a depthwise kernel of the width");
+    }
+    let out = dims("a.pre_encode.out.weight")?;
+    if out.len() != 2 || out[0] != u64::from(embd) || out[1] == 0 || out[1] > u64::from(MAX_VISION_EMBD) {
+        return fail("tensor 'a.pre_encode.out.weight' has an unexpected shape");
+    }
+    Ok(Some(AudioConfig {
+        kind,
+        feature_dim: mel,
+        embedding_dim: embd,
+        head_count: heads,
+        feed_forward_dim: ff,
+        layer_count: layers,
+        conv_channels: [conv0[3] as u32, conv1[3] as u32],
+        conv_kernel: dw[0] as u32,
+        hidden_dim: out[1] as u32,
+        output_dim,
+        eps,
+    }))
+}
+
+/// Loads and checks the audio encoder, if the file has one.
+///
+/// # Safety
+/// As `load_parsed`.
+unsafe fn load_audio(file: &Gguf, keep_alive: Arc<dyn std::any::Any + Send + Sync>) -> Result<Option<AudioModel>> {
+    let Some(config) = parse_audio_config(file)? else {
+        return Ok(None);
+    };
+    let mut l = Loader {
+        file,
+        owned: Vec::new(),
+    };
+    let mut m = AudioModel {
+        conv: [Floats::EMPTY; 2],
+        conv_norm: [Floats::EMPTY; 2],
+        input_projection: Linear::NONE,
+        layers: Vec::new(),
+        output_projection: Linear::NONE,
+        soft_emb_norm: Floats::EMPTY,
+        projection: Linear::NONE,
+        owned: Vec::new(),
+        keep_alive: None,
+        config,
+    };
+    let c = m.config.clone();
+    match c.kind {
+        AudioKind::Gemma4UA => {
+            // llama.cpp's gemma4ua multiplies without clamps.
+            m.projection = l.linear(
+                "mm.a.input_projection",
+                c.output_dim as usize,
+                c.feature_dim as usize,
+                false,
+            )?;
+        }
+        AudioKind::Gemma4A => load_gemma4a(&mut l, &mut m)?,
+    }
+    m.owned = std::mem::take(&mut l.owned);
+    m.keep_alive = Some(keep_alive);
+    Ok(Some(m))
+}
+
+fn load_gemma4a(l: &mut Loader, m: &mut AudioModel) -> Result<()> {
+    let c = m.config.clone();
+    let embd = c.embedding_dim as usize;
+    let ff = c.feed_forward_dim as usize;
+    let d = c.head_dim();
+    let kernel = c.conv_kernel as usize;
+    // What llama.cpp's graph would also use that no file has: refused rather than ignored.
+    let mut unsupported = vec![
+        "a.conv1d.0.bias".to_string(),
+        "a.conv1d.1.bias".to_string(),
+        "a.input_projection.bias".to_string(),
+    ];
+    for i in 0..c.layer_count {
+        for part in ["per_dim_k_scale.weight", "attn_out.bias", "conv_dw.bias"] {
+            unsupported.push(format!("a.blk.{i}.{part}"));
+        }
+    }
+    if let Some(name) = unsupported.iter().find(|n| l.file.tensor(n).is_some()) {
+        return fail(format!("tensor '{name}' is not supported"));
+    }
+    let mut channels = 1usize;
+    let mut freq = c.feature_dim as usize;
+    for i in 0..2 {
+        let out = c.conv_channels[i] as usize;
+        let t = l.tensor(&format!("a.conv1d.{i}.weight"))?;
+        m.conv[i] = l.floats(t, out * channels * 9)?;
+        m.conv_norm[i] = l.vector(&format!("a.conv1d.{i}.norm.weight"), out)?;
+        channels = out;
+        freq = brisk_engine::audio::conv_out(freq);
+    }
+    m.input_projection = l.clamped("a.input_projection", embd, channels * freq)?;
+    for i in 0..c.layer_count {
+        let n = |s: &str| format!("a.blk.{i}.{s}");
+        let dw = {
+            let name = n("conv_dw.weight");
+            let t = l.tensor(&name)?;
+            if t.dims != [kernel as u64, embd as u64] {
+                return fail(format!("tensor '{name}' has an unexpected shape"));
+            }
+            l.floats(t, kernel * embd)?
+        };
+        m.layers.push(AudioLayer {
+            ffn_norm: l.vector(&n("ffn_norm.weight"), embd)?,
+            ffn_up: l.clamped(&n("ffn_up"), ff, embd)?,
+            ffn_down: l.clamped(&n("ffn_down"), embd, ff)?,
+            ffn_post_norm: l.vector(&n("ffn_post_norm.weight"), embd)?,
+            attn_pre_norm: l.vector(&n("attn_pre_norm.weight"), embd)?,
+            q: l.clamped(&n("attn_q"), embd, embd)?,
+            k: l.clamped(&n("attn_k"), embd, embd)?,
+            v: l.clamped(&n("attn_v"), embd, embd)?,
+            per_dim_scale: l.vector(&n("per_dim_scale.weight"), d)?,
+            k_rel: l.clamped(&n("attn_k_rel"), embd, embd)?,
+            out: l.clamped(&n("attn_out"), embd, embd)?,
+            attn_post_norm: l.vector(&n("attn_post_norm.weight"), embd)?,
+            // The GGUF names of the two convolution norms are swapped (llama.cpp loads them crosswise).
+            conv_pre_norm: l.vector(&n("conv_norm.weight"), embd)?,
+            conv_pw1: l.clamped(&n("conv_pw1"), 2 * embd, embd)?,
+            conv_dw: dw,
+            conv_post_norm: l.vector(&n("norm_conv.weight"), embd)?,
+            conv_pw2: l.clamped(&n("conv_pw2"), embd, embd)?,
+            ffn_norm_1: l.vector(&n("ffn_norm_1.weight"), embd)?,
+            ffn_up_1: l.clamped(&n("ffn_up_1"), ff, embd)?,
+            ffn_down_1: l.clamped(&n("ffn_down_1"), embd, ff)?,
+            ffn_post_norm_1: l.vector(&n("ffn_post_norm_1.weight"), embd)?,
+            ln2: l.vector(&n("ln2.weight"), embd)?,
+        });
+    }
+    let hidden = c.hidden_dim as usize;
+    m.output_projection = l.clamped("a.pre_encode.out", hidden, embd)?;
+    m.output_projection.bias = l.vector("a.pre_encode.out.bias", hidden)?;
+    if l.file.tensor("mm.a.soft_emb_norm.weight").is_some() {
+        m.soft_emb_norm = l.vector("mm.a.soft_emb_norm.weight", hidden)?;
+    }
+    m.projection = l.clamped("mm.a.input_projection", c.output_dim as usize, hidden)?;
+    Ok(())
 }
 
 /// A model with only the configuration (the parts filled in by the loaders).
@@ -818,6 +1072,24 @@ fn load_qwen(l: &mut Loader, config: VisionConfig) -> Result<VisionModel> {
 }
 
 impl Projector {
+    /// The audio encoder, if the language model can take its rows.
+    pub fn audio_for(&self, c: &ModelConfig) -> Result<&Audio> {
+        let audio = match &self.audio {
+            Ok(a) => a,
+            Err(e) => return fail(e),
+        };
+        if c.architecture != Architecture::Gemma4 || c.mtp {
+            return fail("an audio projector is for Gemma 4 models");
+        }
+        if audio.model.config.output_dim != c.embedding_dim {
+            return fail(format!(
+                "the projector's audio output ({}) does not match the model's embedding width ({})",
+                audio.model.config.output_dim, c.embedding_dim
+            ));
+        }
+        Ok(audio)
+    }
+
     /// Whether the language model can take this projector's images.
     pub fn check_model(&self, c: &ModelConfig) -> Result<()> {
         let kind = self.model.config.kind;
@@ -1552,6 +1824,238 @@ mod tests {
         }
     }
 
+    /// A tiny gemma4a on a gemma4v file: 16 mel bins, convolutions of 4 and 3 channels (12 values a
+    /// row), width 12, 2 heads, MLP 20, 1 block, depthwise kernel 5, hidden 10, output 8.
+    fn tiny_gemma4a() -> Builder {
+        let mut b = tiny_gemma4v()
+            .set("clip.audio.embedding_length", Val::U32(12))
+            .set("clip.audio.attention.head_count", Val::U32(2))
+            .set("clip.audio.feed_forward_length", Val::U32(20))
+            .set("clip.audio.block_count", Val::U32(1))
+            .set("clip.audio.num_mel_bins", Val::U32(16))
+            .set("clip.audio.projection_dim", Val::U32(8))
+            .tensor("a.conv1d.0.weight", &[3, 3, 1, 4], 0)
+            .tensor("a.conv1d.0.norm.weight", &[4], 0)
+            .tensor("a.conv1d.1.weight", &[3, 3, 4, 3], 0)
+            .tensor("a.conv1d.1.norm.weight", &[3], 0)
+            .tensor("a.input_projection.weight", &[12, 12], 0)
+            .tensor("a.pre_encode.out.weight", &[12, 10], 1)
+            .tensor("a.pre_encode.out.bias", &[10], 0)
+            .tensor("mm.a.input_projection.weight", &[10, 8], 1);
+        for (name, dims) in [
+            ("ffn_norm.weight", vec![12]),
+            ("ffn_up.weight", vec![12, 20]),
+            ("ffn_down.weight", vec![20, 12]),
+            ("ffn_post_norm.weight", vec![12]),
+            ("attn_pre_norm.weight", vec![12]),
+            ("attn_q.weight", vec![12, 12]),
+            ("attn_k.weight", vec![12, 12]),
+            ("attn_v.weight", vec![12, 12]),
+            ("attn_out.weight", vec![12, 12]),
+            ("attn_k_rel.weight", vec![12, 12]),
+            ("per_dim_scale.weight", vec![6]),
+            ("attn_post_norm.weight", vec![12]),
+            ("conv_norm.weight", vec![12]),
+            ("conv_pw1.weight", vec![12, 24]),
+            ("conv_dw.weight", vec![5, 12]),
+            ("norm_conv.weight", vec![12]),
+            ("conv_pw2.weight", vec![12, 12]),
+            ("ffn_norm_1.weight", vec![12]),
+            ("ffn_up_1.weight", vec![12, 20]),
+            ("ffn_down_1.weight", vec![20, 12]),
+            ("ffn_post_norm_1.weight", vec![12]),
+            ("ln2.weight", vec![12]),
+        ] {
+            let k = if dims.len() == 2 && !name.starts_with("conv_dw") {
+                1
+            } else {
+                0
+            };
+            b = b.tensor(&format!("a.blk.0.{name}"), &dims, k);
+        }
+        b.valued("a.blk.0.ffn_up.input_min", &[1], &[-1.5])
+            .valued("a.blk.0.ffn_up.output_max", &[1], &[2.0])
+    }
+
+    /// A tiny gemma4ua on a gemma4uv file: frames of 640, output 8.
+    fn tiny_gemma4ua() -> Builder {
+        tiny_gemma4uv()
+            .untensor("a.blk.0.attn_q.weight")
+            .set("clip.audio.projector_type", Val::Str("gemma4ua"))
+            .set("clip.audio.projection_dim", Val::U32(8))
+            .set("clip.audio.block_count", Val::U32(0))
+            .tensor("mm.a.input_projection.weight", &[640, 8], 1)
+    }
+
+    #[test]
+    fn parses_loads_and_encodes_audio() {
+        let samples: Vec<f32> = (0..7000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        for (b, rows) in [(tiny_gemma4a(), 11), (tiny_gemma4ua(), 11)] {
+            let p = b.load("audio").unwrap();
+            let a = p.audio.as_ref().unwrap();
+            assert_eq!((a.begin, a.end), ("<|audio>", "<audio|>"));
+            let c = &a.model.config;
+            assert_eq!(crate::audio::rows_for(samples.len(), c), rows, "{:?}", c.kind);
+            let mut enc = crate::multimodal::audio_encoder_for(a, 2, None).unwrap();
+            let e = crate::multimodal::encode_audio(a, &samples, &mut *enc, 2).unwrap();
+            assert_eq!((e.embeddings.width, e.embeddings.dim, e.segments), (rows, 8, 1));
+            assert!(e.embeddings.data.iter().all(|v| v.is_finite()));
+        }
+        let p = tiny_gemma4a().load("audio-clamp").unwrap();
+        let m = &p.audio.as_ref().unwrap().model;
+        assert_eq!(
+            (m.config.conv_channels, m.config.conv_kernel, m.config.hidden_dim),
+            ([4, 3], 5, 10)
+        );
+        let up = m.layers[0].ffn_up.clamp.unwrap();
+        assert_eq!((up.in_min, up.out_max), (-1.5, 2.0));
+        assert!(m.layers[0].ffn_down.clamp.is_none());
+        // no audio encoder, or an unsupported one: images still load
+        let none = tiny_gemma4v().load("no-audio").unwrap();
+        assert!(none.audio.as_ref().err().unwrap().contains("unusable"));
+        let p = tiny_inkling().load("ink-audio").unwrap();
+        assert!(p.audio.as_ref().err().unwrap().contains("no audio encoder"));
+        let p = tiny_gemma4a()
+            .set("clip.audio.projector_type", Val::Str("whisper"))
+            .load("whisper")
+            .unwrap();
+        assert!(p.audio.as_ref().err().unwrap().contains("'whisper' is not supported"));
+    }
+
+    #[test]
+    fn hostile_audio_parts_fail_cleanly_and_keep_images() {
+        let cases: Vec<(Builder, &str)> = vec![
+            (
+                tiny_gemma4a().unset("clip.audio.projector_type"),
+                "missing metadata 'clip.audio.projector_type'",
+            ),
+            (
+                tiny_gemma4a().unset("clip.audio.projection_dim"),
+                "missing metadata 'clip.audio.projection_dim'",
+            ),
+            (
+                tiny_gemma4a().set("clip.audio.projection_dim", Val::U32(0)),
+                "projection width",
+            ),
+            (
+                tiny_gemma4a().set("clip.audio.attention.head_count", Val::U32(0)),
+                "head count",
+            ),
+            (
+                tiny_gemma4a().set("clip.audio.attention.head_count", Val::U32(5)),
+                "head count",
+            ),
+            (
+                tiny_gemma4a().set("clip.audio.embedding_length", Val::U32(1 << 20)),
+                "head count",
+            ),
+            (
+                tiny_gemma4a()
+                    .set("clip.audio.embedding_length", Val::U32(9))
+                    .set("clip.audio.attention.head_count", Val::U32(1)),
+                "even",
+            ),
+            (tiny_gemma4a().set("clip.audio.block_count", Val::U32(0)), "block count"),
+            (
+                tiny_gemma4a().set("clip.audio.block_count", Val::U32(1 << 20)),
+                "block count",
+            ),
+            (
+                tiny_gemma4a().set("clip.audio.feed_forward_length", Val::U32(0)),
+                "MLP width",
+            ),
+            (tiny_gemma4a().set("clip.audio.num_mel_bins", Val::U32(0)), "mel bin"),
+            (tiny_gemma4a().set("clip.audio.num_mel_bins", Val::U32(300)), "mel bin"),
+            (
+                tiny_gemma4a().untensor("a.conv1d.0.weight"),
+                "missing tensor 'a.conv1d.0.weight'",
+            ),
+            (
+                tiny_gemma4a().tensor("a.conv1d.0.weight", &[3, 3, 2, 4], 0),
+                "one channel",
+            ),
+            (
+                tiny_gemma4a().tensor("a.conv1d.0.weight", &[3, 3, 1, 1 << 20], 0),
+                "one channel",
+            ),
+            (
+                tiny_gemma4a().tensor("a.conv1d.1.weight", &[3, 3, 5, 3], 0),
+                "first's channels",
+            ),
+            (
+                tiny_gemma4a().tensor("a.blk.0.conv_dw.weight", &[100, 12], 0),
+                "depthwise",
+            ),
+            (
+                tiny_gemma4a().tensor("a.blk.0.conv_dw.weight", &[5, 11], 0),
+                "depthwise",
+            ),
+            (
+                tiny_gemma4a().tensor("a.pre_encode.out.weight", &[11, 10], 1),
+                "a.pre_encode.out.weight",
+            ),
+            (
+                tiny_gemma4a().tensor("a.input_projection.weight", &[13, 12], 0),
+                "unexpected shape",
+            ),
+            (
+                tiny_gemma4a().tensor("a.blk.0.per_dim_scale.weight", &[12], 0),
+                "unexpected shape",
+            ),
+            (
+                tiny_gemma4a().untensor("a.blk.0.ln2.weight"),
+                "missing tensor 'a.blk.0.ln2.weight'",
+            ),
+            (
+                tiny_gemma4a().untensor("a.pre_encode.out.bias"),
+                "missing tensor 'a.pre_encode.out.bias'",
+            ),
+            (
+                tiny_gemma4a().tensor("mm.a.input_projection.weight", &[10, 9], 1),
+                "unexpected shape",
+            ),
+            (
+                tiny_gemma4a().tensor("a.conv1d.0.bias", &[4], 0),
+                "'a.conv1d.0.bias' is not supported",
+            ),
+            (
+                tiny_gemma4a().tensor("a.blk.0.per_dim_k_scale.weight", &[6], 0),
+                "is not supported",
+            ),
+            (
+                tiny_gemma4a().valued("a.blk.0.attn_q.input_min", &[1], &[5.0]).valued(
+                    "a.blk.0.attn_q.input_max",
+                    &[1],
+                    &[1.0],
+                ),
+                "not ranges",
+            ),
+            (
+                tiny_gemma4ua().tensor("mm.a.input_projection.weight", &[128, 8], 1),
+                "unexpected shape",
+            ),
+            (
+                tiny_gemma4ua().untensor("mm.a.input_projection.weight"),
+                "missing tensor",
+            ),
+        ];
+        for (i, (b, want)) in cases.into_iter().enumerate() {
+            let p = match b.load(&format!("abad{i}")) {
+                Ok(p) => p,
+                Err(e) => panic!("case {i}: the images failed too: {e}"),
+            };
+            let e = match &p.audio {
+                Ok(_) => panic!("case {i}: audio loaded"),
+                Err(e) => e,
+            };
+            assert!(
+                e.contains("unusable") && e.contains(want),
+                "case {i}: {e:?} lacks {want:?}"
+            );
+            assert_eq!(p.model.config.output_dim, 8);
+        }
+    }
+
     /// Writes the tiny projectors as fuzz seeds (BRISK_WRITE_SEEDS=<dir> cargo test -- --ignored seeds).
     #[test]
     #[ignore]
@@ -1567,6 +2071,11 @@ mod tests {
             ),
             ("gemma4uv_projector.gguf", tiny_gemma4uv()),
             ("inkling2v_projector.gguf", tiny_inkling()),
+            (
+                "gemma4a_projector.gguf",
+                tiny_gemma4a().tensor("v.position_embd.weight", &[16, 1536, 2], 0),
+            ),
+            ("gemma4ua_projector.gguf", tiny_gemma4ua()),
         ] {
             assert!(b.config().is_ok());
             std::fs::write(dir.join(name), b.bytes()).unwrap();

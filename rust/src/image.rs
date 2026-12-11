@@ -49,6 +49,11 @@ fn check_size(width: usize, height: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the bytes start with a PNG or JPEG signature.
+pub fn is_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+}
+
 /// Decodes a PNG or JPEG file (recognised by its signature) to RGB.
 pub fn decode(bytes: &[u8]) -> Result<Rgb, String> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {

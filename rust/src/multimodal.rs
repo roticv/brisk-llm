@@ -1,5 +1,7 @@
-//! Prompts with images, as llama.cpp's libmtmd builds them: the text holds a
-//! marker (`MARKER`) where each image goes; each marker becomes the
+//! Prompts with images and audio, as llama.cpp's libmtmd builds them: the text holds a
+//! marker (`MARKER`) where each image or audio clip goes (in order); an audio
+//! marker becomes `<|audio>`, the clip's rows (each 30 s segment encoded on
+//! its own, for gemma4a) and `<audio|>`; an image marker becomes the
 //! projector's opening text (Qwen: `<|vision_start|>`, Gemma 4: `<|image>`,
 //! Inkling: `<|content_image|>`), the image's rows, and its closing text
 //! (`<|vision_end|>`, `<image|>`, none), the text around tokenized piece by
@@ -12,22 +14,38 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use brisk_engine::Token;
-use brisk_engine::engine::{Engine, ImageInput};
+use brisk_engine::audio::{AudioEncoder, CpuAudioEncoder, Features};
+use brisk_engine::engine::{AudioInput, Engine, ImageInput};
 use brisk_engine::vision::{CpuEncoder, Embeddings, Encoder, ImageEncoder, Pixels, ProjectorKind};
 
+use crate::audio;
 use crate::image::{self, Rgb};
 use crate::metal::MetalBackend;
-use crate::projector::Projector;
+use crate::projector::{Audio, Projector};
 use crate::tokenizer::Tokenizer;
 
 /// Where an image goes in a prompt's text (libmtmd's default marker).
 pub const MARKER: &[u8] = b"<__media__>";
 
-/// A prompt's parts in order: text tokens, or an image (its index).
+/// A prompt's parts in order: text tokens, or a medium (its index).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Piece {
     Tokens(Vec<Token>),
-    Image(usize),
+    Media(usize),
+}
+
+/// What a medium is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Image,
+    Audio,
+}
+
+/// An encoded medium: its rows and what it is.
+#[derive(Debug, Clone)]
+pub struct Rows {
+    pub kind: Kind,
+    pub embeddings: Embeddings,
 }
 
 /// The marker's occurrences in `text`.
@@ -35,15 +53,22 @@ pub fn count_markers(text: &[u8]) -> usize {
     text.windows(MARKER.len()).filter(|w| *w == MARKER).count()
 }
 
-/// Splits a rendered prompt at its markers into pieces: image i at the i-th
-/// marker, wrapped in the projector's opening and closing text. A BOS (when
-/// the tokenizer has one) starts the first piece.
-pub fn tokenize(tokenizer: &Tokenizer, text: &[u8], projector: &Projector) -> Vec<Piece> {
-    tokenize_at(tokenizer, text, MARKER, projector)
+/// Splits a rendered prompt at its markers into pieces: medium i (of kind
+/// kinds[i]; past its end, an image) at the i-th marker, wrapped in the
+/// projector's opening and closing text for its kind. A BOS (when the
+/// tokenizer has one) starts the first piece.
+pub fn tokenize(tokenizer: &Tokenizer, text: &[u8], projector: &Projector, kinds: &[Kind]) -> Vec<Piece> {
+    tokenize_at(tokenizer, text, MARKER, projector, kinds)
 }
 
 /// As `tokenize`, with another marker.
-pub fn tokenize_at(tokenizer: &Tokenizer, text: &[u8], marker: &[u8], projector: &Projector) -> Vec<Piece> {
+pub fn tokenize_at(
+    tokenizer: &Tokenizer,
+    text: &[u8],
+    marker: &[u8],
+    projector: &Projector,
+    kinds: &[Kind],
+) -> Vec<Piece> {
     let split;
     let text = if projector.model.config.kind == ProjectorKind::Inkling2V {
         split = split_media_blocks(text, marker);
@@ -65,11 +90,15 @@ pub fn tokenize_at(tokenizer: &Tokenizer, text: &[u8], marker: &[u8], projector:
         let Some(at) = at else {
             break;
         };
-        tokenizer.encode_into(projector.image_begin.as_bytes(), true, &mut current);
+        let (begin, end) = match (kinds.get(image), &projector.audio) {
+            (Some(Kind::Audio), Ok(a)) => (a.begin, a.end),
+            _ => (projector.image_begin, projector.image_end),
+        };
+        tokenizer.encode_into(begin.as_bytes(), true, &mut current);
         pieces.push(Piece::Tokens(std::mem::take(&mut current)));
-        pieces.push(Piece::Image(image));
+        pieces.push(Piece::Media(image));
         image += 1;
-        tokenizer.encode_into(projector.image_end.as_bytes(), true, &mut current);
+        tokenizer.encode_into(end.as_bytes(), true, &mut current);
         rest = &rest[at + marker.len()..];
     }
     if !current.is_empty() {
@@ -200,27 +229,31 @@ pub fn encode(projector: &Projector, img: &Rgb, encoder: &mut dyn ImageEncoder) 
     })
 }
 
+/// Appends an encoded medium's rows to a session; the logits after them.
+pub fn eval_rows<'s>(session: &'s mut (dyn Engine + Send), rows: &Rows) -> Result<&'s [f32], String> {
+    let e = &rows.embeddings;
+    match rows.kind {
+        Kind::Image => session.eval_image(&ImageInput {
+            rows: &e.data,
+            width: e.width,
+            height: e.height,
+            bidirectional: e.bidirectional,
+        }),
+        Kind::Audio => session.eval_audio(&AudioInput {
+            rows: &e.data,
+            count: e.rows(),
+        }),
+    }
+    .map_err(|e| e.0)
+}
+
 /// Evaluates a prompt's pieces in order; returns the logits after the last.
-pub fn eval<'s>(
-    session: &'s mut (dyn Engine + Send),
-    pieces: &[Piece],
-    images: &[Embeddings],
-) -> Result<&'s [f32], String> {
+pub fn eval<'s>(session: &'s mut (dyn Engine + Send), pieces: &[Piece], media: &[Rows]) -> Result<&'s [f32], String> {
     let mut last: Option<(*const f32, usize)> = None;
     for piece in pieces {
         let logits = match piece {
             Piece::Tokens(tokens) => session.eval(tokens).map_err(|e| e.0)?,
-            Piece::Image(i) => {
-                let e = &images[*i];
-                session
-                    .eval_image(&ImageInput {
-                        rows: &e.data,
-                        width: e.width,
-                        height: e.height,
-                        bidirectional: e.bidirectional,
-                    })
-                    .map_err(|e| e.0)?
-            }
+            Piece::Media(i) => eval_rows(session, &media[*i])?,
         };
         last = Some((logits.as_ptr(), logits.len()));
     }
@@ -232,15 +265,71 @@ pub fn eval<'s>(
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
-/// The tokens a prompt's pieces take in the session.
-pub fn token_count(pieces: &[Piece], images: &[(usize, usize)]) -> usize {
+/// The tokens a prompt's pieces take in the session (media[i]: medium i's rows).
+pub fn token_count(pieces: &[Piece], media: &[usize]) -> usize {
     pieces
         .iter()
         .map(|p| match p {
             Piece::Tokens(t) => t.len(),
-            Piece::Image(i) => images[*i].0 * images[*i].1,
+            Piece::Media(i) => media[*i],
         })
         .sum()
+}
+
+/// The audio encoder for a projector's audio: the GPU's when `gpu` has one,
+/// else the CPU's (also with BRISK_CPU_AUDIO_ENCODER set: diagnostics).
+pub fn audio_encoder_for(
+    audio: &Audio,
+    threads: usize,
+    gpu: Option<MetalBackend>,
+) -> Result<Box<dyn AudioEncoder + Send>, String> {
+    let gpu = gpu.filter(|_| std::env::var_os("BRISK_CPU_AUDIO_ENCODER").is_none());
+    if let Some(make) = gpu.and_then(|b| b.audio_encoder) {
+        return make(&audio.model).map_err(|e| e.0);
+    }
+    Ok(Box::new(CpuAudioEncoder {
+        model: Arc::clone(&audio.model),
+        encoder: Encoder::new(threads),
+    }))
+}
+
+/// An encoded audio clip and what it took.
+pub struct EncodedAudio {
+    pub embeddings: Embeddings,
+    pub segments: usize,
+    pub seconds: f64,
+}
+
+/// Preprocesses and encodes a decoded clip (mono samples at
+/// `audio::SAMPLE_RATE`): each segment on its own, the rows concatenated.
+pub fn encode_audio(
+    audio: &Audio,
+    samples: &[f32],
+    encoder: &mut dyn AudioEncoder,
+    threads: usize,
+) -> Result<EncodedAudio, String> {
+    let start = Instant::now();
+    let c = &audio.model.config;
+    let segments = audio::segments(samples.len(), c.kind);
+    if segments.is_empty() {
+        return Err("audio: the clip is too short to encode".to_string());
+    }
+    let mut out = Embeddings {
+        dim: c.output_dim as usize,
+        height: 1,
+        ..Embeddings::default()
+    };
+    for &(s, e) in &segments {
+        let (data, frames) = audio::features(&samples[s..e], c, threads);
+        let rows = encoder.encode(&Features { data: &data, frames }).map_err(|e| e.0)?;
+        out.data.extend_from_slice(&rows.data);
+        out.width += rows.width;
+    }
+    Ok(EncodedAudio {
+        embeddings: out,
+        segments: segments.len(),
+        seconds: start.elapsed().as_secs_f64(),
+    })
 }
 
 #[cfg(test)]

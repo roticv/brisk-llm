@@ -123,7 +123,12 @@ pub fn serve(options: Options, metal: Option<MetalBackend>) -> Result<(), Fail> 
         let p = crate::projector::load(&String::from_utf8_lossy(&options.mmproj)).map_err(String::into_bytes)?;
         let file = Gguf::parse(engine.gguf_bytes()).map_err(|e| e.to_string().into_bytes())?;
         let config = crate::model::parse_config(&file).map_err(String::into_bytes)?;
+        let mut p = p;
         p.check_model(&config).map_err(String::into_bytes)?;
+        // Audio the model cannot take is refused per request, with the reason.
+        if let Err(e) = p.audio_for(&config) {
+            p.audio = Err(e);
+        }
         Some(Arc::new(p))
     };
     let context = engine.load(options.threads, options.gpu, options.max_context)?;

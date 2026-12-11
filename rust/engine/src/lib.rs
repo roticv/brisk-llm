@@ -18,6 +18,7 @@
 #![allow(clippy::too_many_arguments)] // the forward passes pass shapes around as the C++ did
 #![allow(clippy::needless_range_loop)] // the loops index several parallel buffers in step, as the C++ did
 
+pub mod audio;
 pub mod config;
 mod cxx;
 pub mod engine;

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use brisk_engine::engine::ImageInput;
+use brisk_engine::audio::AudioEncoder;
 use brisk_engine::session::Session;
 use brisk_engine::vision::{Embeddings, ImageEncoder};
 
@@ -36,6 +36,7 @@ pub struct Engine {
     /// The vision projector, and the CPU threads and backend its encoder runs on.
     pub projector: Option<Arc<Projector>>,
     encoder: Option<Box<dyn ImageEncoder + Send>>,
+    audio_encoder: Option<Box<dyn AudioEncoder + Send>>,
     threads: usize,
     gpu: bool,
     /// The logits of the last eval, as the session returned them: valid until
@@ -58,6 +59,7 @@ impl Engine {
             session: None,
             projector: None,
             encoder: None,
+            audio_encoder: None,
             threads: 1,
             gpu: false,
             logits: (std::ptr::null(), 0),
@@ -118,17 +120,28 @@ impl Engine {
         Ok(())
     }
 
-    /// Appends an image's rows; the logits after them are kept for `sample`.
-    pub fn eval_image(&mut self, e: &Embeddings) -> Result<(), Fail> {
-        let image = ImageInput {
-            rows: &e.data,
-            width: e.width,
-            height: e.height,
-            bidirectional: e.bidirectional,
-        };
-        let logits = self.session().eval_image(&image).map_err(|e| fail(e.0))?;
+    /// Appends a medium's rows; the logits after them are kept for `sample`.
+    pub fn eval_rows(&mut self, rows: &multimodal::Rows) -> Result<(), Fail> {
+        let logits = multimodal::eval_rows(&mut **self.session(), rows).map_err(fail)?;
         self.logits = (logits.as_ptr(), logits.len());
         Ok(())
+    }
+
+    /// Encodes a decoded audio clip with the projector (its encoder made on first use).
+    pub fn encode_audio(&mut self, samples: &[f32]) -> Result<Embeddings, Fail> {
+        let Some(p) = &self.projector else {
+            return Err(fail("no projector"));
+        };
+        let a = p.audio.as_ref().map_err(|e| fail(e.clone()))?;
+        if self.audio_encoder.is_none() {
+            self.audio_encoder = Some(
+                multimodal::audio_encoder_for(a, self.threads, if self.gpu { self.metal } else { None })
+                    .map_err(fail)?,
+            );
+        }
+        let encoder = self.audio_encoder.as_deref_mut().expect("made above");
+        let encoded = multimodal::encode_audio(a, samples, encoder, self.threads).map_err(fail)?;
+        Ok(encoded.embeddings)
     }
 
     /// Encodes a decoded image with the projector (its encoder made on first use).

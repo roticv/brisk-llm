@@ -37,6 +37,15 @@ pub struct ImageInput<'a> {
     pub bidirectional: bool,
 }
 
+/// An audio clip's rows in the model's embedding space (an audio encoder's
+/// output, `crate::audio`): one row per position, in time order, attended
+/// causally.
+#[derive(Clone, Copy, Debug)]
+pub struct AudioInput<'a> {
+    pub rows: &'a [f32],
+    pub count: usize,
+}
+
 pub trait Engine {
     /// Appends tokens to the sequence and returns the logits for the token
     /// after the last one. Fails past the session's context length.
@@ -61,6 +70,13 @@ pub trait Engine {
     /// Models without image input fail.
     fn eval_image(&mut self, _image: &ImageInput) -> Result<&[f32]> {
         Err(Error("this model does not take image input".to_string()))
+    }
+
+    /// Appends an audio clip: its rows take the places of `count` tokens (one
+    /// position each, causal, as llama.cpp's Gemma 4 takes audio), and the
+    /// logits after the last are returned. Models without audio input fail.
+    fn eval_audio(&mut self, _audio: &AudioInput) -> Result<&[f32]> {
+        Err(Error("this model does not take audio input".to_string()))
     }
 
     /// Forgets everything from `position` on, so the next eval continues there.

@@ -11,6 +11,7 @@
 //! quantised formats and CPU kernels are `brisk_kernels` (`kernels/`): crates
 //! of their own so that their hot loops build without overflow checks.
 
+pub mod audio;
 pub mod catalog;
 pub mod chat;
 mod cio;

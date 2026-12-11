@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use brisk_engine::config::{Architecture, ModelConfig};
-use brisk_engine::engine::{Engine, HiddenSink, ImageInput, MAX_SCORED_TOKENS};
+use brisk_engine::engine::{AudioInput, Engine, HiddenSink, ImageInput, MAX_SCORED_TOKENS};
 use brisk_engine::model::{Floats, HcMixer, Matrix, Model};
 use brisk_engine::mrope::Positions;
 use brisk_engine::{Result, Token};
@@ -3948,6 +3948,19 @@ impl Engine for Session {
             begin += count;
         }
         Ok(&self.logits_out)
+    }
+
+    fn eval_audio(&mut self, audio: &AudioInput) -> Result<&[f32]> {
+        // Gemma 4 takes audio rows as it takes a causal image's: one position each.
+        if self.model.config.architecture != Architecture::Gemma4 {
+            return Err(fail("this model does not take audio input"));
+        }
+        self.eval_image(&ImageInput {
+            rows: audio.rows,
+            width: audio.count,
+            height: 1,
+            bidirectional: false,
+        })
     }
 
     fn rollback(&mut self, position: usize) -> Result<()> {

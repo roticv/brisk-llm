@@ -15,7 +15,7 @@ use brisk_kernels::quant;
 use brisk_kernels::{BlockQ8_0, BlockQ8_K, WeightFormat};
 
 use crate::config::{Architecture, MAX_HEADS_PER_KV, MAX_SSM_STATE};
-use crate::engine::{Engine, HiddenSink, ImageInput, MAX_SCORED_TOKENS, Profile};
+use crate::engine::{AudioInput, Engine, HiddenSink, ImageInput, MAX_SCORED_TOKENS, Profile};
 use crate::model::{AlignedBytes, Matrix, Model, apply_rope_raw, embedding_row, rms_norm_raw};
 use crate::mrope::{self, Positions};
 use crate::pool::ThreadPool;
@@ -1566,6 +1566,19 @@ impl Engine for Session {
             begin += count;
         }
         Ok(&self.logits[..self.model.config.vocab_size as usize])
+    }
+
+    fn eval_audio(&mut self, audio: &AudioInput) -> Result<&[f32]> {
+        // Gemma 4 takes audio rows as it takes a causal image's: one position each.
+        if self.model.config.architecture != Architecture::Gemma4 {
+            return fail("this model does not take audio input");
+        }
+        self.eval_image(&ImageInput {
+            rows: audio.rows,
+            width: audio.count,
+            height: 1,
+            bidirectional: false,
+        })
     }
 
     fn rollback(&mut self, mut position: usize) -> Result<()> {

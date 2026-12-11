@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use brisk_engine::vision::Embeddings;
+use crate::multimodal;
 
 use crate::chat::json::{self, Json};
 use crate::chat::{self, find, find_from};
 use crate::tokenizer::{Token, Tokenizer};
 
 use super::engine::Engine;
-use super::request::{Fail, IMAGE_TOKEN, Request, RequestImage, object, string};
+use super::request::{Content, Fail, IMAGE_TOKEN, Request, RequestImage, object, string};
 
 /// The session and the tokens it holds.
 pub struct Session {
@@ -24,7 +24,7 @@ pub struct Session {
     /// The images among them: where each starts, and the image (its bytes say which).
     pub cached_images: Vec<(usize, Arc<RequestImage>)>,
     /// Encoded images kept for reuse (the latest few), by their files' bytes.
-    pub encoded: Vec<(Arc<RequestImage>, Arc<Embeddings>)>,
+    pub encoded: Vec<(Arc<RequestImage>, Arc<multimodal::Rows>)>,
 }
 
 /// Encoded images kept for a conversation's next turns.
@@ -48,7 +48,7 @@ fn image_starts(prompt: &[Token], images: &[Arc<RequestImage>]) -> Vec<(usize, A
     out
 }
 
-/// The tokens two prompts share from the start, images compared by their bytes
+/// The tokens two prompts share from the start, media compared by their kind and bytes
 /// (and never split: a prefix ends before an image or after it).
 fn common_prefix(
     a: &[Token],
@@ -67,6 +67,7 @@ fn common_prefix(
                 && *sb == i
                 && xa.width == xb.width
                 && xa.height == xb.height
+                && matches!(xa.content, Content::Audio(_)) == matches!(xb.content, Content::Audio(_))
                 && (Arc::ptr_eq(xa, xb) || xa.bytes == xb.bytes);
             if !same {
                 return i;
@@ -203,7 +204,16 @@ impl Session {
                 let rows = match reuse {
                     Some(rows) => rows,
                     None => {
-                        let rows = Arc::new(self.engine.encode(&img.rgb)?);
+                        let rows = Arc::new(match &img.content {
+                            Content::Image(rgb) => multimodal::Rows {
+                                kind: multimodal::Kind::Image,
+                                embeddings: self.engine.encode(rgb)?,
+                            },
+                            Content::Audio(samples) => multimodal::Rows {
+                                kind: multimodal::Kind::Audio,
+                                embeddings: self.engine.encode_audio(samples)?,
+                            },
+                        });
                         if self.encoded.len() == ENCODED_KEPT {
                             self.encoded.remove(0);
                         }
@@ -211,7 +221,7 @@ impl Session {
                         rows
                     }
                 };
-                self.engine.eval_image(&rows)?;
+                self.engine.eval_rows(&rows)?;
                 i += img.width * img.height;
             } else {
                 let end = prompt[i..]
@@ -567,11 +577,11 @@ mod tests {
     fn image(bytes: &[u8], width: usize, height: usize) -> Arc<RequestImage> {
         Arc::new(RequestImage {
             bytes: bytes.to_vec(),
-            rgb: crate::image::Rgb {
+            content: Content::Image(crate::image::Rgb {
                 width: 1,
                 height: 1,
                 data: vec![0; 3],
-            },
+            }),
             width,
             height,
         })
@@ -602,6 +612,34 @@ mod tests {
         let two = [I, I, 7, I, I, I, I];
         let found = image_starts(&two, &[image(b"x", 2, 1), image(b"y", 2, 2)]);
         assert_eq!(found.iter().map(|(s, _)| *s).collect::<Vec<_>>(), vec![0, 3]);
+    }
+
+    #[test]
+    fn prefixes_compare_audio_by_its_bytes() {
+        const I: Token = IMAGE_TOKEN;
+        let clip = |bytes: &[u8], rows: usize| {
+            Arc::new(RequestImage {
+                bytes: bytes.to_vec(),
+                content: Content::Audio(vec![0.0; 640 * rows]),
+                width: rows,
+                height: 1,
+            })
+        };
+        let prompt = [1, I, I, I, 3];
+        let cached = [1, I, I, I, 4];
+        let at = |c: &Arc<RequestImage>| vec![(1usize, Arc::clone(c))];
+        // the same clip (its file's bytes) is reused, another clip of as many rows is not
+        assert_eq!(
+            common_prefix(&prompt, &at(&clip(b"a", 3)), &cached, &at(&clip(b"a", 3))),
+            4
+        );
+        assert_eq!(
+            common_prefix(&prompt, &at(&clip(b"a", 3)), &cached, &at(&clip(b"b", 3))),
+            1
+        );
+        // nor an image of the same bytes and rows (a different medium)
+        let as_image = image(b"a", 3, 1);
+        assert_eq!(common_prefix(&prompt, &at(&clip(b"a", 3)), &cached, &at(&as_image)), 1);
     }
 
     fn generated(text: &str, calls: &[&str]) -> Generated {

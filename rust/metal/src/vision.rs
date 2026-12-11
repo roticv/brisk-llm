@@ -26,15 +26,15 @@ use objc2_metal::{
 
 use crate::{Device, Pipeline, describe, fail};
 
-type Buffer = ProtocolObject<dyn MTLBuffer>;
-type Queue = ProtocolObject<dyn MTLCommandQueue>;
-type Encoder = ProtocolObject<dyn MTLComputeCommandEncoder>;
+pub(crate) type Buffer = ProtocolObject<dyn MTLBuffer>;
+pub(crate) type Queue = ProtocolObject<dyn MTLCommandQueue>;
+pub(crate) type Encoder = ProtocolObject<dyn MTLComputeCommandEncoder>;
 
-const VISION_SOURCE: &str = include_str!("../../../src/metal/vision.metal");
+pub(crate) const VISION_SOURCE: &str = include_str!("../../../src/metal/vision.metal");
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct GemmParams {
+pub(crate) struct GemmParams {
     n: u32,
     rows: u32,
     k: u32,
@@ -49,17 +49,17 @@ struct GemmParams {
     batch_a: u32,
     batch_w: u32,
     batch_c: u32,
-    clamp: u32,
-    in_lo: f32,
-    in_hi: f32,
-    out_lo: f32,
-    out_hi: f32,
+    pub(crate) clamp: u32,
+    pub(crate) in_lo: f32,
+    pub(crate) in_hi: f32,
+    pub(crate) out_lo: f32,
+    pub(crate) out_hi: f32,
 }
 
 impl GemmParams {
     /// No clamp (the clamp fields unused).
     #[allow(clippy::too_many_arguments)]
-    fn plain(
+    pub(crate) fn plain(
         n: usize,
         rows: usize,
         k: usize,
@@ -114,12 +114,12 @@ struct RopeParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct RmsParams {
-    dim: u32,
-    per: u32,
-    ld: u32,
-    has_w: u32,
-    eps: f32,
+pub(crate) struct RmsParams {
+    pub(crate) dim: u32,
+    pub(crate) per: u32,
+    pub(crate) ld: u32,
+    pub(crate) has_w: u32,
+    pub(crate) eps: f32,
 }
 
 #[repr(C)]
@@ -134,19 +134,19 @@ struct PoolParams {
 }
 
 /// A projection's weights on the GPU.
-struct GpuLinear {
-    weight: Retained<Buffer>,
+pub(crate) struct GpuLinear {
+    pub(crate) weight: Retained<Buffer>,
     /// 0 F32, 1 F16, 2 Q8_0 (as the kernel takes them).
-    kind: u32,
+    pub(crate) kind: u32,
     /// Elements (or Q8_0 blocks) per row.
-    ldw: u32,
-    bias: Option<Retained<Buffer>>,
-    rows: usize,
-    cols: usize,
-    clamp: Option<Clamp>,
+    pub(crate) ldw: u32,
+    pub(crate) bias: Option<Retained<Buffer>>,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) clamp: Option<Clamp>,
 }
 
-type Buf = Retained<Buffer>;
+pub(crate) type Buf = Retained<Buffer>;
 
 struct GpuLayer {
     ln1_w: Buf,
@@ -421,7 +421,7 @@ impl VisionEncoder {
     }
 }
 
-fn copy(device: &Device, ptr: *const u8, bytes: usize) -> Result<Retained<Buffer>> {
+pub(crate) fn copy(device: &Device, ptr: *const u8, bytes: usize) -> Result<Retained<Buffer>> {
     let Some(p) = NonNull::new(ptr.cast_mut().cast::<c_void>()) else {
         return Err(fail("an empty weight"));
     };
@@ -430,17 +430,17 @@ fn copy(device: &Device, ptr: *const u8, bytes: usize) -> Result<Retained<Buffer
         .ok_or_else(|| fail(format!("cannot allocate a GPU buffer of {bytes} bytes")))
 }
 
-fn set(enc: &Encoder, b: &Buffer, offset: usize, index: usize) {
+pub(crate) fn set(enc: &Encoder, b: &Buffer, offset: usize, index: usize) {
     // SAFETY: the buffers outlive the command buffer (each encode waits for it); offsets are within them.
     unsafe { enc.setBuffer_offset_atIndex(Some(b), offset, index) };
 }
 
-fn bytes<T: Copy>(enc: &Encoder, v: &T, index: usize) {
+pub(crate) fn bytes<T: Copy>(enc: &Encoder, v: &T, index: usize) {
     // SAFETY: `v` readable for its size; Metal copies the bytes.
     unsafe { enc.setBytes_length_atIndex(NonNull::from(v).cast::<c_void>(), size_of::<T>(), index) };
 }
 
-fn groups(enc: &Encoder, x: usize, y: usize, z: usize, size: usize) {
+pub(crate) fn groups(enc: &Encoder, x: usize, y: usize, z: usize, size: usize) {
     enc.dispatchThreadgroups_threadsPerThreadgroup(
         MTLSize {
             width: x,
@@ -455,7 +455,7 @@ fn groups(enc: &Encoder, x: usize, y: usize, z: usize, size: usize) {
     );
 }
 
-fn threads(enc: &Encoder, count: usize) {
+pub(crate) fn threads(enc: &Encoder, count: usize) {
     enc.dispatchThreads_threadsPerThreadgroup(
         MTLSize {
             width: count,

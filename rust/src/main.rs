@@ -31,6 +31,7 @@ fn metal() -> Option<MetalBackend> {
             Ok(Box::new(session))
         },
         encoder: Some(|model| Ok(Box::new(brisk_metal::VisionEncoder::new(Arc::clone(model))?))),
+        audio_encoder: Some(|model| Ok(Box::new(brisk_metal::AudioEncoder::new(Arc::clone(model))?))),
     })
 }
 

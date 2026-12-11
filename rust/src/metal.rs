@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use brisk_engine::Result;
+use brisk_engine::audio::{AudioEncoder, AudioModel};
 use brisk_engine::engine::Engine;
 use brisk_engine::model::Model;
 use brisk_engine::vision::{ImageEncoder, VisionModel};
@@ -19,9 +20,14 @@ pub type SessionFn = fn(&Arc<Model>, &Arc<ModelFiles>, usize) -> Result<Box<dyn 
 /// Starts a GPU vision encoder for a projector's model.
 pub type EncoderFn = fn(&Arc<VisionModel>) -> Result<Box<dyn ImageEncoder + Send>>;
 
+/// Starts a GPU audio encoder for a projector's audio model.
+pub type AudioEncoderFn = fn(&Arc<AudioModel>) -> Result<Box<dyn AudioEncoder + Send>>;
+
 #[derive(Clone, Copy)]
 pub struct MetalBackend {
     pub session: SessionFn,
     /// None: images are encoded on the CPU.
     pub encoder: Option<EncoderFn>,
+    /// None: audio is encoded on the CPU.
+    pub audio_encoder: Option<AudioEncoderFn>,
 }

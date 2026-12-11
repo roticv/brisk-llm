@@ -11,6 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 memmap2 = "0.9"
 brisk = { path = ".." }
+brisk-engine = { path = "../engine" }
 
 [[bin]]
 name = "gguf_parse"
@@ -64,6 +65,13 @@ bench = false
 [[bin]]
 name = "image"
 path = "fuzz_targets/image.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audio"
+path = "fuzz_targets/audio.rs"
 test = false
 doc = false
 bench = false

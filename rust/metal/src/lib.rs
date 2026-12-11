@@ -11,11 +11,13 @@
 #![allow(clippy::too_many_arguments)] // the encoders pass shapes around as the kernels take them
 #![allow(clippy::needless_range_loop)] // loops index several parallel arrays in step, as the C++ did
 
+mod audio;
 mod params;
 mod session;
 mod standalone;
 mod vision;
 
+pub use audio::AudioEncoder;
 pub use session::Session;
 pub use standalone::{gemv_cold_seconds, gemv_tq2_0_seconds, matmul, matmul_q4_0_seconds, matmul_seconds};
 pub use vision::VisionEncoder;

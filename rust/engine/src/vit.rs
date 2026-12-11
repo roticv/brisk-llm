@@ -339,7 +339,7 @@ impl Encoder {
         });
     }
 
-    fn add_into(&self, x: &mut [f32], y: &[f32]) {
+    pub(crate) fn add_into(&self, x: &mut [f32], y: &[f32]) {
         let n = x.len();
         let xs = Shared::of(x);
         let chunk = 4096;
@@ -355,7 +355,7 @@ impl Encoder {
     }
 
     /// x[t][i] *= scale[i] for n rows of dim.
-    fn scale_rows(&self, x: &mut [f32], n: usize, dim: usize, scale: &Floats) {
+    pub(crate) fn scale_rows(&self, x: &mut [f32], n: usize, dim: usize, scale: &Floats) {
         let xs = Shared::of(x);
         let s = scale.as_slice();
         // SAFETY: task t its own row.

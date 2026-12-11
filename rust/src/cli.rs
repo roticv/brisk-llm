@@ -26,7 +26,7 @@ use crate::model;
 use crate::model_config::Architecture;
 use crate::model_files::{MappedFile, ModelFiles, clear_errno};
 use crate::tokenizer::{Token, Tokenizer};
-use crate::{catalog, image, multimodal, projector, server};
+use crate::{audio, catalog, image, multimodal, projector, server};
 
 /// An error: the message `main` prints after "error: " (bytes: a chat
 /// template's errors may quote the conversation).
@@ -62,7 +62,8 @@ const USAGE: &str =
        brisk generate <model.gguf> (-p <prompt> | -f <prompt-file>) [options]
        brisk perplexity <model.gguf> -f <text-file> [-t <threads>] [--gpu]
        brisk encode <mmproj.gguf> <image> [-t <threads>] [--gpu] [--rgb <file>] [--pixels <file>] [--embeddings <file>]
-                  an image through a vision projector (diagnostics: the decoded, preprocessed and encoded image)
+                  an image through a vision projector (diagnostics: the decoded, preprocessed and encoded image);
+                  an audio clip: [--pcm <file>] [--features <file>] [--embeddings <file>]
        brisk serve <model.gguf> [--host <addr>] [--port <n>] [-t <threads>] [--gpu] [--ctx <tokens>]
                   [--name <id>] [-v] [--no-prefetch] [--mlock] [--queue <n>] [--mmproj <mmproj.gguf>]
                   OpenAI-compatible API (/v1/chat/completions, /v1/models); the weights are paged in at start
@@ -89,9 +90,11 @@ generate options:
                         repeats in the text (greedy sampling only)
   --draft-tokens <k>    guesses per round (default 5; 1 for a prediction head)
   --mmproj <file>       a vision projector for the model (llama.cpp's mmproj GGUF: Qwen3.5, Qwen4,
-                        Gemma 4, Inkling 2)
+                        Gemma 4, Inkling 2); Gemma 4's also take audio
   --image <file>        a PNG or JPEG image (repeatable); it goes where the prompt says <__media__>,
                         or before the prompt
+  --audio <file>        a WAV audio clip (repeatable, Gemma 4); placed as images are, the images and
+                        clips taking the markers in command-line order
 ";
 
 fn usage() -> Result<i32> {
@@ -396,8 +399,9 @@ fn print_ids(ids: &[Token]) {
     }
 }
 
-/// A prompt with images as `--ids` shows it: text ids, an image as "[image w x h: n tokens]".
-fn print_pieces(pieces: &[multimodal::Piece], grids: &[(usize, usize)]) {
+/// A prompt with media as `--ids` shows it: text ids, an image as "[image w x h: n tokens]",
+/// an audio clip as "[audio: n tokens]".
+fn print_pieces(pieces: &[multimodal::Piece], grids: &[(usize, usize)], audio: &[bool]) {
     let mut first = true;
     for piece in pieces {
         match piece {
@@ -408,7 +412,21 @@ fn print_pieces(pieces: &[multimodal::Piece], grids: &[(usize, usize)]) {
                     first = false;
                 }
             }
-            multimodal::Piece::Image(i) => {
+            multimodal::Piece::Media(i) if audio[*i] => {
+                // SAFETY: printf with matching arguments.
+                unsafe {
+                    libc::printf(
+                        if first {
+                            c"[audio: %zu tokens]".as_ptr()
+                        } else {
+                            c" [audio: %zu tokens]".as_ptr()
+                        },
+                        grids[*i].0,
+                    )
+                };
+                first = false;
+            }
+            multimodal::Piece::Media(i) => {
                 let (w, h) = grids[*i];
                 // SAFETY: printf with matching arguments.
                 unsafe {
@@ -483,9 +501,9 @@ struct GenerateOptions {
     /// Guesses per round; 0: the drafter's default (a prediction head 1, others 5).
     draft_tokens: usize,
     sampler: SamplerConfig,
-    /// A vision projector (--mmproj) and the images it encodes (--image).
+    /// A projector (--mmproj) and the media it encodes (--image, --audio), in order.
     mmproj: String,
-    images: Vec<String>,
+    media: Vec<(multimodal::Kind, String)>,
 }
 
 fn seconds_since(start: Instant) -> f64 {
@@ -560,33 +578,48 @@ impl Printer {
     }
 }
 
+/// A decoded medium of the command line.
+enum Decoded {
+    Image(image::Rgb),
+    Audio(Vec<f32>),
+}
+
 fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32> {
     let load_start = Instant::now();
     let files = Arc::new(open_files(&o.model_path)?);
     let file = files.gguf();
     let tokenizer = Tokenizer::new(file).or_fail()?;
 
-    // Image input: the projector, and each image decoded (encoded once the model is loaded).
+    // Image and audio input: the projector, and each medium decoded (encoded once the model is loaded).
     let projector = if o.mmproj.is_empty() {
-        if !o.images.is_empty() {
-            return fail("--image needs a vision projector (--mmproj)");
+        if !o.media.is_empty() {
+            return fail("--image and --audio need a projector (--mmproj)");
         }
         None
     } else {
         Some(projector::load(&o.mmproj).or_fail()?)
     };
-    let mut decoded = Vec::with_capacity(o.images.len());
-    for path in &o.images {
+    let mut decoded = Vec::with_capacity(o.media.len());
+    for (kind, path) in &o.media {
         let bytes = read_file(path).ok_or_else(|| format!("cannot open '{path}'").into_bytes())?;
-        decoded.push(image::decode(&bytes).map_err(|e| format!("{path}: {e}").into_bytes())?);
+        let medium = match kind {
+            multimodal::Kind::Image => {
+                Decoded::Image(image::decode(&bytes).map_err(|e| format!("{path}: {e}").into_bytes())?)
+            }
+            multimodal::Kind::Audio => {
+                Decoded::Audio(audio::decode_file(&bytes).map_err(|e| format!("{path}: {e}").into_bytes())?)
+            }
+        };
+        decoded.push(medium);
     }
+    let kinds: Vec<multimodal::Kind> = o.media.iter().map(|m| m.0).collect();
     let mut user_text = o.prompt.clone();
     if !decoded.is_empty() {
         if !o.draft.is_empty() {
-            return fail("--draft does not take image input yet");
+            return fail("--draft does not take image or audio input yet");
         }
         if multimodal::count_markers(&user_text) == 0 {
-            // As llama-mtmd-cli: the images before the prompt.
+            // As llama-mtmd-cli: the media before the prompt.
             let mut t = multimodal::MARKER.repeat(decoded.len());
             t.extend_from_slice(&user_text);
             user_text = t;
@@ -594,7 +627,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
         let markers = multimodal::count_markers(&user_text);
         if markers != decoded.len() {
             return fail(format!(
-                "the prompt has {markers} image markers (<__media__>) for {} images",
+                "the prompt has {markers} media markers (<__media__>) for {} images and audio clips in all",
                 decoded.len()
             ));
         }
@@ -623,17 +656,28 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
         text = chat::render_file(&chat_file, &[user], options)?;
     }
     let config = model::parse_config(file).or_fail()?;
-    // The prompt: text tokens, and with images the pieces around them.
+    // The prompt: text tokens, and with media the pieces around them.
     let (prompt, pieces, grids) = match &projector {
         Some(p) if !decoded.is_empty() => {
-            p.check_model(&config).or_fail()?;
-            let pieces = multimodal::tokenize(&tokenizer, &text, p);
-            let grids: Vec<(usize, usize)> = decoded.iter().map(|img| multimodal::grid_of(p, img)).collect();
+            if kinds.contains(&multimodal::Kind::Image) {
+                p.check_model(&config).or_fail()?;
+            }
+            let mut grids: Vec<(usize, usize)> = Vec::with_capacity(decoded.len());
+            for d in &decoded {
+                grids.push(match d {
+                    Decoded::Image(img) => multimodal::grid_of(p, img),
+                    Decoded::Audio(samples) => {
+                        let a = p.audio_for(&config).or_fail()?;
+                        (audio::rows_for(samples.len(), &a.model.config), 1)
+                    }
+                });
+            }
+            let pieces = multimodal::tokenize(&tokenizer, &text, p, &kinds);
             let tokens: Vec<Token> = pieces
                 .iter()
                 .flat_map(|piece| match piece {
                     multimodal::Piece::Tokens(t) => t.clone(),
-                    multimodal::Piece::Image(_) => Vec::new(),
+                    multimodal::Piece::Media(_) => Vec::new(),
                 })
                 .collect();
             (tokens, pieces, grids)
@@ -647,7 +691,8 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
             (prompt, pieces, Vec::new())
         }
     };
-    let prompt_len = multimodal::token_count(&pieces, &grids);
+    let sizes: Vec<usize> = grids.iter().map(|(w, h)| w * h).collect();
+    let prompt_len = multimodal::token_count(&pieces, &sizes);
     if prompt_len == 0 {
         return fail("the prompt is empty");
     }
@@ -658,7 +703,8 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
         if grids.is_empty() {
             print_ids(&prompt);
         } else {
-            print_pieces(&pieces, &grids);
+            let audio: Vec<bool> = kinds.iter().map(|k| *k == multimodal::Kind::Audio).collect();
+            print_pieces(&pieces, &grids, &audio);
         }
     }
 
@@ -672,34 +718,66 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     .or_fail()?;
     let model = Arc::new(model::load(&files, !o.gpu).or_fail()?);
     let load_seconds = seconds_since(load_start);
-    let mut images = Vec::with_capacity(decoded.len());
+    let mut media = Vec::with_capacity(decoded.len());
     if let Some(p) = &projector {
-        let mut encoder = if decoded.is_empty() {
-            None
-        } else {
-            Some(multimodal::encoder_for(p, o.threads, if o.gpu { metal } else { None }).or_fail()?)
-        };
-        for (path, img) in o.images.iter().zip(&decoded) {
-            let encoder = encoder.as_deref_mut().expect("an encoder for the images");
-            let encoded = multimodal::encode(p, img, encoder).or_fail()?;
-            let e = &encoded.embeddings;
-            let path = c_text(path);
-            // SAFETY: fprintf with matching arguments.
-            unsafe {
-                libc::fprintf(
-                    stderr(),
-                    c"image %s: %zu x %zu -> %zu x %zu pixels, %zu x %zu tokens, encoded in %.2f s\n".as_ptr(),
-                    path.as_ptr(),
-                    img.width,
-                    img.height,
-                    encoded.pixel_width,
-                    encoded.pixel_height,
-                    e.width,
-                    e.height,
-                    encoded.seconds,
-                );
+        let gpu = if o.gpu { metal } else { None };
+        let mut encoder = None;
+        let mut audio_encoder = None;
+        for ((_, path), d) in o.media.iter().zip(&decoded) {
+            let cpath = c_text(path);
+            match d {
+                Decoded::Image(img) => {
+                    if encoder.is_none() {
+                        encoder = Some(multimodal::encoder_for(p, o.threads, gpu).or_fail()?);
+                    }
+                    let encoder = encoder.as_deref_mut().expect("made above");
+                    let encoded = multimodal::encode(p, img, encoder).or_fail()?;
+                    let e = &encoded.embeddings;
+                    // SAFETY: fprintf with matching arguments.
+                    unsafe {
+                        libc::fprintf(
+                            stderr(),
+                            c"image %s: %zu x %zu -> %zu x %zu pixels, %zu x %zu tokens, encoded in %.2f s\n".as_ptr(),
+                            cpath.as_ptr(),
+                            img.width,
+                            img.height,
+                            encoded.pixel_width,
+                            encoded.pixel_height,
+                            e.width,
+                            e.height,
+                            encoded.seconds,
+                        );
+                    }
+                    media.push(multimodal::Rows {
+                        kind: multimodal::Kind::Image,
+                        embeddings: encoded.embeddings,
+                    });
+                }
+                Decoded::Audio(samples) => {
+                    let a = p.audio_for(&config).or_fail()?;
+                    if audio_encoder.is_none() {
+                        audio_encoder = Some(multimodal::audio_encoder_for(a, o.threads, gpu).or_fail()?);
+                    }
+                    let encoder = audio_encoder.as_deref_mut().expect("made above");
+                    let encoded = multimodal::encode_audio(a, samples, encoder, o.threads).or_fail()?;
+                    // SAFETY: fprintf with matching arguments.
+                    unsafe {
+                        libc::fprintf(
+                            stderr(),
+                            c"audio %s: %.2f s, %zu segments, %zu tokens, encoded in %.2f s\n".as_ptr(),
+                            cpath.as_ptr(),
+                            samples.len() as f64 / audio::SAMPLE_RATE as f64,
+                            encoded.segments,
+                            encoded.embeddings.rows(),
+                            encoded.seconds,
+                        );
+                    }
+                    media.push(multimodal::Rows {
+                        kind: multimodal::Kind::Audio,
+                        embeddings: encoded.embeddings,
+                    });
+                }
             }
-            images.push(encoded.embeddings);
         }
     }
     let mut session = session_for(metal, o.gpu, &files, &model, o.threads, max_context)?;
@@ -749,11 +827,11 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     if o.warmup {
         // Like llama-bench: an untimed pass first, so the timed one sees warmed
         // clocks and resident weights.
-        multimodal::eval(&mut *session, &pieces, &images).or_fail()?;
+        multimodal::eval(&mut *session, &pieces, &media).or_fail()?;
         session.rollback(0).or_fail()?;
     }
     let prompt_start = Instant::now();
-    let first_logits = multimodal::eval(&mut *session, &pieces, &images).or_fail()?;
+    let first_logits = multimodal::eval(&mut *session, &pieces, &media).or_fail()?;
     let prompt_seconds = seconds_since(prompt_start);
 
     if !o.logits_path.is_empty() {
@@ -981,13 +1059,19 @@ fn cmd_encode(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
         let flag = args[i].as_str();
         if flag == "--gpu" {
             gpu = true;
-        } else if i + 1 < args.len() && matches!(flag, "-t" | "--rgb" | "--pixels" | "--embeddings") {
+        } else if i + 1 < args.len()
+            && matches!(
+                flag,
+                "-t" | "--rgb" | "--pixels" | "--embeddings" | "--pcm" | "--features"
+            )
+        {
             i += 1;
             let value = args[i].clone();
             match flag {
                 "-t" => threads = parse_unsigned("-t", &value, usize::MAX as u64)? as usize,
                 "--rgb" => rgb_path = value,
-                "--pixels" => pixels_path = value,
+                "--pixels" | "--features" => pixels_path = value,
+                "--pcm" => rgb_path = value,
                 _ => embd_path = value,
             }
         } else {
@@ -997,6 +1081,16 @@ fn cmd_encode(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
     }
     let projector = projector::load(&args[1]).or_fail()?;
     let bytes = read_file(&args[2]).ok_or_else(|| format!("cannot open '{}'", args[2]).into_bytes())?;
+    if audio::decode::is_audio(&bytes) {
+        return encode_audio_file(
+            &projector,
+            &bytes,
+            threads,
+            gpu,
+            metal,
+            [&rgb_path, &pixels_path, &embd_path],
+        );
+    }
     let img = image::decode(&bytes).or_fail()?;
     if !rgb_path.is_empty() {
         write_dump(&rgb_path, [img.width, img.height], &img.data)?;
@@ -1024,6 +1118,58 @@ fn cmd_encode(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             encoded.pixel_height,
             e.width,
             e.height,
+            e.dim,
+            encoded.seconds,
+        );
+    }
+    Ok(0)
+}
+
+/// `brisk encode` of an audio clip: --pcm the decoded samples (u32 n, u32 1,
+/// floats), --features each segment's (u32 frames, u32 width, floats, in
+/// turn), --embeddings the rows.
+fn encode_audio_file(
+    projector: &projector::Projector,
+    bytes: &[u8],
+    threads: usize,
+    gpu: bool,
+    metal: Option<MetalBackend>,
+    [pcm_path, features_path, embd_path]: [&String; 3],
+) -> Result<i32> {
+    let a = projector.audio.as_ref().map_err(|e| e.clone().into_bytes())?;
+    let samples = audio::decode_file(bytes).or_fail()?;
+    if !pcm_path.is_empty() {
+        write_dump(pcm_path, [samples.len(), 1], &float_bytes(&samples))?;
+    }
+    let c = &a.model.config;
+    if !features_path.is_empty() {
+        let mut out = Vec::new();
+        for (s, e) in audio::segments(samples.len(), c.kind) {
+            let (f, frames) = audio::features(&samples[s..e], c, threads);
+            out.extend_from_slice(&(frames as u32).to_le_bytes());
+            out.extend_from_slice(&c.feature_dim.to_le_bytes());
+            out.extend_from_slice(&float_bytes(&f));
+        }
+        if std::fs::write(features_path, &out).is_err() {
+            return fail(format!("cannot write '{features_path}'"));
+        }
+    }
+    if gpu && metal.and_then(|m| m.audio_encoder).is_none() {
+        return fail("this build has no GPU audio encoder");
+    }
+    let mut encoder = multimodal::audio_encoder_for(a, threads, if gpu { metal } else { None }).or_fail()?;
+    let encoded = multimodal::encode_audio(a, &samples, &mut *encoder, threads).or_fail()?;
+    let e = &encoded.embeddings;
+    if !embd_path.is_empty() {
+        write_dump(embd_path, [e.rows(), e.dim], &float_bytes(&e.data))?;
+    }
+    // SAFETY: printf with matching arguments.
+    unsafe {
+        libc::printf(
+            c"%.3f s of audio, %zu segments, %zu tokens of %zu, encoded in %.3f s\n".as_ptr(),
+            samples.len() as f64 / audio::SAMPLE_RATE as f64,
+            encoded.segments,
+            e.rows(),
             e.dim,
             encoded.seconds,
         );
@@ -1311,7 +1457,7 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             draft_tokens: 0,
             sampler: SamplerConfig::default(),
             mmproj: String::new(),
-            images: Vec::new(),
+            media: Vec::new(),
         };
         let mut have_prompt = false;
         let mut i = 2;
@@ -1328,7 +1474,7 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
                 "--warmup" => o.warmup = true,
                 _ if !has_value => return usage(),
                 "-p" | "-f" | "-n" | "-t" | "--temp" | "--top-k" | "--top-p" | "--seed" | "--dump-logits"
-                | "--draft" | "--draft-tokens" | "--mmproj" | "--image" => {
+                | "--draft" | "--draft-tokens" | "--mmproj" | "--image" | "--audio" => {
                     i += 1;
                     let value = args[i].as_str();
                     match flag {
@@ -1349,7 +1495,8 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
                         "--dump-logits" => o.logits_path = value.to_string(),
                         "--draft" => o.draft = value.to_string(),
                         "--mmproj" => o.mmproj = value.to_string(),
-                        "--image" => o.images.push(value.to_string()),
+                        "--image" => o.media.push((multimodal::Kind::Image, value.to_string())),
+                        "--audio" => o.media.push((multimodal::Kind::Audio, value.to_string())),
                         _ => o.draft_tokens = parse_unsigned(flag, value, usize::MAX as u64)? as usize,
                     }
                 }

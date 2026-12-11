@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use crate::audio;
 use crate::chat::json::{self, Json};
 use crate::chat::{self, ChatFile, Format, Message, Options, ToolCall};
 use crate::image::{self, Rgb};
@@ -136,7 +137,7 @@ struct OwnedMessage {
 pub struct ChatRequest {
     pub text: Vec<u8>,
     pub tools: Vec<Vec<u8>>,
-    /// The images' bytes (`image_url` parts), in the order of their markers in `text`.
+    /// The media's bytes (`image_url` and `input_audio` parts), in the order of their markers in `text`.
     pub images: Vec<Vec<u8>>,
 }
 
@@ -145,23 +146,44 @@ pub fn render_chat_request(file: &ChatFile, body: &Json) -> Result<ChatRequest, 
     render_chat_request_with(file, body, None)
 }
 
-/// The bytes of an `image_url` part's `data:` URL (base64).
+/// The bytes of an `image_url` part's `data:` URL (base64), or of an
+/// `input_audio` part's data (`data` or `url`: a data: URL or bare base64, as
+/// llama-server takes it; its `format` is not needed: the bytes say).
 fn image_bytes(part: &Json) -> Result<Vec<u8>, Fail> {
+    if let Some(audio) = part.get("input_audio") {
+        let data = match (audio.get("data"), audio.get("url")) {
+            (Some(Json::Str(d)), _) | (None, Some(Json::Str(d))) => d.clone(),
+            _ => return Err(b"an input_audio part needs data".to_vec()),
+        };
+        if data.starts_with(b"http://") || data.starts_with(b"https://") {
+            return Err(b"audio must be base64 or a data: URL; remote URLs are not fetched".to_vec());
+        }
+        if !data.starts_with(b"data:") {
+            return base64_decode(&data).ok_or_else(|| b"invalid base64 in an input_audio part".to_vec());
+        }
+        return data_url(&data);
+    }
     let url = match part.get("image_url") {
         Some(Json::Str(u)) => u.clone(),
         Some(obj) if obj.is_object() => value_str(obj, "url", b"")?,
         _ => return Err(b"an image_url part needs a url".to_vec()),
     };
-    let Some(rest) = url.strip_prefix(b"data:") else {
+    if !url.starts_with(b"data:") {
         return Err(b"images must be data: URLs (base64); remote URLs are not fetched".to_vec());
-    };
+    }
+    data_url(&url)
+}
+
+/// A base64 `data:` URL's bytes.
+fn data_url(url: &[u8]) -> Result<Vec<u8>, Fail> {
+    let rest = &url[b"data:".len()..];
     let Some(comma) = rest.iter().position(|&c| c == b',') else {
         return Err(b"malformed data: URL".to_vec());
     };
     if !rest[..comma].ends_with(b";base64") {
-        return Err(b"image data: URLs must be base64".to_vec());
+        return Err(b"data: URLs must be base64".to_vec());
     }
-    base64_decode(&rest[comma + 1..]).ok_or_else(|| b"invalid base64 in an image data: URL".to_vec())
+    base64_decode(&rest[comma + 1..]).ok_or_else(|| b"invalid base64 in a data: URL".to_vec())
 }
 
 /// Standard base64 (padding optional, whitespace skipped).
@@ -237,7 +259,7 @@ pub fn render_chat_request_with(file: &ChatFile, body: &Json, marker: Option<&[u
             Some(Json::Array(parts)) => {
                 let mut has_image = false;
                 for part in parts {
-                    if value_str(part, "type", b"")? == b"image_url" {
+                    if matches!(value_str(part, "type", b"")?.as_slice(), b"image_url" | b"input_audio") {
                         has_image = true;
                     }
                 }
@@ -250,7 +272,7 @@ pub fn render_chat_request_with(file: &ChatFile, body: &Json, marker: Option<&[u
                     }
                 } else {
                     let Some(marker) = marker else {
-                        return Err(b"this server takes no images (start it with --mmproj)".to_vec());
+                        return Err(b"this server takes no images or audio (start it with --mmproj)".to_vec());
                     };
                     let mut last_was_image = false;
                     for part in parts {
@@ -262,7 +284,7 @@ pub fn render_chat_request_with(file: &ChatFile, body: &Json, marker: Option<&[u
                                 msg.content.extend_from_slice(&value_str(part, "text", b"")?);
                                 last_was_image = false;
                             }
-                            b"image_url" => {
+                            b"image_url" | b"input_audio" => {
                                 images.push(image_bytes(part)?);
                                 msg.content.extend_from_slice(marker);
                                 last_was_image = true;
@@ -387,17 +409,25 @@ pub fn render_chat_request_with(file: &ChatFile, body: &Json, marker: Option<&[u
 
 // ---- requests ----
 
-/// An image of a request: its file's bytes (what identifies it), decoded, and
-/// the grid of rows it encodes to.
+/// An image or audio clip of a request: its file's bytes (what identifies
+/// it), decoded, and the grid of rows it encodes to (audio: rows x 1).
 #[derive(Debug)]
 pub struct RequestImage {
     pub bytes: Vec<u8>,
-    pub rgb: Rgb,
+    pub content: Content,
     pub width: usize,
     pub height: usize,
 }
 
-/// The id that stands for an image's rows in `Request::prompt`.
+/// A decoded medium.
+#[derive(Debug)]
+pub enum Content {
+    Image(Rgb),
+    /// Mono samples at `audio::SAMPLE_RATE`.
+    Audio(Vec<f32>),
+}
+
+/// The id that stands for a medium's rows in `Request::prompt`.
 pub const IMAGE_TOKEN: Token = -1;
 
 /// What a request asks for, after the OpenAI fields are read.
@@ -475,20 +505,37 @@ pub fn parse_request(model: &Model, body: &Json, chat: bool) -> Result<Request, 
         }
     } else {
         let projector = model.projector.expect("images are only read with a projector");
+        let mut kinds = Vec::with_capacity(image_files.len());
         for bytes in image_files {
-            let rgb = image::decode(&bytes).map_err(String::into_bytes)?;
-            let (width, height) = multimodal::grid_of(projector, &rgb);
+            // As llama.cpp: the bytes say whether a part is audio or an image.
+            let (content, width, height) = if audio::decode::is_audio(&bytes) {
+                let a = projector.audio.as_ref().map_err(|e| e.clone().into_bytes())?;
+                let samples = audio::decode_file(&bytes).map_err(String::into_bytes)?;
+                let rows = audio::rows_for(samples.len(), &a.model.config);
+                if rows == 0 {
+                    return Err(b"audio: the clip is too short to encode".to_vec());
+                }
+                kinds.push(multimodal::Kind::Audio);
+                (Content::Audio(samples), rows, 1)
+            } else if !image::is_image(&bytes) {
+                return Err(b"unsupported media: images must be PNG or JPEG, audio WAV".to_vec());
+            } else {
+                let rgb = image::decode(&bytes).map_err(String::into_bytes)?;
+                let (width, height) = multimodal::grid_of(projector, &rgb);
+                kinds.push(multimodal::Kind::Image);
+                (Content::Image(rgb), width, height)
+            };
             r.images.push(Arc::new(RequestImage {
                 bytes,
-                rgb,
+                content,
                 width,
                 height,
             }));
         }
-        for piece in multimodal::tokenize_at(model.tokenizer, &text, &marker, projector) {
+        for piece in multimodal::tokenize_at(model.tokenizer, &text, &marker, projector, &kinds) {
             match piece {
                 Piece::Tokens(t) => r.prompt.extend_from_slice(&t),
-                Piece::Image(i) => {
+                Piece::Media(i) => {
                     let Some(img) = r.images.get(i) else {
                         return Err(b"an image marker without an image".to_vec());
                     };
@@ -623,6 +670,47 @@ mod tests {
         assert!(err(&plain, Some(b"<M>")).contains("base64"));
         let missing = parse(r#"{"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}"#);
         assert!(err(&missing, Some(b"<M>")).contains("needs a url"));
+    }
+
+    #[test]
+    fn input_audio_parts_become_markers() {
+        let file = ChatFile {
+            template: b"{% for message in messages %}<|im_start|>",
+            architecture: Some(b"qwen3"),
+        };
+        // "RIFF" in base64: bare, as a data: URL (audio/), under "url", and an audio data: URL in image_url
+        let body = parse(
+            r#"{"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+               {"type": "text", "text": "a"}, {"type": "input_audio", "input_audio": {"data": "data:audio/wav;base64,UklGRg=="}},
+               {"type": "input_audio", "input_audio": {"url": "UklGRg=="}},
+               {"type": "image_url", "image_url": {"url": "data:audio/wav;base64,UklGRg=="}}]}]}"#,
+        );
+        let r = render_chat_request_with(&file, &body, Some(b"<M>")).unwrap();
+        assert!(
+            r.text.windows(10).any(|w| w == b"<M>a<M><M>"),
+            "{}",
+            String::from_utf8_lossy(&r.text)
+        );
+        assert_eq!(r.images, vec![b"RIFF".to_vec(); 4]);
+        let err = |b: &Json, m: Option<&[u8]>| {
+            String::from_utf8(render_chat_request_with(&file, b, m).err().unwrap()).unwrap()
+        };
+        assert!(err(&body, None).contains("--mmproj"));
+        let bad = parse(
+            r#"{"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "!!"}}]}]}"#,
+        );
+        assert!(err(&bad, Some(b"<M>")).contains("invalid base64"));
+        let remote = parse(
+            r#"{"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"url": "https://example.com/a.wav"}}]}]}"#,
+        );
+        assert!(err(&remote, Some(b"<M>")).contains("remote URLs are not fetched"));
+        let none =
+            parse(r#"{"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}]}"#);
+        assert!(err(&none, Some(b"<M>")).contains("needs data"));
+        let plain = parse(
+            r#"{"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "data:audio/wav,abc"}}]}]}"#,
+        );
+        assert!(err(&plain, Some(b"<M>")).contains("base64"));
     }
 
     #[test]
