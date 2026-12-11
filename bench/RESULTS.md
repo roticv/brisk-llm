@@ -157,6 +157,32 @@ Correctness against llama.cpp (prompt tokens identical in every run; brisk's KV 
 - **Unchanged paths**: every model's text-only output byte-identical to the build before (52fbed5) for the 24 model files in `models/`, CPU and GPU, three prompts each (144 of 144), and Qwen3.5's and Qwen4's image output too (four images, two prompts, both backends: 32 of 32).
 - Also checked: Gemma 4 E4B with its `gemma4v` file (GPU vs Metal: embeddings 0.9999998, logits 0.9999999, greedy 40/40 on two images), and the 12B with unsloth's `mmproj-F16` (the same encoder; 30/30 against llama.cpp on that file).
 
+### Audio input: Gemma 4 (M4, 2026-12-10)
+
+Files: the same ggml-org projectors (`gemma4a`, 12 conformer blocks x 1024, in `mmproj-gemma-4-E2B-it-Q8_0.gguf` and `...-E4B-...`; `gemma4ua`, a single 640 -> 3840 projection, in `mmproj-gemma-4-12B-it-Q8_0.gguf`) with each model's Q4_0 file. Clips made with macOS `say` and `afconvert` (sentences known in advance): 2.5-5.1 s of speech at 16 kHz s16, 44.1 kHz stereo s16, 22.05 kHz u8, 48 kHz f32 and 8 kHz s16, a 0.4 s "Hi.", 1 s of digital silence, and a 39.7 s story (two 30 s segments: 750 + 242 rows). Prompt: Gemma 4's turn with "Transcribe this audio." after the clip, 60 greedy tokens compared through the end of the turn; brisk's KV cache half precision, the reference's float.
+
+Audio encode time (the log-mel features or frames and the encoder, decoding and the language model not included), brisk `encode` against llama.cpp's libmtmd (`tests/ref/mtmd_ref`, `mtmd_encode_chunk` of each chunk, which computes the features too), alternating, 20 s pauses, medians of 3, under `caffeinate -dims`; CPU 4 threads on both. The 2.5 s clip is `fox16k.wav`; the 39.7 s one is two segments (30 s and 9.7 s).
+
+| Projector | Clip | Tokens | brisk CPU | llama.cpp CPU | brisk GPU | llama.cpp Metal |
+|---|---|---|---|---|---|---|
+| Gemma 4 E2B `gemma4a` Q8_0 (12 x 1024) | 2.5 s | 63 | 0.092 s | 0.117 s | 0.050 s | 0.050 s |
+| Gemma 4 E2B | 39.7 s | 992 | 1.08 s | 2.02 s | 0.297 s | 0.419 s |
+| Gemma 4 E4B `gemma4a` Q8_0 | 2.5 s | 63 | 0.095 s | 0.118 s | 0.044 s | 0.045 s |
+| Gemma 4 E4B | 39.7 s | 992 | 1.08 s | 2.04 s | 0.308 s | 0.420 s |
+| Gemma 4 12B `gemma4ua` Q8_0 | 2.5 s | 63 | 0.002 s | 0.001 s | 0.004 s | 0.002 s |
+| Gemma 4 12B | 39.7 s | 992 | 0.017 s | 0.015 s | 0.017 s | 0.011 s |
+
+The conformer encodes 40 s of speech in 1.1 s on four CPU cores (1.9x llama.cpp; its local attention over 12 rows is cheap, so the encoder is its products, which use the language model's 8-bit kernels) and in 0.3 s on the GPU (1.4x llama.cpp's Metal backend); short clips are level on the GPU. The 12B's encoder-free projection takes milliseconds either way. The first encode of a process reads the 0.56 GB projector in (0.3-0.4 s on the CPU when the file is not in the page cache). The Pi 4 (E2B, 4 threads) encodes 5.1 s of speech in 2.8 s and 39.7 s in 22 s, and transcribes them as the Mac does (prompt 7.6-8.2 tokens/s, generation 1.9-2.2 tokens/s).
+
+Correctness against llama.cpp (`tests/ref/mtmd_ref`; prompt tokens identical in every run, the clip's rows between `<|audio>` and `<audio|>`):
+
+- **Decoding**: the samples brisk's WAV decoder produces are bit-identical to llama.cpp's (miniaudio: format conversion, mono mix, linear resampler with its low-pass filter) on every file tried, 8 to 48 kHz, mono to 6 channels, 8-bit to 64-bit float, extensible headers, truncated data.
+- **Features**: `gemma4a`'s log-mel spectrogram bit-identical to the one llama.cpp's CPU backend computes, on every clip; `gemma4ua`'s raw frames identical.
+- **GPU vs llama.cpp Metal** (E2B 9 clips, E4B 5, 12B 4): embeddings cosine 0.999999-1.0000000 (min row >= 0.99999), logits after the prompt 0.99999-1.0000000, same top token, greedy identical through the end of the turn on all 18.
+- **CPU vs llama.cpp CPU**: the 12B's embeddings bit-identical (two clips) or within 4e-6 (two), logits 0.9985-0.9991 (llama.cpp's own CPU vs Metal: 0.9985-0.9992); E2B and E4B embeddings 0.9988-0.99995 (llama.cpp's own CPU vs Metal 0.9997-0.99994), logits 0.9971-0.99989 (its own 0.9988-0.99993), same top token and greedy identical through the end of the turn on all 18. brisk's CPU conformer follows ggml's CPU arithmetic (F16 convolution columns, its vectorised exp, its dot-product orders); the two subsampling LayerNorms go through Apple's vDSP inside ggml and are not reproduced exactly, and the 8-bit activation rounding of the next products amplifies those ~1e-7 differences, which leaves one or two sensitive rows per clip at a cosine of 0.92-0.97 (llama.cpp's own CPU vs Metal shows rows down to 0.925 on the story).
+- **Transcriptions** (`--chat --no-think`, "Transcribe this audio."): E2B and E4B, CPU and GPU, word for word on all seven speech clips, the 40 s story included; silence: "I'm sorry, but I cannot transcribe the audio." (E2B), "The audio is silent." (E4B). The 12B transcribes the fox, Paris, directions and story clips exactly but answers the reminder and the cats clips instead of transcribing them, and invents an essay for silence: its greedy output is llama.cpp's on the same prompt. Questions about a clip ("How tall does the speaker say the Eiffel Tower is?") and an image and a clip in one prompt are answered correctly.
+- **Unchanged paths**: output byte-identical to the build before audio input (39260ab) for the 24 model files in `models/`, CPU and GPU, three prompts each (144 of 144), and every image path: Qwen3.5, Qwen4, Gemma 4 E2B, E4B and 12B (both of its projector files, which now also load their audio part) and Inkling, four images, two prompts, both backends (112 of 112).
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |

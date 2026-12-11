@@ -8,7 +8,7 @@ A small LLM inference engine in Rust (and Metal shaders), built for two machines
 - Weight formats: F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, NVFP4 and the ternary TQ2_0. At load, matrices are repacked into the layout the machine's kernels want: four-row interleaved on CPUs with `i8mm`, and for ternary weights on CPUs without it a 16-row lookup-table layout (bitnet.cpp's method: per-token tables of pair sums read with `tbl`, no multiplier).
 - NEON kernels in three variants (baseline for the Cortex-A72, `dotprod`, `i8mm`/`smmla`), chosen at startup; batched prompt processing with banded, multi-token kernels for every format; a half-precision K/V cache; a thread pool that hands out work dynamically so efficiency cores help.
 - Metal backend (`--gpu`) for all of the above formats on Apple silicon: weights used in place from the memory map, K/V cache on the GPU, simdgroup-matrix kernels for prompts, one command buffer per batch; shaders compiled at startup, so no Metal toolchain is needed.
-- Image input for Qwen3.5, Qwen4, Gemma 4 (E2B, E4B, 12B) and Inkling 2 with llama.cpp's vision projector files (`--mmproj`), encoded on the CPU or the GPU and checked against llama.cpp's libmtmd (see Images below).
+- Image input for Qwen3.5, Qwen4, Gemma 4 (E2B, E4B, 12B) and Inkling 2 with llama.cpp's vision projector files (`--mmproj`), and audio input (WAV) for Gemma 4 with the same files, encoded on the CPU or the GPU and checked against llama.cpp's libmtmd (see Images and Audio below).
 - An OpenAI-compatible server (`brisk serve`), a memory preflight that refuses a model that would swap, and `brisk pull` for the verified model files.
 - Models: Qwen3 (0.6B, 1.7B), Qwen2.5 (1.5B) and the DeepSeek-R1-Distill-Qwen 1.5B, Llama 3.2 (1B, 3B), Mistral 7B v0.3, SmolLM2 1.7B, Gemma 3 (1B, stock Q4_K_M and pure Q4_0 files), Gemma 4 (E2B, E4B, 12B), Phi-4-mini, LFM2 (1.2B), SmolLM3 3B, Qwen3.5 0.8B, Qwen4-35B-A3B (mixture of experts, hyper-connections, sparse attention and an n-gram embedding), Inkling 2 Mini (ggml-org's NVFP4 file: a 24-layer MoE whose layers 6-17 run three times per token, with attention residuals over depth, relative-position bias, short convolutions and loop controllers) and BitNet b1.58 2B4T — each checked against llama.cpp (tokenizer identical on the test corpus, perplexity, chat template) and pinned. Tokenizers: the Qwen, Llama 3, GPT-2/SmolLM and GPT-4o byte-level BPEs, the Llama/Mistral and Gemma 3 SentencePiece ones, Gemma 4's character BPE. `--chat` and the server apply each file's turn format.
 - Greedy and temperature/top-k/top-p sampling; speculative decoding with lookup (n-gram) or model drafting, or with Qwen4's own multi-token prediction head (`--draft models/mtp-Qwen4-35B-A3B-Q8_0.gguf`), exact with respect to greedy decoding where a verification batch rounds as single tokens do (checked on Qwen4: the GPU's small batches, and on the CPU up to 3 tokens; the CPU's i8mm tiles for 4 or more round differently).
@@ -67,7 +67,7 @@ With a vision projector (llama.cpp's `mmproj` GGUF files) brisk reads images: PN
 | `gemma4uv` (ggml-org's `mmproj-gemma-4-12B-it-Q8_0.gguf`) | Gemma 4 12B | no transformer: 48 x 48 patches normalised and projected; the model attends among an image's tokens both ways (its sliding-window layers), so an image is one batch of at most 512 tokens, as llama.cpp's default micro-batch caps it |
 | `inkling2v` (ggml-org's `mmproj-Inkling-2-Mini-Q8_0.gguf`) | Inkling 2 Mini | ViT with a class token, 2 x 2 merge; the image padded, not resized, up to 4,096 tokens; in chat each image gets a message block of its own |
 
-Gemma 4's audio encoders (`gemma4a`, `gemma4ua`) share those files and are ignored: no audio input yet.
+Gemma 4's files also hold its audio encoder (see Audio below).
 
 ```
 curl -LO --output-dir models https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-Qwen3.5-0.8B-Q8_0.gguf
@@ -79,7 +79,26 @@ rust/target/release/brisk generate models/gemma-4-E2B-it-Q4_0.gguf --mmproj mode
     --image photo.jpg --chat -p "Describe this image in one sentence." --gpu
 ```
 
-An image goes where the prompt says `<__media__>`, or before the prompt (`--image` repeats for several). The server takes OpenAI `image_url` content parts with `data:` URLs (base64; remote URLs are not fetched); a conversation's later turns reuse the session's prefix, images compared by their bytes, and the last few encoded images are kept. Images are resized to the encoder's pixel budget (8 to 4,096 merged 32 x 32 patches for Qwen: an image larger than about 2048 x 2048 is scaled down, a 1-megapixel image is about 1,000 tokens; Gemma 4: 70 to 1,120 tokens of 48 x 48 pixels, 512 for the 12B; Inkling: tokens of 40 x 40 pixels at the image's own size, up to 4,096). `--gpu` encodes on the GPU too (`BRISK_CPU_IMAGE_ENCODER=1` keeps the encoder on the CPU). Not yet: audio, video, `--draft` with images.
+An image goes where the prompt says `<__media__>`, or before the prompt (`--image` repeats for several). The server takes OpenAI `image_url` content parts with `data:` URLs (base64; remote URLs are not fetched); a conversation's later turns reuse the session's prefix, images compared by their bytes, and the last few encoded images are kept. Images are resized to the encoder's pixel budget (8 to 4,096 merged 32 x 32 patches for Qwen: an image larger than about 2048 x 2048 is scaled down, a 1-megapixel image is about 1,000 tokens; Gemma 4: 70 to 1,120 tokens of 48 x 48 pixels, 512 for the 12B; Inkling: tokens of 40 x 40 pixels at the image's own size, up to 4,096). `--gpu` encodes on the GPU too (`BRISK_CPU_IMAGE_ENCODER=1` keeps the encoder on the CPU). Not yet: video, `--draft` with images or audio.
+
+### Audio
+
+Gemma 4's projector files carry an audio encoder too, and with them brisk hears audio clips, as llama.cpp's libmtmd does:
+
+| Audio encoder (same `mmproj` file) | Model | Encoder |
+|---|---|---|
+| `gemma4a` (`mmproj-gemma-4-E2B-it-Q8_0.gguf`, `...-E4B-...`) | Gemma 4 E2B, E4B | 128-bin log-mel frames every 10 ms; two stride-2 convolutions; 12 conformer blocks (half-step MLPs, local attention over the last 12 rows with relative positions, a convolution module); one token per 40 ms; clips cut into 30 s segments, each encoded on its own |
+| `gemma4ua` (`mmproj-gemma-4-12B-it-Q8_0.gguf`) | Gemma 4 12B | no encoder: each 640-sample frame (40 ms) RMS-normalised and projected |
+
+```
+rust/target/release/brisk generate models/gemma-4-E2B-it-Q4_0.gguf --mmproj models/mmproj-gemma-4-E2B-it-Q8_0.gguf \
+    --audio tests/audio/fox16k.wav --chat --no-think -p "Transcribe this audio." --gpu
+rust/target/release/brisk generate models/gemma-4-E4B-it-Q4_0.gguf --mmproj models/mmproj-gemma-4-E4B-it-Q8_0.gguf \
+    --audio talk.wav --image slide.png --chat -p "<__media__><__media__>Does the talk match the slide?"
+rust/target/release/brisk encode models/mmproj-gemma-4-E2B-it-Q8_0.gguf tests/audio/fox16k.wav    # tokens and encode time
+```
+
+`--audio` repeats and mixes with `--image`: the media take the prompt's `<__media__>` markers in command-line order (or go before the prompt), each clip between `<|audio>` and `<audio|>`. Files are WAV (8, 16, 24 and 32-bit integer, 32 and 64-bit float, plain or extensible, 1 to 8 channels, 1 to 384 kHz), read by a small decoder of brisk's own (`rust/src/audio/decode.rs`: no dependency, no `unsafe`), mixed to mono and resampled to 16 kHz exactly as llama.cpp's miniaudio does it (its linear resampler and low-pass filter: the samples are bit-identical); MP3 and FLAC, which llama.cpp also reads, are refused with a message to convert them. Clips are limited to 10 minutes (15,000 tokens). The server takes OpenAI `input_audio` content parts (`{"data": <base64 or a data: URL>, "format": "wav"}`; the format is read from the bytes, as llama-server does) and audio in `image_url` `data:` URLs; prefix reuse compares clips by their bytes. `--gpu` encodes on the GPU (`BRISK_CPU_AUDIO_ENCODER=1` keeps it on the CPU). A projector whose audio part is broken or of another kind still loads for images; audio then fails with the reason.
 
 ### The GPU
 
@@ -107,14 +126,15 @@ python3 tests/compare_perplexity.py <model.gguf>  # perplexity against llama.cpp
 python3 tests/compare_chat.py                     # chat prompts against llama.cpp's Jinja engine, every model present
 python3 tests/server_test.py                      # the API end to end on Qwen3-0.6B
 python3 tests/malformed_config.py [--gpu]          # hostile model metadata must fail cleanly (the debug build by default)
-build/mtmd_ref <model> <mmproj> <image> <prompt.txt> <n> <out>   # llama.cpp's libmtmd: pixels, image embeddings, logits, greedy ids
+build/mtmd_ref <model> <mmproj> <image|audio> <prompt.txt> <n> <out>   # llama.cpp's libmtmd: pixels or samples and features, embeddings, logits, greedy ids
+tests/audio/make.sh                               # remakes the test clips (macOS: say, afconvert)
 ```
 
 The scripts run `rust/target/release/brisk` unless given another binary (`malformed_config.py`: `rust/target/debug/brisk`, from `cd rust && cargo build`).
 
 The GitHub Actions workflow (`.github/workflows/ci.yml`) runs the tests, lints and format check on macOS and Linux ARM runners, builds and tests the Rust workspace with Rust 1.85 (the minimum), replays the fuzz corpus, checks the pinned perplexity of a downloaded Qwen3-0.6B file and runs the server test on it. The Metal matmul test (`rust/metal/tests`: every weight format, gemv and tile, against a float reference) and `check_perplexity.py --gpu` run on the macOS runner too. The GPU is checked against the CPU pins with a 2% tolerance: it keeps activations in float where the CPU quantises them to 8 bits, which is invisible on most models (0.1-0.3%) but worth 1.3% on Qwen2.5-1.5B, whose activation outliers the 8-bit path handles worse (there the GPU is also 1.1% below llama.cpp). After an intentional change to the numerics, re-pin with `python3 tests/check_perplexity.py --update` once `compare_perplexity.py` confirms agreement with llama.cpp. The kernel sets (`BRISK_KERNELS`) agree within about 0.5% in perplexity.
 
-The comparison scripts need `build/llama_ref` (and image checks `build/mtmd_ref`, after building llama.cpp's `mtmd` and `llama-mtmd-cli` targets), built by `tests/ref/build.sh` against a llama.cpp checkout in `baselines/llama.cpp`. Perplexity is the authoritative check for quantised models: 8-bit activation rounding makes per-logit comparison chaotic (llama.cpp's own kernel variants disagree by up to 2 in a logit), while perplexity agrees within about 1% and float32 matches to four decimals.
+The comparison scripts need `build/llama_ref` (and image and audio checks `build/mtmd_ref`, after building llama.cpp's `mtmd` and `llama-mtmd-cli` targets), built by `tests/ref/build.sh` against a llama.cpp checkout in `baselines/llama.cpp`. Perplexity is the authoritative check for quantised models: 8-bit activation rounding makes per-logit comparison chaotic (llama.cpp's own kernel variants disagree by up to 2 in a logit), while perplexity agrees within about 1% and float32 matches to four decimals.
 
 ## Benchmarks
 
