@@ -1,8 +1,15 @@
 // Reference outputs from llama.cpp's multimodal library (libmtmd) for an
-// image prompt, used to check brisk-llm's image input. Built by
-// tests/ref/build.sh next to llama_ref.
+// image or audio prompt, used to check brisk-llm's image and audio input.
+// Built by tests/ref/build.sh next to llama_ref.
 //
-//   mtmd_ref <model.gguf> <mmproj.gguf> <image> <prompt.txt> <n_generate> <out_prefix>
+//   mtmd_ref <model.gguf> <mmproj.gguf> <image|audio> <prompt.txt> <n_generate> <out_prefix>
+//
+// An audio file (WAV, MP3, FLAC: what libmtmd's helper decodes) writes instead of
+// .rgb and .pixels:
+//   <out_prefix>.pcm   the decoded samples: u32 n, then n floats (mono, the encoder's rate)
+//   <out_prefix>.feat  per audio chunk: u32 frames, u32 width, then the features the encoder
+//                      read, frame by frame (log-mel bins, or gemma4ua's raw frames)
+// and .embd holds the rows of every audio chunk in order; chunks print as "[audio: n tokens]".
 //
 // prompt.txt is the whole prompt text (a chat template already applied), with
 // "<__media__>" where the image goes, as llama-mtmd-cli builds it. Prints the
@@ -76,10 +83,33 @@ struct Capture {
     int nx = 0, ny = 0;
     std::vector<float> pixels;  // [3][ny][nx]
     bool done = false;
+    bool audio = false;
+    std::vector<char> features;  // per chunk: u32 frames, u32 width, floats
 };
+
+// An audio graph's first node: the contiguous copy of the transposed (or permuted) input,
+// [width, frames] with the width contiguous.
+bool on_eval_audio(ggml_tensor* t, bool ask, Capture* cap) {
+    if (cap->done || t->op != GGML_OP_CONT || t->src[0] == nullptr || t->src[0]->src[0] == nullptr ||
+        std::strcmp(t->src[0]->src[0]->name, "inp_raw") != 0) {
+        return false;
+    }
+    if (ask) {
+        return true;
+    }
+    std::vector<float> v(ggml_nelements(t));
+    ggml_backend_tensor_get(t, v.data(), 0, v.size() * sizeof(float));
+    const uint32_t dims[2] = {static_cast<uint32_t>(t->ne[1]), static_cast<uint32_t>(t->ne[0])};
+    append(cap->features, dims, 2);
+    append(cap->features, v.data(), v.size());
+    return true;
+}
 
 bool on_eval(ggml_tensor* t, bool ask, void* user) {
     auto* cap = static_cast<Capture*>(user);
+    if (cap->audio) {
+        return on_eval_audio(t, ask, cap);
+    }
     if (cap->done || t->op != GGML_OP_IM2COL) {
         return false;
     }
@@ -192,7 +222,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "cannot load %s\n", argv[3]);
         return 1;
     }
-    {
+    cap.audio = mtmd_bitmap_is_audio(bw.bitmap);
+    if (cap.audio) {
+        std::vector<char> pcm;
+        const uint32_t n = static_cast<uint32_t>(mtmd_bitmap_get_n_bytes(bw.bitmap) / sizeof(float));
+        append(pcm, &n, 1);
+        append(pcm, mtmd_bitmap_get_data(bw.bitmap), mtmd_bitmap_get_n_bytes(bw.bitmap));
+        write_file(out + ".pcm", pcm);
+    } else {
         std::vector<char> rgb;
         const uint32_t dims[2] = {mtmd_bitmap_get_nx(bw.bitmap), mtmd_bitmap_get_ny(bw.bitmap)};
         append(rgb, dims, 2);
@@ -210,6 +247,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::size_t n_prompt = 0;
+    std::vector<float> audio_rows;
+    double encode_seconds = 0.0;
+    std::size_t audio_tokens = 0;
+    const uint32_t n_embd_inp = static_cast<uint32_t>(llama_model_n_embd_inp(model));
     for (std::size_t i = 0; i < mtmd_input_chunks_size(chunks); ++i) {
         const mtmd_input_chunk* chunk = mtmd_input_chunks_get(chunks, i);
         if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
@@ -219,6 +260,19 @@ int main(int argc, char** argv) {
                 std::printf(n_prompt + j ? " %d" : "%d", ids[j]);
             }
             n_prompt += n;
+        } else if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
+            const std::size_t n = mtmd_input_chunk_get_n_tokens(chunk);
+            std::printf(n_prompt ? " [audio: %zu tokens]" : "[audio: %zu tokens]", n);
+            n_prompt += n;
+            const auto t0 = std::chrono::steady_clock::now();
+            if (mtmd_encode_chunk(mctx, chunk) != 0) {
+                std::fprintf(stderr, "encode failed\n");
+                return 1;
+            }
+            encode_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            audio_tokens += n;
+            const float* e = mtmd_get_output_embd(mctx);
+            audio_rows.insert(audio_rows.end(), e, e + n * n_embd_inp);
         } else {
             const mtmd_image_tokens* img = mtmd_input_chunk_get_tokens_image(chunk);
             const std::size_t n = mtmd_input_chunk_get_n_tokens(chunk);
@@ -251,6 +305,15 @@ int main(int argc, char** argv) {
     }
     std::printf("\n");
     std::fflush(stdout);
+    if (cap.audio) {
+        std::fprintf(stderr, "encode %.3f s (%zu tokens)\n", encode_seconds, audio_tokens);
+        std::vector<char> embd;
+        const uint32_t dims[2] = {static_cast<uint32_t>(audio_tokens), n_embd_inp};
+        append(embd, dims, 2);
+        append(embd, audio_rows.data(), audio_rows.size());
+        write_file(out + ".embd", embd);
+        write_file(out + ".feat", cap.features);
+    }
     cap.done = true;  // the second encode (in eval_chunks) is not captured
 
     llama_pos n_past = 0;
@@ -260,6 +323,7 @@ int main(int argc, char** argv) {
         const std::string data = read_file(given);
         std::vector<float> rows((data.size() - 8) / sizeof(float));
         std::memcpy(rows.data(), data.data() + 8, rows.size() * sizeof(float));
+        std::size_t used = 0;  // rows of the media chunks before this one
         for (std::size_t i = 0; i < mtmd_input_chunks_size(chunks); ++i) {
             const mtmd_input_chunk* chunk = mtmd_input_chunks_get(chunks, i);
             const bool last = i + 1 == mtmd_input_chunks_size(chunks);
@@ -267,11 +331,13 @@ int main(int argc, char** argv) {
             if (mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT) {
                 ret = mtmd_helper_eval_chunk_single(mctx, ctx, chunk, n_past, 0, n_ctx, last, &n_past);
             } else {
-                if (rows.size() != mtmd_input_chunk_get_n_tokens(chunk) * static_cast<std::size_t>(llama_model_n_embd_inp(model))) {
+                const std::size_t count = mtmd_input_chunk_get_n_tokens(chunk) * static_cast<std::size_t>(n_embd_inp);
+                if (used + count > rows.size()) {
                     std::fprintf(stderr, "MTMD_REF_EMBD has the wrong size\n");
                     return 1;
                 }
-                ret = mtmd_helper_decode_image_chunk(mctx, ctx, chunk, rows.data(), n_past, 0, n_ctx, &n_past, nullptr, nullptr);
+                ret = mtmd_helper_decode_image_chunk(mctx, ctx, chunk, rows.data() + used, n_past, 0, n_ctx, &n_past, nullptr, nullptr);
+                used += count;
             }
             if (ret != 0) {
                 std::fprintf(stderr, "eval failed\n");

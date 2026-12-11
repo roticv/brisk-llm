@@ -65,11 +65,13 @@ jobs:
               echo "$f: exit $code"; cat "$RUNNER_TEMP/replay.err"; exit 1
             fi
           done
-          # Every file as a vision projector, and every file and test image as an image for each kind.
-          for f in tests/fuzz_corpus/* tests/images/*; do
-            for args in "$f tests/images/tiny.png" "tests/fuzz_corpus/qwen3vl_projector.gguf $f" \
+          # Every file as a projector (with an image and with an audio clip), and every file, test
+          # image and test clip as an image or audio clip for each kind.
+          for f in tests/fuzz_corpus/* tests/images/* tests/audio/*.wav; do
+            for args in "$f tests/images/tiny.png" "$f tests/audio/hi16f.wav" "tests/fuzz_corpus/qwen3vl_projector.gguf $f" \
                 "tests/fuzz_corpus/gemma4v_projector.gguf $f" "tests/fuzz_corpus/gemma4uv_projector.gguf $f" \
-                "tests/fuzz_corpus/inkling2v_projector.gguf $f"; do
+                "tests/fuzz_corpus/inkling2v_projector.gguf $f" "tests/fuzz_corpus/gemma4a_projector.gguf $f" \
+                "tests/fuzz_corpus/gemma4ua_projector.gguf $f"; do
               code=0
               rust/target/debug/brisk encode $args > /dev/null 2> "$RUNNER_TEMP/replay.err" || code=$?
               if [ "$code" -gt 1 ] || grep -q "Rust panic" "$RUNNER_TEMP/replay.err"; then
