@@ -389,6 +389,42 @@ For comparison the CPU at 4 threads: fresh 68 plain / 54 with lookup; repeat 163
 
 Measured along the way: a 128x64 tile with 8 simdgroups ran 3x slower (register pressure), as did unrolling the gemv's block loop; halving threadgroup memory per tile changed nothing; block-major 8x8 operand layouts with contiguous `simdgroup_load`s gave +8%; fusing the residual adds and SiLU gate into the matmul epilogues and writing half activations from the producers gave +5%; splitting a single token's attention over position chunks took long-context generation from 68 to 80 tokens/s. A `uint` load at a 2-byte-aligned address inside an 18-byte Q4_0 block is silently rounded down to 4 bytes on this GPU; `metal_test` exists because of it.
 
+## Agent: Qwen4 against Inkling as coding agents (2026-12-11)
+
+`brisk agent` on the five tasks in `bench/agent/tasks`, run by `python3 bench/agent/run.py --models qwen4,inkling --repeat 2` (and `--models qwen4-draft`): each task's fixture copied to a fresh directory, the agent run with `--yes --gpu --max-steps 40`, the task's hidden tests copied in afterwards and its check run. MacBook Air M4, plugged in, 20 s between runs, brisk built from this tree. Sampling: the publishers' settings (Qwen4 temperature 1.0, top-p 0.95, top-k 20; Inkling temperature 1.0 untruncated), seeds 1 and 2; the reasoning effort the templates' default (high). `qwen4-draft` is Qwen4 with its prediction head (`--draft mtp-Qwen4-35B-A3B-Q8_0.gguf`), greedy, one run.
+
+The tasks: `fix-wordfreq` (two bugs in a word-frequency module, one only stated in a docstring), `add-feature` (a method and its test), `roman-spec` (two functions to a docstring specification, with the invalid inputs to refuse), `refactor-report` (extract a helper from three copies, output unchanged), `rust-ring` (two bugs in a Rust ring buffer).
+
+| model | passed | steps (mean) | generated tokens (mean) | context at the end (mean) | tool calls (failed) | wall s (median / mean) | generation tokens/s |
+|---|---|---|---|---|---|---|---|
+| Qwen4-35B-A3B Q4_K_M | 10/10 | 5.6 | 1,178 | 3,633 | 62 (1) | 59 / 83 | 21.1 |
+| Inkling 2 Mini NVFP4 | 10/10 | 7.6 | 3,874 | 7,079 | 75 (8) | 146 / 321 | 13.6 |
+| Qwen4 + prediction head, greedy | 5/5 | 5.0 | 872 | 3,148 | 28 (0) | 50 / 66 | 25.0 (94% of guesses accepted) |
+
+Per task (steps, generated tokens, seconds; seeds 1 and 2):
+
+| task | Qwen4 | Inkling |
+|---|---|---|
+| add-feature | 5, 740, 63 / 4, 560, 46 | 7, 873, 84 / 9, 1,523, 146 |
+| fix-wordfreq | 4, 622, 46 / 4, 498, 49 | 7, 1,543, 129 / 5, 1,100, 101 |
+| refactor-report | 4, 532, 51 / 4, 491, 49 | 6, 764, 81 / 4, 665, 71 |
+| roman-spec | 9, 2,500, 137 / 12, 4,457, 257 | 10, 10,852, 845 / 10, 17,384, 1,389 |
+| rust-ring | 4, 560, 59 / 6, 815, 74 | 11, 2,117, 202 / 7, 1,914, 166 |
+
+What it shows, with ten runs a model on five small tasks: both models solve all of them, so the tasks do not separate them on success; they separate them on cost. Qwen4 reaches the same result in fewer steps, with a third of the generated tokens and a quarter of the time (Inkling's median run 2.5x Qwen4's, its mean 3.9x). Most of the gap is reasoning: Inkling at its default effort reasons at length (on `roman-spec` 10,000-17,000 tokens, which also takes its context to 14-21k and its generation down to about 13 tokens/s from 17 at short depths), and makes more failed calls (8 against 1: edit_file text that did not match, a command that failed) that it then recovers from. Qwen4 generates faster on this Mac in any case (21 against 17 tokens/s at short depths). Differences between the two seeds of one model are as large as some differences between the models, and the tasks are modest; harder tasks (several files, a failing build, ambiguity) are needed before reading the pass rates as a ranking. The prediction head speeds Qwen4's generation by 18% here (greedy, so its outputs are not the sampled runs').
+
+The cache across steps: what a step evaluates after the first (the tool results and the next header), from the transcripts of the 20 runs above:
+
+| | steps | tokens evaluated per step (median / mean / max) | seconds (median / mean) | a full re-evaluation of the context instead (median / mean, at the first prompt's rate) |
+|---|---|---|---|---|
+| Qwen4 | 46 | 156 / 256 / 1,142 | 1.08 / 1.43 | 10.6 s / 13.0 s |
+| Inkling | 66 | 242 / 264 / 984 | 2.55 / 2.87 | 23.7 s / 37.8 s |
+
+No step re-evaluated anything: the model's own tokens stay in the cache, and in 109 of the 112 steps they were exactly the template's rendering of the parsed turn, so the session held the full render token for token; in the other 3 (all after turns of hundreds to thousands of tokens) the tokens from some point of the turn differ from what re-tokenizing the rendered text gives, and were kept as the model wrote them. At a new user message the cost is the same: the message and the header. Interactive sessions (a pty, the add-feature fixture, a second request after the first answer, `--yes`): Qwen4 evaluated 55 tokens for the second message with 3,078 kept (11 steps, 4,214 tokens in context, both requests done, tests passing, 122 s); Inkling 48 tokens with 5,249 kept (12 steps, 7,928 in context, both done, 339 s; its last steps ran at 5-14 tokens/s and its prefills at 28-80 tokens/s, with 3.9 GB of swap in use on the machine, so that session's speed is not representative). Qwen3-1.7B, whose template drops the reasoning of turns before the last user message, re-evaluated 489 tokens from its first answer on at the second message (0.76 s), where appending would have taken about 30.
+
+The prediction-head runs first failed 3 of 5 with "the prediction head lost step with the target": when the model's end token came as an accepted guess, the agent rolled the session back within the last batch, and the head, which learns of rollbacks only through `observe`, met the next prefill batch out of step. With `observe` after the agent's rollbacks, the rerun above passed 5 of 5.
+
+
 ## Raspberry Pi 4 Model B (4 GB, Cortex-A72 x4, Debian 13, 64-bit)
 
 Thermal note: the board got a heat sink on 2026-11-03. Since then four minutes of 4-thread generation plateau at 74-76 C with the clock steady at 1500 MHz and no throttling (idle 44 C); before it, long runs reached 80-83 C and throttled, so the numbers below taken over several minutes (llama-bench passes in particular) may be a few percent low.
