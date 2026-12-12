@@ -1,0 +1,1 @@
+{"kind": "add a small feature with a test", "check": "python3 -m unittest discover -s tests -q && python3 -m unittest discover -s .hidden -q && grep -q low_stock tests/test_inventory.py"}

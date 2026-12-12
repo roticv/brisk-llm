@@ -5,3 +5,4 @@ bench/results/*.raw
 .DS_Store
 .cache/
 __pycache__/
+bench/agent/results/runs/

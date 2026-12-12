@@ -1,0 +1,1 @@
+The tests in tests/test_wordfreq.py fail. Fix the bugs in wordfreq.py so that the functions do what their docstrings say, and check that `python3 -m unittest discover -s tests` passes. Do not change the tests.

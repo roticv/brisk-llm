@@ -1,0 +1,1 @@
+This is a small Rust crate (a ring buffer). `cargo test` fails. Find and fix the bugs in src/lib.rs so the ring behaves as its documentation says, and check that `cargo test` passes. Do not change the tests.

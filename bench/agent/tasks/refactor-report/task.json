@@ -1,0 +1,1 @@
+{"kind": "refactor keeping tests green", "check": "python3 -m unittest discover -s tests -q && python3 -m unittest discover -s .hidden -q"}

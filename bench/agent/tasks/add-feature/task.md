@@ -1,0 +1,1 @@
+Add a method `low_stock(threshold)` to the Inventory class in inventory.py: it returns the names of the items held whose quantity is at most `threshold`, sorted alphabetically (an empty list when there are none). Add a test for it to tests/test_inventory.py, and check that `python3 -m unittest discover -s tests` passes.
