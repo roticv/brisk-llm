@@ -268,35 +268,7 @@ impl Session {
             gen_seconds: 0.0,
         };
         let mut sampler = self.engine.sampler(&r.sampler)?;
-        let mut pending = Vec::new(); // decoded text not yet emitted (incomplete UTF-8, or a possible stop-string prefix)
-        let longest_stop = r.stop.iter().map(Vec::len).max().unwrap_or(0);
-        let mut stopped_by_string = false;
-        let mut reasoning = r.separate_reasoning && r.thinking_open; // inside a <think> block (the tags are single tokens)
-        let mut call = false; // inside a <tool_call> block (Qwen: also single tokens)
-        // Inkling: after a <|message_model|> header, the text before the block's content tag
-        // (a call's function name, which its JSON repeats) is held until that tag.
-        let mut header = false;
-        let mut header_text: Vec<u8> = Vec::new();
-        let mut skip_newlines = false; // the newlines the templates put after the tags are dropped
-        let mut skip_channel_name = false; // Gemma 4: "thought\n" after <|channel>
-        let mut flush = |g: &mut Generated, piece: &[u8], call: bool, reasoning: bool| {
-            if call {
-                if let Some(c) = g.calls.last_mut() {
-                    c.extend_from_slice(piece);
-                }
-                return true;
-            }
-            if reasoning {
-                g.reasoning.extend_from_slice(piece);
-            } else {
-                g.text.extend_from_slice(piece);
-            }
-            if r.hold_content && !reasoning {
-                true
-            } else {
-                emit(piece, reasoning)
-            }
-        };
+        let mut split = Splitter::new(r.separate_reasoning, r.thinking_open, r.tools, r.hold_content, &r.stop);
         while g.tokens < r.max_tokens {
             if stopping.load(Ordering::SeqCst) {
                 // Shutting down: end this answer here, as a truncation.
@@ -307,128 +279,27 @@ impl Session {
             if tokenizer.is_end_of_generation(next) {
                 break;
             }
-            // Gemma 4 asks for the result after a call: its turn is over.
-            if !g.calls.is_empty() && !call && piece_of(next)? == b"<|tool_response>" {
+            let piece = piece_of(next)?;
+            if split.ends_turn(&g, piece) {
                 break;
             }
             g.tokens += 1;
             self.cached.push(next);
-            let piece = piece_of(next)?;
-            // Qwen3/DeepSeek: <think>...</think>. Gemma 4: <|channel>thought\n...<channel|> (the name after
-            // the opening token is dropped up to its newline).
-            // Inkling: <|content_thinking|>...<|end_message|> (its other block headers are control tokens).
-            let think_tag = r.separate_reasoning
-                && matches!(
-                    piece,
-                    b"<think>"
-                        | b"</think>"
-                        | b"<|channel>"
-                        | b"<channel|>"
-                        | b"<|content_thinking|>"
-                        | b"<|end_message|>"
-                );
-            // Inkling: <|message_model|>name<|content_invoke_tool_json|>{"name":..,"args":{..}}<|end_message|>
-            let inkling_call = r.tools && piece == b"<|content_invoke_tool_json|>";
-            if r.tools && tokenizer.is_control(next) {
-                if header && !inkling_call {
-                    // not a call: the held text (normally none) belongs to the block
-                    pending.extend_from_slice(&header_text);
-                }
-                header = piece == b"<|message_model|>";
-                header_text.clear();
-            } else if header {
-                header_text.extend_from_slice(piece);
-                if g.tokens < r.max_tokens {
-                    self.engine.eval(&[next])?;
-                }
-                continue;
-            }
-            let call_tag = r.tools
-                && (inkling_call
-                    || (call && piece == b"<|end_message|>")
-                    || matches!(
-                        piece,
-                        b"<tool_call>" | b"</tool_call>" | b"<|tool_call>" | b"<tool_call|>"
-                    ));
-            if think_tag || call_tag {
-                if !pending.is_empty() {
-                    // Whatever was held back belongs to the block that just ended.
-                    if !flush(&mut g, &pending, call, reasoning) {
-                        g.finish_reason = "abort";
-                        break;
-                    }
-                    pending.clear();
-                }
-                if think_tag {
-                    reasoning = piece == b"<think>" || piece == b"<|channel>" || piece == b"<|content_thinking|>";
-                    skip_channel_name = piece == b"<|channel>";
-                }
-                if call_tag {
-                    call = piece == b"<tool_call>" || piece == b"<|tool_call>" || inkling_call;
-                    if call {
-                        g.calls.push(Vec::new());
-                    }
-                }
-                skip_newlines = true;
-                if g.tokens < r.max_tokens {
-                    self.engine.eval(&[next])?;
-                }
-                continue;
-            }
-            // A call keeps its control tokens (Gemma 4's <|"|> string marks).
-            if !tokenizer.is_control(next) || call {
-                let mut text = piece;
-                if skip_channel_name {
-                    match text.iter().position(|&c| c == b'\n') {
-                        None => text = &[],
-                        Some(nl) => {
-                            text = &text[nl + 1..];
-                            skip_channel_name = false;
-                        }
-                    }
-                }
-                if skip_newlines {
-                    while let [b'\n', rest @ ..] = text {
-                        text = rest;
-                    }
-                    skip_newlines = text.is_empty();
-                }
-                pending.extend_from_slice(text);
-            }
-            // Stop strings: the last longest_stop - 1 bytes are always held back,
-            // so a stop string can only appear within `pending`.
-            for s in &r.stop {
-                if let Some(at) = find(&pending, s) {
-                    pending.truncate(at);
-                    stopped_by_string = true;
-                }
-            }
-            let mut ready = complete_utf8_prefix(&pending);
-            if !stopped_by_string && longest_stop > 1 {
-                ready = ready.min(pending.len().saturating_sub(longest_stop - 1));
-            }
-            if ready > 0 {
-                let piece: Vec<u8> = pending.drain(..ready).collect();
-                if !flush(&mut g, &piece, call, reasoning) {
+            match split.feed(&mut g, piece, tokenizer.is_control(next), &mut emit) {
+                Fed::Go => {}
+                Fed::Abort => {
                     g.finish_reason = "abort";
                     break;
                 }
-            }
-            if stopped_by_string {
-                break;
+                Fed::Stop => break,
             }
             if g.tokens < r.max_tokens {
                 self.engine.eval(&[next])?;
             }
         }
-        if !pending.is_empty() && g.finish_reason != "abort" {
-            flush(&mut g, &pending, call, reasoning);
-        }
-        for c in &mut g.calls {
-            *c = trim(c).to_vec();
-        }
+        split.finish(&mut g, &mut emit);
         if g.finish_reason != "abort" && !stopping.load(Ordering::SeqCst) {
-            g.finish_reason = if stopped_by_string || g.tokens < r.max_tokens {
+            g.finish_reason = if split.stopped_by_string() || g.tokens < r.max_tokens {
                 "stop"
             } else {
                 "length"
@@ -436,6 +307,214 @@ impl Session {
         }
         g.gen_seconds = gen_start.elapsed().as_secs_f64();
         Ok(g)
+    }
+}
+
+/// What feeding a token to a `Splitter` asks of the generation loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fed {
+    /// Go on: evaluate the token and sample the next.
+    Go,
+    /// emit returned false (the client is gone).
+    Abort,
+    /// A stop string ended the answer.
+    Stop,
+}
+
+/// Splits generated tokens, as they come, into the answer, the reasoning and
+/// the tool-call blocks of a `Generated` (the server's streaming, and `brisk
+/// agent`'s): <think>...</think> (Qwen3/DeepSeek), <|channel>thought\n...<channel|>
+/// (Gemma 4), <|content_thinking|>...<|end_message|> (Inkling); <tool_call>
+/// blocks (Qwen), <|tool_call>...<tool_call|> (Gemma 4) and Inkling's
+/// <|message_model|>name<|content_invoke_tool_json|>{...}<|end_message|>.
+pub struct Splitter<'r> {
+    separate_reasoning: bool,
+    tools: bool,
+    hold_content: bool,
+    stop: &'r [Vec<u8>],
+    longest_stop: usize,
+    /// Decoded text not yet emitted (incomplete UTF-8, or a possible stop-string prefix).
+    pending: Vec<u8>,
+    stopped_by_string: bool,
+    /// Inside a <think> block (the tags are single tokens).
+    reasoning: bool,
+    /// Inside a <tool_call> block (Qwen: also single tokens).
+    call: bool,
+    /// Inkling: after a <|message_model|> header, the text before the block's content tag
+    /// (a call's function name, which its JSON repeats) is held until that tag.
+    header: bool,
+    header_text: Vec<u8>,
+    /// The newlines the templates put after the tags are dropped.
+    skip_newlines: bool,
+    /// Gemma 4: "thought\n" after <|channel>.
+    skip_channel_name: bool,
+}
+
+impl<'r> Splitter<'r> {
+    /// `thinking_open`: the prompt ends inside a reasoning block the model continues.
+    pub fn new(
+        separate_reasoning: bool,
+        thinking_open: bool,
+        tools: bool,
+        hold_content: bool,
+        stop: &'r [Vec<u8>],
+    ) -> Splitter<'r> {
+        Splitter {
+            separate_reasoning,
+            tools,
+            hold_content,
+            stop,
+            longest_stop: stop.iter().map(Vec::len).max().unwrap_or(0),
+            pending: Vec::new(),
+            stopped_by_string: false,
+            reasoning: separate_reasoning && thinking_open,
+            call: false,
+            header: false,
+            header_text: Vec::new(),
+            skip_newlines: false,
+            skip_channel_name: false,
+        }
+    }
+
+    /// Gemma 4 asks for the result after a call: its turn is over.
+    pub fn ends_turn(&self, g: &Generated, piece: &[u8]) -> bool {
+        !g.calls.is_empty() && !self.call && piece == b"<|tool_response>"
+    }
+
+    pub fn stopped_by_string(&self) -> bool {
+        self.stopped_by_string
+    }
+
+    fn flush(&self, g: &mut Generated, piece: &[u8], emit: &mut dyn FnMut(&[u8], bool) -> bool) -> bool {
+        if self.call {
+            if let Some(c) = g.calls.last_mut() {
+                c.extend_from_slice(piece);
+            }
+            return true;
+        }
+        if self.reasoning {
+            g.reasoning.extend_from_slice(piece);
+        } else {
+            g.text.extend_from_slice(piece);
+        }
+        if self.hold_content && !self.reasoning {
+            true
+        } else {
+            emit(piece, self.reasoning)
+        }
+    }
+
+    /// Takes the next generated token (its piece, and whether it is a control token).
+    pub fn feed(
+        &mut self,
+        g: &mut Generated,
+        piece: &[u8],
+        control: bool,
+        emit: &mut dyn FnMut(&[u8], bool) -> bool,
+    ) -> Fed {
+        // Qwen3/DeepSeek: <think>...</think>. Gemma 4: <|channel>thought\n...<channel|> (the name after
+        // the opening token is dropped up to its newline).
+        // Inkling: <|content_thinking|>...<|end_message|> (its other block headers are control tokens).
+        let think_tag = self.separate_reasoning
+            && matches!(
+                piece,
+                b"<think>" | b"</think>" | b"<|channel>" | b"<channel|>" | b"<|content_thinking|>" | b"<|end_message|>"
+            );
+        // Inkling: <|message_model|>name<|content_invoke_tool_json|>{"name":..,"args":{..}}<|end_message|>
+        let inkling_call = self.tools && piece == b"<|content_invoke_tool_json|>";
+        if self.tools && control {
+            if self.header && !inkling_call {
+                // not a call: the held text (normally none) belongs to the block
+                self.pending.extend_from_slice(&self.header_text);
+            }
+            self.header = piece == b"<|message_model|>";
+            self.header_text.clear();
+        } else if self.header {
+            self.header_text.extend_from_slice(piece);
+            return Fed::Go;
+        }
+        let call_tag = self.tools
+            && (inkling_call
+                || (self.call && piece == b"<|end_message|>")
+                || matches!(
+                    piece,
+                    b"<tool_call>" | b"</tool_call>" | b"<|tool_call>" | b"<tool_call|>"
+                ));
+        if think_tag || call_tag {
+            if !self.pending.is_empty() {
+                // Whatever was held back belongs to the block that just ended.
+                let pending = std::mem::take(&mut self.pending);
+                if !self.flush(g, &pending, emit) {
+                    return Fed::Abort;
+                }
+            }
+            if think_tag {
+                self.reasoning = piece == b"<think>" || piece == b"<|channel>" || piece == b"<|content_thinking|>";
+                self.skip_channel_name = piece == b"<|channel>";
+            }
+            if call_tag {
+                self.call = piece == b"<tool_call>" || piece == b"<|tool_call>" || inkling_call;
+                if self.call {
+                    g.calls.push(Vec::new());
+                }
+            }
+            self.skip_newlines = true;
+            return Fed::Go;
+        }
+        // A call keeps its control tokens (Gemma 4's <|"|> string marks).
+        if !control || self.call {
+            let mut text = piece;
+            if self.skip_channel_name {
+                match text.iter().position(|&c| c == b'\n') {
+                    None => text = &[],
+                    Some(nl) => {
+                        text = &text[nl + 1..];
+                        self.skip_channel_name = false;
+                    }
+                }
+            }
+            if self.skip_newlines {
+                while let [b'\n', rest @ ..] = text {
+                    text = rest;
+                }
+                self.skip_newlines = text.is_empty();
+            }
+            self.pending.extend_from_slice(text);
+        }
+        // Stop strings: the last longest_stop - 1 bytes are always held back,
+        // so a stop string can only appear within `pending`.
+        for s in self.stop {
+            if let Some(at) = find(&self.pending, s) {
+                self.pending.truncate(at);
+                self.stopped_by_string = true;
+            }
+        }
+        let mut ready = complete_utf8_prefix(&self.pending);
+        if !self.stopped_by_string && self.longest_stop > 1 {
+            ready = ready.min(self.pending.len().saturating_sub(self.longest_stop - 1));
+        }
+        if ready > 0 {
+            let piece: Vec<u8> = self.pending.drain(..ready).collect();
+            if !self.flush(g, &piece, emit) {
+                return Fed::Abort;
+            }
+        }
+        if self.stopped_by_string {
+            return Fed::Stop;
+        }
+        Fed::Go
+    }
+
+    /// The end of the answer: what was held back is flushed (unless the answer
+    /// was aborted), and the calls' text trimmed.
+    pub fn finish(&mut self, g: &mut Generated, emit: &mut dyn FnMut(&[u8], bool) -> bool) {
+        if !self.pending.is_empty() && g.finish_reason != "abort" {
+            let pending = std::mem::take(&mut self.pending);
+            self.flush(g, &pending, emit);
+        }
+        for c in &mut g.calls {
+            *c = trim(c).to_vec();
+        }
     }
 }
 
@@ -514,8 +593,9 @@ pub fn tool_calls_of(g: &mut Generated, r: &Request, id: &str) -> Result<Vec<Jso
                 if let [rest @ .., b'\n'] = value {
                     value = rest;
                 }
-                // Numbers, objects and arrays keep their type.
+                // Numbers, objects and arrays keep their type (unless the text is asked for).
                 let parsed = match json::parse(value) {
+                    _ if r.raw_parameters => Json::Str(value.to_vec()),
                     None | Some(Json::Str(_)) => Json::Str(value.to_vec()),
                     Some(v) => v,
                 };
@@ -668,6 +748,27 @@ mod tests {
         assert_eq!(complete_utf8_prefix(b"\x81\x81"), 2);
         assert_eq!(complete_utf8_prefix(b"a\xFF"), 2);
         assert_eq!(trim(b" \x0b{x}\n\t"), b"{x}");
+    }
+
+    #[test]
+    fn raw_parameters_keep_the_text() {
+        let r = Request {
+            tools: true,
+            raw_parameters: true,
+            tool_names: vec![b"write_file".to_vec()],
+            ..Default::default()
+        };
+        let mut g = generated(
+            "",
+            &[
+                "<function=write_file>\n<parameter=content>\n{\"a\": 1.50}\n\n</parameter>\n<parameter=n>\n3\n</parameter>\n</function>",
+            ],
+        );
+        let calls = tool_calls_of(&mut g, &r, "c").unwrap();
+        assert_eq!(
+            dumped(&calls),
+            r#"[{"id":"c-0","type":"function","function":{"name":"write_file","arguments":"{\"content\":\"{\\\"a\\\": 1.50}\\n\",\"n\":\"3\"}"}}]"#
+        );
     }
 
     #[test]

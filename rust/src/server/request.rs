@@ -450,6 +450,9 @@ pub struct Request {
     pub tool_names: Vec<Vec<u8>>,
     /// Llama 3 with tools: the whole answer may be a call, so content waits for the end.
     pub hold_content: bool,
+    /// Qwen's XML calls: every parameter value kept as the text the model wrote (`brisk
+    /// agent`, whose tools take file contents) rather than parsed as JSON where it parses.
+    pub raw_parameters: bool,
 }
 
 /// What reading a request needs of the model.

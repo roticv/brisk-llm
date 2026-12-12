@@ -30,8 +30,8 @@ use crate::{audio, catalog, image, multimodal, projector, server};
 
 /// An error: the message `main` prints after "error: " (bytes: a chat
 /// template's errors may quote the conversation).
-type Fail = Vec<u8>;
-type Result<T> = std::result::Result<T, Fail>;
+pub(crate) type Fail = Vec<u8>;
+pub(crate) type Result<T> = std::result::Result<T, Fail>;
 
 fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(message.into().into_bytes())
@@ -68,6 +68,8 @@ const USAGE: &str =
                   [--name <id>] [-v] [--no-prefetch] [--mlock] [--queue <n>] [--mmproj <mmproj.gguf>]
                   OpenAI-compatible API (/v1/chat/completions, /v1/models); the weights are paged in at start
        brisk template <model.gguf> (<role> <content>)...   the rendered chat prompt
+       brisk agent <model.gguf> [options] (<task> | -f <task-file>)   a coding agent in a project directory
+                  (brisk agent alone lists its options)
        brisk pull [<name>...] [--dir <dir>]   download a verified model file (no name: list them)
 
 generate options:
@@ -103,7 +105,7 @@ fn usage() -> Result<i32> {
 }
 
 /// `std::thread::hardware_concurrency()` as the C++ standard library computes it.
-fn hardware_concurrency() -> usize {
+pub(crate) fn hardware_concurrency() -> usize {
     // SAFETY: a plain query.
     let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
     if n > 0 { n as usize } else { 0 }
@@ -155,7 +157,7 @@ fn errno() -> c_int {
 
 /// The integer flags' values as the C++ parse_number took them: digits only
 /// (no sign), the whole text, within the type's range.
-fn parse_unsigned(flag: &str, value: &str, max: u64) -> Result<u64> {
+pub(crate) fn parse_unsigned(flag: &str, value: &str, max: u64) -> Result<u64> {
     let invalid = || format!("invalid value '{value}' for {flag}").into_bytes();
     if value.starts_with('-') {
         return Err(invalid());
@@ -180,7 +182,7 @@ fn parse_unsigned(flag: &str, value: &str, max: u64) -> Result<u64> {
 }
 
 /// A float flag's value as the C++ parse_number took it (std::stod, then float).
-fn parse_float(flag: &str, value: &str) -> Result<f32> {
+pub(crate) fn parse_float(flag: &str, value: &str) -> Result<f32> {
     let invalid = || format!("invalid value '{value}' for {flag}").into_bytes();
     let c = c_text(value);
     let mut end: *mut c_char = std::ptr::null_mut();
@@ -222,11 +224,11 @@ fn read_file(path: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn read_text_file(path: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_text_file(path: &str) -> Result<Vec<u8>> {
     read_file(path).ok_or_else(|| format!("cannot open '{path}'").into_bytes())
 }
 
-fn open_files(path: &str) -> Result<ModelFiles> {
+pub(crate) fn open_files(path: &str) -> Result<ModelFiles> {
     ModelFiles::open(path).or_fail()
 }
 
@@ -510,10 +512,10 @@ fn seconds_since(start: Instant) -> f64 {
     start.elapsed().as_secs_f64()
 }
 
-type Backend = Box<dyn Engine + Send>;
+pub(crate) type Backend = Box<dyn Engine + Send>;
 
 /// A session for `model` on the CPU or the GPU.
-fn session_for(
+pub(crate) fn session_for(
     metal: Option<MetalBackend>,
     gpu: bool,
     files: &Arc<ModelFiles>,
@@ -1412,6 +1414,14 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
 
     if command == "encode" {
         return cmd_encode(args, metal);
+    }
+
+    if command == "agent" {
+        if args.len() < 2 {
+            cio::write_err(crate::agent::USAGE.as_bytes());
+            return Ok(2);
+        }
+        return crate::agent::main(&args[1..], metal);
     }
 
     if command == "perplexity" {
