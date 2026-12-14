@@ -330,8 +330,15 @@ impl Tools {
         Ok(real)
     }
 
-    /// Runs a call; `approve` asks the user about a command.
-    pub fn call(&mut self, name: &str, arguments: &[u8], approve: &mut dyn FnMut(&str) -> Approval) -> Outcome {
+    /// Runs a call; `approve` asks the user about a command; `interrupted` is polled
+    /// while a command runs (true: the user pressed Ctrl-C, and the command is killed).
+    pub fn call(
+        &mut self,
+        name: &str,
+        arguments: &[u8],
+        approve: &mut dyn FnMut(&str) -> Approval,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Outcome {
         let args = match Args::parse(arguments) {
             Ok(a) => a,
             Err(e) => return error(format!("{name}: {e}")),
@@ -342,7 +349,7 @@ impl Tools {
             "grep" => self.grep(&args),
             "edit_file" => self.edit_file(&args),
             "write_file" => self.write_file(&args),
-            "run" => self.run(&args, approve),
+            "run" => self.run(&args, approve, interrupted),
             _ => Err(format!(
                 "there is no tool '{name}'; the tools are read_file, list_dir, grep, edit_file, write_file and run"
             )),
@@ -733,7 +740,12 @@ impl Tools {
         !is_compound(command) && self.allow.iter().any(|p| has_prefix(command, p))
     }
 
-    fn run(&mut self, args: &Args, approve: &mut dyn FnMut(&str) -> Approval) -> Result<Outcome, String> {
+    fn run(
+        &mut self,
+        args: &Args,
+        approve: &mut dyn FnMut(&str) -> Approval,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Outcome, String> {
         let command = args.required("command")?;
         if command.trim().is_empty() {
             return Err("the command is empty".to_string());
@@ -758,12 +770,14 @@ impl Tools {
                 }
             }
         }
-        let r = run_command(&self.root, &command, Duration::from_secs(timeout))?;
+        let r = run_command(&self.root, &command, Duration::from_secs(timeout), interrupted)?;
         let mut text = trim_output(&r.output, MAX_OUTPUT);
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        let status = if r.timed_out {
+        let status = if r.interrupted {
+            format!("[interrupted by the user after {:.0} s: killed]", r.seconds)
+        } else if r.timed_out {
             format!("[killed after {timeout} s: timed out]")
         } else {
             match r.code {
@@ -774,7 +788,7 @@ impl Tools {
         text.push_str(&status);
         let lines = r.output.iter().filter(|&&c| c == b'\n').count();
         Ok(Outcome {
-            ok: r.code == Some(0) && !r.timed_out,
+            ok: r.code == Some(0) && !r.timed_out && !r.interrupted,
             text,
             summary: format!("{status} {lines} lines of output, {:.1} s", r.seconds),
         })
@@ -786,6 +800,8 @@ pub struct RunResult {
     pub output: Vec<u8>,
     pub code: Option<i32>,
     pub timed_out: bool,
+    /// Killed because `interrupted` said so.
+    pub interrupted: bool,
     pub seconds: f64,
 }
 
@@ -841,8 +857,14 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
 
 /// Runs `/bin/sh -c command` in `dir` in a process group of its own, its stdout and
 /// stderr into one pipe, no stdin; the group is killed after the timeout, and once the
-/// shell exits (so a background process cannot hold the output open).
-pub fn run_command(dir: &Path, command: &str, timeout: Duration) -> Result<RunResult, String> {
+/// shell exits (so a background process cannot hold the output open), or when
+/// `interrupted` returns true (polled every 10 ms).
+pub fn run_command(
+    dir: &Path,
+    command: &str,
+    timeout: Duration,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<RunResult, String> {
     let start = Instant::now();
     let (read_end, write_end) = pipe()?;
     let write2 = write_end.try_clone().map_err(|e| e.to_string())?;
@@ -882,14 +904,16 @@ pub fn run_command(dir: &Path, command: &str, timeout: Duration) -> Result<RunRe
         cap.into_bytes()
     });
     let mut timed_out = false;
+    let mut stopped = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {}
             Err(_) => break None,
         }
-        if start.elapsed() >= timeout {
-            timed_out = true;
+        stopped = interrupted();
+        if stopped || start.elapsed() >= timeout {
+            timed_out = !stopped;
             // SAFETY: signalling the child's process group.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
             break child.wait().ok();
@@ -904,6 +928,7 @@ pub fn run_command(dir: &Path, command: &str, timeout: Duration) -> Result<RunRe
         output,
         code: status.and_then(|s| s.code()),
         timed_out,
+        interrupted: stopped,
         seconds: start.elapsed().as_secs_f64(),
     })
 }
@@ -924,7 +949,7 @@ mod tests {
     }
 
     fn call(t: &mut Tools, name: &str, args: &str) -> Outcome {
-        t.call(name, args.as_bytes(), &mut |_| Approval::No)
+        t.call(name, args.as_bytes(), &mut |_| Approval::No, &|| false)
     }
 
     #[test]
@@ -1049,6 +1074,7 @@ mod tests {
             Path::new("/"),
             "yes x | head -c 1000000; echo done",
             Duration::from_secs(20),
+            &|| false,
         )
         .unwrap();
         assert_eq!(r.code, Some(0));
@@ -1059,12 +1085,33 @@ mod tests {
     #[test]
     fn run_combines_output_times_out_and_asks() {
         let root = scratch("run");
-        let r = run_command(&root, "echo out; echo err 1>&2; exit 3", Duration::from_secs(20)).unwrap();
+        let r = run_command(
+            &root,
+            "echo out; echo err 1>&2; exit 3",
+            Duration::from_secs(20),
+            &|| false,
+        )
+        .unwrap();
         assert_eq!(r.code, Some(3));
         assert_eq!(String::from_utf8_lossy(&r.output), "out\nerr\n");
         let start = Instant::now();
-        let r = run_command(&root, "sleep 30 & sleep 30", Duration::from_millis(300)).unwrap();
-        assert!(r.timed_out && start.elapsed() < Duration::from_secs(5));
+        let r = run_command(&root, "sleep 30 & sleep 30", Duration::from_millis(300), &|| false).unwrap();
+        assert!(r.timed_out && !r.interrupted && start.elapsed() < Duration::from_secs(5));
+        // Ctrl-C: the group is killed, and the result says so
+        let start = Instant::now();
+        let mut t = Tools::new(&root, true, Vec::new(), false).unwrap();
+        let o = t.call(
+            "run",
+            br#"{"command": "echo started; sleep 30"}"#,
+            &mut |_| Approval::No,
+            &|| start.elapsed() > Duration::from_millis(300),
+        );
+        assert!(
+            !o.ok && o.text.contains("started\n[interrupted by the user"),
+            "{}",
+            o.text
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
         // no terminal: refused
         let mut t = tools(&root);
         let o = call(&mut t, "run", r#"{"command": "echo hi"}"#);
@@ -1085,8 +1132,8 @@ mod tests {
             asked += 1;
             Approval::Always
         };
-        assert!(t.call("run", br#"{"command": "ls -a"}"#, &mut ask).ok);
-        assert!(t.call("run", br#"{"command": "ls -a ."}"#, &mut ask).ok);
+        assert!(t.call("run", br#"{"command": "ls -a"}"#, &mut ask, &|| false).ok);
+        assert!(t.call("run", br#"{"command": "ls -a ."}"#, &mut ask, &|| false).ok);
         assert_eq!(asked, 1);
         assert_eq!(prefix_of("  cargo test --release"), "cargo test");
         std::fs::remove_dir_all(&root).unwrap();

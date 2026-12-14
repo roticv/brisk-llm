@@ -255,15 +255,24 @@ impl Kv {
             if x.starts_with(&z) && z.starts_with(y) && turn.start <= self.cached.len() {
                 let canonical = &z[y.len()..];
                 let generated = &self.cached[turn.start..];
-                // The turn's closing: from its last end-of-generation token (the model's own
-                // stop token is never evaluated; the template's takes its place).
-                let close_at = canonical
-                    .iter()
-                    .rposition(|&t| r.tokenizer.is_end_of_generation(t))
-                    .unwrap_or(canonical.len());
-                let closing = &canonical[close_at..];
-                let deviation = generated.len().max(close_at) - common_prefix(generated, &canonical[..close_at]);
-                let mut append = closing.to_vec();
+                let mut append = Vec::new();
+                let mut deviation = 0;
+                if canonical.starts_with(generated) {
+                    // The model's tokens are the start of the template's rendering of its turn (all
+                    // of it but the closing, or part of it, when the turn was interrupted): the
+                    // rest of the rendering follows.
+                    append.extend_from_slice(&canonical[generated.len()..]);
+                } else {
+                    // Written otherwise: kept, and the turn's closing appended, from its last
+                    // end-of-generation token (the model's own stop token is never evaluated; the
+                    // template's takes its place).
+                    let close_at = canonical
+                        .iter()
+                        .rposition(|&t| r.tokenizer.is_end_of_generation(t))
+                        .unwrap_or(canonical.len());
+                    deviation = generated.len().max(close_at) - common_prefix(generated, &canonical[..close_at]);
+                    append.extend_from_slice(&canonical[close_at..]);
+                }
                 append.extend_from_slice(&x[z.len()..]);
                 return Ok(Plan {
                     keep: self.cached.len(),
@@ -292,6 +301,13 @@ impl Kv {
     pub fn applied(&mut self, plan: &Plan) {
         self.cached.truncate(plan.keep);
         self.cached.extend_from_slice(&plan.append);
+        self.turn = None;
+    }
+
+    /// The session holds `cached` (an interrupted prompt: part of a plan): the next
+    /// plan starts from the longest common prefix.
+    pub fn reset(&mut self, cached: Vec<Token>) {
+        self.cached = cached;
         self.turn = None;
     }
 }

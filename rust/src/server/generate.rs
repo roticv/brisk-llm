@@ -385,6 +385,11 @@ impl<'r> Splitter<'r> {
         self.stopped_by_string
     }
 
+    /// Inside a tool-call block (its last call is incomplete if the answer stops here).
+    pub fn in_call(&self) -> bool {
+        self.call
+    }
+
     fn flush(&self, g: &mut Generated, piece: &[u8], emit: &mut dyn FnMut(&[u8], bool) -> bool) -> bool {
         if self.call {
             if let Some(c) = g.calls.last_mut() {

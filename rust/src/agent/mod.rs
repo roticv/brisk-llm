@@ -10,10 +10,13 @@
 //! calls, are the server's (`server::generate`).
 
 pub mod convo;
+pub mod input;
 pub mod regex;
 pub mod tools;
 
+use std::cell::RefCell;
 use std::io::{IsTerminal, Write};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -34,6 +37,7 @@ use crate::server::generate::{Fed, Generated, Splitter, tool_calls_of};
 use crate::server::request::Request;
 use crate::tokenizer::{Token, Tokenizer};
 use convo::{Call, Kv, Msg, Renderer};
+use input::{Prompted, Signal};
 use tools::{Approval, Tools};
 
 type Result<T> = cli::Result<T>;
@@ -42,10 +46,11 @@ fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(message.into().into_bytes())
 }
 
-pub const USAGE: &str = "usage: brisk agent <model.gguf> [options] (<task> | -f <task-file>)
+pub const USAGE: &str = "usage: brisk agent <model.gguf> [options] [<task> | -f <task-file>]
   a coding agent: the model reads, edits and tests the code in a project directory with tools
-  (read_file, list_dir, grep, edit_file, write_file, run); at a terminal, further messages follow
-  (an empty line or Ctrl-D ends the conversation)
+  (read_file, list_dir, grep, edit_file, write_file, run); at a terminal, the task may be left out
+  (the first message is asked for) and further messages follow (/help: the keys; an empty line,
+  /exit or Ctrl-D ends the conversation; Ctrl-C stops the model or a command)
 
 options:
   --dir <project>       the project directory (default: the current one); paths cannot leave it
@@ -64,6 +69,13 @@ options:
   --log <file.jsonl>    a transcript: messages, tool calls, results, timings
   -v                    a line of statistics per step
 ";
+
+/// A prompt is evaluated in batches of at most this many tokens, so Ctrl-C can stop it between them.
+const PREFILL_BATCH: usize = 512;
+/// What the next user message starts with after an interrupted turn.
+const INTERRUPTED_NOTE: &str = "[The user interrupted your previous turn with Ctrl-C.]\n\n";
+/// The result of a call the user's interrupt kept from running.
+const NOT_RUN: &str = "error: not run: the user interrupted the turn (Ctrl-C) before this call ran";
 
 /// The most tokens one turn of the model may take.
 const TURN_TOKENS: usize = 16384;
@@ -99,7 +111,8 @@ struct Options {
     draft_tokens: usize,
     log: String,
     verbose: bool,
-    task: Vec<u8>,
+    /// None: ask for it (at a terminal).
+    task: Option<Vec<u8>>,
 }
 
 fn parse_args(args: &[String]) -> Result<Options> {
@@ -124,7 +137,7 @@ fn parse_args(args: &[String]) -> Result<Options> {
         draft_tokens: 0,
         log: String::new(),
         verbose: false,
-        task: Vec::new(),
+        task: None,
     };
     let mut have_task = false;
     let mut i = 1;
@@ -159,7 +172,7 @@ fn parse_args(args: &[String]) -> Result<Options> {
                         if have_task {
                             return fail("give the task once (an argument or -f)");
                         }
-                        o.task = cli::read_text_file(value)?;
+                        o.task = Some(cli::read_text_file(value)?);
                         have_task = true;
                     }
                 }
@@ -169,13 +182,13 @@ fn parse_args(args: &[String]) -> Result<Options> {
                 if have_task {
                     return fail("give the task once (an argument or -f; quote it)");
                 }
-                o.task = flag.as_bytes().to_vec();
+                o.task = Some(flag.as_bytes().to_vec());
                 have_task = true;
             }
         }
         i += 1;
     }
-    if !have_task || o.task.iter().all(u8::is_ascii_whitespace) {
+    if o.task.as_ref().is_some_and(|t| t.iter().all(u8::is_ascii_whitespace)) {
         return fail(format!("no task given\n{USAGE}"));
     }
     if o.max_steps == 0 {
@@ -472,6 +485,45 @@ pub struct Totals {
     pub end: &'static str,
 }
 
+/// Where the agent looks for an interrupt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Point {
+    /// Before each batch of a prompt.
+    Prefill,
+    /// Before each token (each round, drafting).
+    Token,
+    /// While a command runs, and after each call.
+    Tool,
+}
+
+/// Ctrl-C, as the agent sees it (`input`'s flag; a script in the tests).
+pub trait Interrupt {
+    fn check(&self, at: Point) -> Signal;
+    /// The interrupt was handled.
+    fn clear(&self) {}
+}
+
+/// No interrupts (no terminal).
+pub struct Never;
+
+impl Interrupt for Never {
+    fn check(&self, _: Point) -> Signal {
+        Signal::None
+    }
+}
+
+/// The SIGINT flag.
+pub struct CtrlC;
+
+impl Interrupt for CtrlC {
+    fn check(&self, _: Point) -> Signal {
+        input::signal()
+    }
+    fn clear(&self) {
+        input::clear()
+    }
+}
+
 /// A speculative-decoding setup.
 pub struct Draft {
     pub drafter: Box<dyn Drafter>,
@@ -501,6 +553,9 @@ pub struct Agent<'a> {
     drafter_seen: usize,
     /// One generator for the whole conversation.
     token_sampler: TokenSampler,
+    pub interrupt: Rc<dyn Interrupt + 'a>,
+    /// The last turn was interrupted: the next user message says so.
+    note: bool,
 }
 
 /// The model's turn as it came out.
@@ -508,6 +563,18 @@ struct Turn {
     generated: Generated,
     /// The turn ran out of room (the turn's limit or the context).
     cut: bool,
+    /// Ctrl-C stopped it (Signal::None: it ended).
+    interrupted: Signal,
+    /// It stopped inside a call (whose text is then incomplete).
+    in_call: bool,
+}
+
+/// How a prompt's evaluation ended.
+enum Prefilled {
+    Logits(Vec<f32>),
+    /// The context cannot hold the conversation and an answer.
+    Full,
+    Interrupted(Signal),
 }
 
 fn engine_error(e: brisk_engine::Error) -> Vec<u8> {
@@ -575,6 +642,8 @@ impl<'a> Agent<'a> {
             },
             drafter_seen: 0,
             token_sampler: TokenSampler::new(sampler),
+            interrupt: Rc::new(Never),
+            note: false,
         }
     }
 
@@ -597,9 +666,9 @@ impl<'a> Agent<'a> {
         self.log.write("start", fields);
     }
 
-    /// Evaluates what the conversation adds since the session's last turn and
-    /// returns the logits for the model's next token, or None when the context is full.
-    fn prefill(&mut self) -> Result<Option<Vec<f32>>> {
+    /// Evaluates what the conversation adds since the session's last turn (in batches,
+    /// stopping between them at Ctrl-C) and returns the logits for the model's next token.
+    fn prefill(&mut self) -> Result<Prefilled> {
         let plan = self.kv.plan(&mut self.renderer, &self.msgs)?;
         if plan.keep + plan.append.len() + RESERVE > self.context {
             self.display.status(&format!(
@@ -609,7 +678,7 @@ impl<'a> Agent<'a> {
                 RESERVE,
                 self.context
             ));
-            return Ok(None);
+            return Ok(Prefilled::Full);
         }
         let start = Instant::now();
         if self.kv.cached.len() > plan.keep {
@@ -622,7 +691,33 @@ impl<'a> Agent<'a> {
         let at = self.session.position().min(plan.keep);
         let mut tokens: Vec<Token> = self.kv.cached[at..plan.keep].to_vec();
         tokens.extend_from_slice(&plan.append);
-        let logits = self.session.eval(&tokens).map_err(engine_error)?.to_vec();
+        let mut logits = Vec::new();
+        let mut done = 0;
+        while done < tokens.len() {
+            let signal = self.interrupt.check(Point::Prefill);
+            if signal != Signal::None {
+                // What the session holds: the plan's tokens up to here.
+                let mut held = self.kv.cached[..plan.keep].to_vec();
+                held.extend_from_slice(&plan.append);
+                held.truncate(self.session.position());
+                self.kv.reset(held);
+                self.totals.prompt_tokens += done;
+                self.totals.prompt_seconds += start.elapsed().as_secs_f64();
+                self.log.write(
+                    "prefill",
+                    vec![
+                        ("evaluated", count(done)),
+                        ("kept", count(plan.keep)),
+                        ("seconds", num(start.elapsed().as_secs_f64())),
+                        ("interrupted", Json::Bool(true)),
+                    ],
+                );
+                return Ok(Prefilled::Interrupted(signal));
+            }
+            let end = (done + PREFILL_BATCH).min(tokens.len());
+            logits = self.session.eval(&tokens[done..end]).map_err(engine_error)?.to_vec();
+            done = end;
+        }
         let seconds = start.elapsed().as_secs_f64();
         if plan.resynced {
             self.totals.resyncs += 1;
@@ -666,7 +761,7 @@ impl<'a> Agent<'a> {
         self.kv.applied(&plan);
         let message = self.msgs.len();
         self.kv.start_turn(plan.rendered, message);
-        Ok(Some(logits))
+        Ok(Prefilled::Logits(logits))
     }
 
     /// The model's turn: tokens sampled (or drafted and verified) until it ends its turn.
@@ -701,6 +796,8 @@ impl<'a> Agent<'a> {
         let turn_start = self.kv.cached.len();
         let mut produced: Vec<Token> = Vec::new();
         let mut cut = false;
+        let mut interrupted = Signal::None;
+        let interrupt = Rc::clone(&self.interrupt);
         // Feeds a token: false when the turn is over (its end token is not kept).
         let mut take = |t: Token, g: &mut Generated, produced: &mut Vec<Token>| -> Result<bool> {
             if tokenizer.is_end_of_generation(t) {
@@ -725,6 +822,10 @@ impl<'a> Agent<'a> {
                         cut = true;
                         break;
                     }
+                    interrupted = interrupt.check(Point::Token);
+                    if interrupted != Signal::None {
+                        break;
+                    }
                     let next = sampler.sample(&logits);
                     if !take(next, &mut g, &mut produced)? {
                         break;
@@ -734,6 +835,7 @@ impl<'a> Agent<'a> {
             }
             Some(d) => {
                 let first = argmax(&logits) as Token;
+                interrupted = interrupt.check(Point::Token);
                 // The drafter sees what the session evaluated since its last turn (a prediction
                 // head: only the first prompt, to know it has started; it follows every batch itself).
                 let seen = self.drafter_seen.min(turn_start);
@@ -744,13 +846,17 @@ impl<'a> Agent<'a> {
                         .observe(&*self.session, &self.kv.cached[seen..])
                         .map_err(engine_error)?;
                 }
-                if take(first, &mut g, &mut produced)? {
+                if interrupted == Signal::None && take(first, &mut g, &mut produced)? {
                     d.drafter.observe(&*self.session, &[first]).map_err(engine_error)?;
                     let mut speculator =
                         Speculator::new(&mut *self.session, &mut *d.drafter, first, d.tokens, d.back_off);
                     'turn: loop {
                         if produced.len() >= limit {
                             cut = true;
+                            break;
+                        }
+                        interrupted = interrupt.check(Point::Token);
+                        if interrupted != Signal::None {
                             break;
                         }
                         for t in speculator.step().map_err(engine_error)? {
@@ -763,8 +869,9 @@ impl<'a> Agent<'a> {
                     self.totals.drafted += st.drafted;
                     self.totals.accepted += st.accepted;
                 }
-                // The session holds the turn's tokens up to its carry, or guesses past its end:
-                // it is brought to exactly the tokens produced.
+                // The session holds the turn's tokens up to its carry, or guesses past its end
+                // (or, interrupted, every token produced but the carry): it is brought to exactly
+                // the tokens produced.
                 let pos = self.session.position();
                 let want = turn_start + produced.len();
                 if pos > want {
@@ -777,17 +884,27 @@ impl<'a> Agent<'a> {
                 }
             }
         }
+        let in_call = split.in_call();
         split.finish(&mut g, &mut emit);
         self.kv.cached.extend_from_slice(&produced);
         self.drafter_seen = self.kv.cached.len();
         g.gen_seconds = start.elapsed().as_secs_f64();
         self.totals.generated += produced.len();
         self.totals.gen_seconds += g.gen_seconds;
-        Ok(Turn { generated: g, cut })
+        Ok(Turn {
+            generated: g,
+            cut,
+            interrupted,
+            in_call,
+        })
     }
 
     /// The model's turn as a message, and its calls.
-    fn assistant_message(&self, mut g: Generated) -> Result<Msg> {
+    /// `incomplete`: the last call's text was cut off (an interrupted turn), and is dropped.
+    fn assistant_message(&self, mut g: Generated, incomplete: bool) -> Result<Msg> {
+        if incomplete {
+            g.calls.pop();
+        }
         let mut names: Vec<Vec<u8>> = tools::definitions()
             .iter()
             .filter_map(|d| {
@@ -831,19 +948,78 @@ impl<'a> Agent<'a> {
         Ok(m)
     }
 
-    /// Runs the conversation from `task`; `next_user` gives the user's next message
-    /// after each answer (None ends it), `approve` asks about commands.
+    /// The user's next message (after `note`, when the last turn was interrupted), or
+    /// false: the conversation ends.
+    fn ask_user(&mut self, next_user: &mut dyn FnMut() -> Prompted) -> bool {
+        self.interrupt.clear();
+        match next_user() {
+            Prompted::Message(text) => {
+                let mut content = Vec::new();
+                if std::mem::take(&mut self.note) {
+                    content.extend_from_slice(INTERRUPTED_NOTE.as_bytes());
+                }
+                content.extend_from_slice(&text);
+                let m = Msg::new("user", content);
+                self.log.message(&m);
+                self.msgs.push(m);
+                true
+            }
+            Prompted::End => {
+                self.totals.end = "done";
+                false
+            }
+            Prompted::Exit => {
+                self.totals.end = "interrupted";
+                false
+            }
+        }
+    }
+
+    /// Ctrl-C stopped the turn (`what` was going on): back to the prompt, or the end.
+    fn interrupted(&mut self, signal: Signal, what: &str) {
+        self.display.end_turn();
+        self.display.status(&format!("[interrupted: {what}]"));
+        self.log.write("interrupt", vec![("during", text(what.as_bytes()))]);
+        self.note = true;
+        if signal == Signal::Exit {
+            self.totals.end = "interrupted";
+        }
+    }
+
+    /// Runs the conversation from `task` (None: the first message is asked for);
+    /// `next_user` gives the user's next message after each answer or interrupt,
+    /// `approve` asks about commands.
     pub fn run(
         &mut self,
-        task: &[u8],
-        next_user: &mut dyn FnMut() -> Option<Vec<u8>>,
+        task: Option<&[u8]>,
+        next_user: &mut dyn FnMut() -> Prompted,
         approve: &mut dyn FnMut(&str) -> Approval,
     ) -> Result<()> {
-        self.msgs.push(Msg::new("user", task));
-        for m in self.msgs.clone().iter() {
-            self.log.message(m);
+        self.log.message(&self.msgs[0].clone());
+        match task {
+            Some(t) => {
+                let m = Msg::new("user", t);
+                self.log.message(&m);
+                self.msgs.push(m);
+            }
+            None => {
+                if !self.ask_user(next_user) {
+                    return Ok(());
+                }
+            }
         }
         let mut steps_this_turn = 0;
+        // After an interrupt: the user's next message (false: the conversation ends).
+        macro_rules! back_to_the_prompt {
+            ($signal:expr, $what:expr) => {{
+                self.interrupted($signal, $what);
+                if $signal == Signal::Exit || !self.ask_user(next_user) {
+                    return Ok(());
+                }
+                steps_this_turn = 0;
+                continue;
+            }};
+        }
         loop {
             if steps_this_turn == self.max_steps {
                 self.display.status(&format!(
@@ -853,9 +1029,13 @@ impl<'a> Agent<'a> {
                 self.totals.end = "max-steps";
                 return Ok(());
             }
-            let Some(logits) = self.prefill()? else {
-                self.totals.end = "context-full";
-                return Ok(());
+            let logits = match self.prefill()? {
+                Prefilled::Logits(l) => l,
+                Prefilled::Full => {
+                    self.totals.end = "context-full";
+                    return Ok(());
+                }
+                Prefilled::Interrupted(signal) => back_to_the_prompt!(signal, "while the prompt was evaluated"),
             };
             steps_this_turn += 1;
             self.totals.steps += 1;
@@ -863,7 +1043,8 @@ impl<'a> Agent<'a> {
             self.display.end_turn();
             let gen_tokens = turn.generated.tokens;
             let gen_seconds = turn.generated.gen_seconds;
-            let msg = self.assistant_message(turn.generated)?;
+            let interrupted = turn.interrupted;
+            let msg = self.assistant_message(turn.generated, interrupted != Signal::None && turn.in_call)?;
             if self.verbose {
                 self.display.status(&format!(
                     "  [step {}: {} tokens in {:.2} s ({:.1}/s), context {} of {}]",
@@ -883,11 +1064,18 @@ impl<'a> Agent<'a> {
                     ("seconds", num(gen_seconds)),
                     ("position", count(self.session.position())),
                     ("cut", Json::Bool(turn.cut)),
+                    ("interrupted", Json::Bool(interrupted != Signal::None)),
                 ],
             );
             self.log.message(&msg);
             let calls = msg.calls.clone();
             self.msgs.push(msg);
+            if interrupted != Signal::None {
+                // Calls the model finished writing get a result saying they did not run, so the
+                // conversation stays well formed.
+                self.not_run(&calls);
+                back_to_the_prompt!(interrupted, "the model's turn was stopped; what it wrote is kept");
+            }
             if turn.cut {
                 let full = self.session.position() + 1 >= self.context;
                 self.display.status(if full {
@@ -900,26 +1088,22 @@ impl<'a> Agent<'a> {
             }
             if calls.is_empty() {
                 // An answer: the user's next message, or the end.
-                match next_user() {
-                    Some(text) => {
-                        let m = Msg::new("user", text);
-                        self.log.message(&m);
-                        self.msgs.push(m);
-                        steps_this_turn = 0;
-                        continue;
-                    }
-                    None => {
-                        self.totals.end = "done";
-                        return Ok(());
-                    }
+                if !self.ask_user(next_user) {
+                    return Ok(());
                 }
+                steps_this_turn = 0;
+                continue;
             }
-            for c in &calls {
+            let mut stopped = Signal::None;
+            for (k, c) in calls.iter().enumerate() {
                 self.display
                     .status(&format!("-> {}", call_brief(&c.name, &c.arguments)));
                 let start = Instant::now();
                 let name = String::from_utf8_lossy(&c.name).into_owned();
-                let outcome = self.tools.call(&name, &c.arguments, approve);
+                let interrupt = Rc::clone(&self.interrupt);
+                let outcome = self.tools.call(&name, &c.arguments, approve, &|| {
+                    interrupt.check(Point::Tool) != Signal::None
+                });
                 let seconds = start.elapsed().as_secs_f64();
                 self.totals.tool_calls += 1;
                 self.totals.tool_seconds += seconds;
@@ -951,7 +1135,25 @@ impl<'a> Agent<'a> {
                 m.tool_call_id = c.id.clone();
                 self.log.message(&m);
                 self.msgs.push(m);
+                stopped = self.interrupt.check(Point::Tool);
+                if stopped != Signal::None {
+                    self.not_run(&calls[k + 1..]);
+                    break;
+                }
             }
+            if stopped != Signal::None {
+                back_to_the_prompt!(stopped, "a tool call was stopped");
+            }
+        }
+    }
+
+    /// Results for calls that did not run.
+    fn not_run(&mut self, calls: &[Call]) {
+        for c in calls {
+            let mut m = Msg::new("tool", NOT_RUN);
+            m.tool_call_id = c.id.clone();
+            self.log.message(&m);
+            self.msgs.push(m);
         }
     }
 
@@ -1010,26 +1212,17 @@ impl<'a> Agent<'a> {
     }
 }
 
-/// Reads a line from the terminal after a prompt (None at the end of input).
-fn read_line(prompt: &str) -> Option<String> {
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    match std::io::stdin().read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => Some(line.trim_end_matches(['\n', '\r']).to_string()),
-    }
-}
-
-fn ask_terminal(command: &str) -> Approval {
+/// Asks about a command on the terminal; Ctrl-C (or the end of input) is a no.
+fn ask_terminal(reader: &mut input::Reader, command: &str) -> Approval {
     let prefix = tools::prefix_of(command);
     loop {
-        let Some(answer) = read_line(&format!(
-            "run `{command}`? [y]es, [n]o, [a]lways for commands starting with '{prefix}': "
-        )) else {
+        eprint!("run `{command}`? [y]es, [n]o, [a]lways for commands starting with '{prefix}': ");
+        let _ = std::io::stderr().flush();
+        let Some(answer) = reader.answer() else {
+            eprintln!();
             return Approval::No;
         };
-        match answer.trim().to_ascii_lowercase().as_str() {
+        match answer.to_ascii_lowercase().as_str() {
             "y" | "yes" => return Approval::Yes,
             "n" | "no" | "" => return Approval::No,
             "a" | "always" => return Approval::Always,
@@ -1043,6 +1236,11 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
     let wall = Instant::now();
     let o = parse_args(args)?;
     let interactive = std::io::stdin().is_terminal();
+    if o.task.is_none() && !interactive {
+        return fail(format!(
+            "no task given (without a terminal, give it as an argument or with -f)\n{USAGE}"
+        ));
+    }
     let tools = Tools::new(std::path::Path::new(&o.dir), o.yes, o.allow.clone(), interactive).or_else(fail)?;
     let mut log_file = None;
     if !o.log.is_empty() {
@@ -1162,19 +1360,27 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             ""
         }
     ));
-    let mut next_user = || -> Option<Vec<u8>> {
-        if !interactive {
-            return None;
-        }
-        let line = read_line("\n> ")?;
-        if line.trim().is_empty() {
-            None
-        } else {
-            Some(line.into_bytes())
-        }
+    // At a terminal: Ctrl-C stops the model or a command (the terminal is put back on exit).
+    let terminal = if interactive {
+        agent.interrupt = Rc::new(CtrlC);
+        Some(input::Terminal::setup())
+    } else {
+        None
     };
-    let mut approve = |c: &str| ask_terminal(c);
-    let result = agent.run(&o.task, &mut next_user, &mut approve);
+    let mut stdin = input::Stdin;
+    let reader = RefCell::new(input::Reader::new(&mut stdin));
+    if o.task.is_none() {
+        agent.display.status("type the task (/help: the keys)");
+    }
+    let mut next_user = || -> Prompted {
+        if !interactive {
+            return Prompted::End;
+        }
+        let mut err = std::io::stderr();
+        reader.borrow_mut().message(&mut err)
+    };
+    let mut approve = |c: &str| ask_terminal(&mut reader.borrow_mut(), c);
+    let result = agent.run(o.task.as_deref(), &mut next_user, &mut approve);
     agent.display.end_turn();
     if let Err(e) = &result {
         agent.totals.end = "error";
@@ -1182,6 +1388,7 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
     }
     let wall_seconds = wall.elapsed().as_secs_f64();
     agent.log_end(wall_seconds);
+    drop(terminal);
     eprintln!("{}", agent.summary_line(load_seconds, wall_seconds));
     result?;
     Ok(0)

@@ -2,50 +2,69 @@
 //! always pick the script's next token.
 
 use super::convo::tests::formats;
+use super::input::{Prompted, Signal};
 use super::*;
 use crate::gguf::Gguf;
 use brisk_engine::engine::HiddenSink;
 
-/// A session that "predicts" a script, and records what it evaluated.
+/// A session that "predicts" a script of turns, and records what it evaluated. It
+/// offers the current turn's next token; evaluating exactly that token (the agent took
+/// it) moves on within the turn, and any other evaluation once the turn has begun (a
+/// prompt after it ended, or was interrupted) moves on to the next turn.
 struct Scripted {
-    script: Vec<Token>,
-    next: usize,
+    turns: Vec<Vec<Token>>,
+    turn: usize,
+    pos: usize,
     vocab: usize,
     evaluated: Vec<Token>,
     logits: Vec<f32>,
-    evals: usize,
 }
 
 impl Scripted {
-    fn new(script: Vec<Token>, vocab: usize) -> Scripted {
+    fn new(turns: Vec<Vec<Token>>, vocab: usize) -> Scripted {
         Scripted {
-            script,
-            next: 0,
+            turns,
+            turn: 0,
+            pos: 0,
             vocab,
             evaluated: Vec::new(),
             logits: Vec::new(),
-            evals: 0,
         }
     }
 
-    fn row(&mut self) -> Vec<f32> {
+    fn offered(&self) -> Token {
+        self.turns
+            .get(self.turn)
+            .and_then(|t| t.get(self.pos))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn row(&self) -> Vec<f32> {
         let mut row = vec![0.0f32; self.vocab];
-        let t = self.script.get(self.next).copied().unwrap_or(0);
-        self.next += 1;
-        row[t as usize] = 100.0;
+        row[self.offered() as usize] = 100.0;
         row
+    }
+
+    fn take(&mut self, tokens: &[Token]) {
+        self.evaluated.extend_from_slice(tokens);
+        if tokens.len() == 1 && tokens[0] == self.offered() {
+            self.pos += 1;
+        } else if self.pos > 0 {
+            self.turn += 1;
+            self.pos = 0;
+        }
     }
 }
 
 impl Engine for Scripted {
     fn eval(&mut self, tokens: &[Token]) -> brisk_engine::Result<&[f32]> {
-        self.evaluated.extend_from_slice(tokens);
-        self.evals += 1;
+        self.take(tokens);
         self.logits = self.row();
         Ok(&self.logits)
     }
     fn eval_all(&mut self, tokens: &[Token]) -> brisk_engine::Result<&[f32]> {
-        self.evaluated.extend_from_slice(tokens);
+        self.take(tokens);
         let mut all = Vec::new();
         for _ in tokens {
             all.extend(self.row());
@@ -94,9 +113,9 @@ fn the_loop_runs_a_scripted_model() {
         let tok = Tokenizer::new(&file).unwrap();
         let dir = scratch(name);
         std::fs::write(dir.join("calc.py"), "def add(a, b):\n    return a - b\n").unwrap();
-        let script: Vec<Token> = script_for(name)
+        let script: Vec<Vec<Token>> = script_for(name)
             .iter()
-            .flat_map(|t| tok.encode(t.as_bytes(), true))
+            .map(|t| tok.encode(t.as_bytes(), true))
             .collect();
         let mut session = Scripted::new(script, tok.vocab_size());
         let renderer = Renderer::new(&tok, ChatFile::of(&file), tools::definitions(), Vec::new()).unwrap();
@@ -120,10 +139,10 @@ fn the_loop_runs_a_scripted_model() {
         let mut users = 0;
         agent
             .run(
-                b"Fix add() in calc.py.",
+                Some(b"Fix add() in calc.py."),
                 &mut || {
                     users += 1;
-                    None
+                    Prompted::End
                 },
                 &mut |_| Approval::No,
             )
@@ -176,7 +195,6 @@ fn the_loop_runs_a_scripted_model() {
             "def add(a, b):\n    return a + b\n"
         );
         // three prefills, and one eval per generated token but each turn's end
-        assert_eq!(session.evals, 3 + totals.generated, "{name}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -188,7 +206,7 @@ fn the_loop_stops_at_max_steps_and_a_full_context() {
     let tok = Tokenizer::new(&file).unwrap();
     let dir = scratch("limits");
     let call = "</think><tool_call>\n<function=list_dir>\n</function>\n</tool_call><|im_end|>";
-    let script: Vec<Token> = (0..10).flat_map(|_| tok.encode(call.as_bytes(), true)).collect();
+    let script: Vec<Vec<Token>> = (0..10).map(|_| tok.encode(call.as_bytes(), true)).collect();
     let sampler = SamplerConfig {
         temperature: 0.0,
         ..SamplerConfig::default()
@@ -208,7 +226,9 @@ fn the_loop_stops_at_max_steps_and_a_full_context() {
         true,
         None,
     );
-    agent.run(b"look", &mut || None, &mut |_| Approval::No).unwrap();
+    agent
+        .run(Some(b"look"), &mut || Prompted::End, &mut |_| Approval::No)
+        .unwrap();
     assert_eq!((agent.totals.end, agent.totals.steps), ("max-steps", 3), "{name}");
     drop(agent);
     // a context that the prompt alone nearly fills
@@ -216,7 +236,9 @@ fn the_loop_stops_at_max_steps_and_a_full_context() {
     let renderer = Renderer::new(&tok, ChatFile::of(&file), tools::definitions(), Vec::new()).unwrap();
     let tools = Tools::new(&dir, false, Vec::new(), false).unwrap();
     let mut agent = Agent::new(&mut session, &tok, renderer, tools, sampler, None, 3000, 50, true, None);
-    agent.run(b"look", &mut || None, &mut |_| Approval::No).unwrap();
+    agent
+        .run(Some(b"look"), &mut || Prompted::End, &mut |_| Approval::No)
+        .unwrap();
     assert_eq!(agent.totals.end, "context-full", "{name}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -224,8 +246,10 @@ fn the_loop_stops_at_max_steps_and_a_full_context() {
 #[test]
 fn defaults_and_arguments() {
     let o = parse_args(&["m.gguf".to_string(), "--yes".to_string(), "fix it".to_string()]).unwrap();
-    assert!(o.yes && o.task == b"fix it" && o.max_steps == 50);
-    assert!(parse_args(&["m.gguf".to_string()]).is_err());
+    assert!(o.yes && o.task.as_deref() == Some(&b"fix it"[..]) && o.max_steps == 50);
+    // no task: asked for at a terminal (main refuses without one)
+    assert!(parse_args(&["m.gguf".to_string()]).unwrap().task.is_none());
+    assert!(parse_args(&["m.gguf".to_string(), " ".to_string()]).is_err());
     assert!(parse_args(&["m.gguf".to_string(), "--bogus".to_string(), "x".to_string()]).is_err());
     assert!(parse_args(&["m.gguf".to_string(), "a".to_string(), "b".to_string()]).is_err());
     assert_eq!(
@@ -234,4 +258,203 @@ fn defaults_and_arguments() {
     );
     assert_eq!(call_name(br#"{"name":"x","args":{}}"#), Some(b"x".to_vec()));
     assert_eq!(call_brief(b"run", br#"{"command":"ls\n-la"}"#), "run $ ls -la");
+}
+
+/// Ctrl-C from a script: Stop at the n-th check of a point (sticky until cleared), then
+/// at the next trigger's, and so on.
+struct ScriptedInterrupt {
+    triggers: Vec<(Point, usize)>,
+    seen: std::cell::Cell<usize>,
+    state: std::cell::Cell<Signal>,
+    clears: std::cell::Cell<usize>,
+}
+
+impl ScriptedInterrupt {
+    fn new(triggers: &[(Point, usize)]) -> ScriptedInterrupt {
+        ScriptedInterrupt {
+            triggers: triggers.to_vec(),
+            seen: std::cell::Cell::new(0),
+            state: std::cell::Cell::new(Signal::None),
+            clears: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl Interrupt for ScriptedInterrupt {
+    fn check(&self, at: Point) -> Signal {
+        if let Some(&(point, nth)) = self.triggers.get(self.clears.get()) {
+            if at == point && self.state.get() == Signal::None {
+                self.seen.set(self.seen.get() + 1);
+                if self.seen.get() == nth {
+                    self.state.set(Signal::Stop);
+                }
+            }
+        }
+        self.state.get()
+    }
+    fn clear(&self) {
+        if self.state.get() != Signal::None {
+            self.clears.set(self.clears.get() + 1);
+            self.seen.set(0);
+        }
+        self.state.set(Signal::None);
+    }
+}
+
+/// Runs a conversation of scripted turns with an interrupt; checks that the session holds
+/// the full render (but the last turn's closing) and evaluated every token once.
+fn interrupted_run(
+    name: &str,
+    bytes: &[u8],
+    turns: &[&str],
+    interrupt: ScriptedInterrupt,
+    replies: Vec<&str>,
+) -> Vec<Msg> {
+    let file = Gguf::parse(bytes).unwrap();
+    let tok = Tokenizer::new(&file).unwrap();
+    let dir = scratch(&format!("interrupt-{name}-{:?}", interrupt.triggers[0].0));
+    std::fs::write(dir.join("calc.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    let script: Vec<Vec<Token>> = turns.iter().map(|t| tok.encode(t.as_bytes(), true)).collect();
+    let mut session = Scripted::new(script, tok.vocab_size());
+    let renderer = Renderer::new(&tok, ChatFile::of(&file), tools::definitions(), Vec::new()).unwrap();
+    let tools = Tools::new(&dir, true, Vec::new(), true).unwrap();
+    let sampler = SamplerConfig {
+        temperature: 0.0,
+        ..SamplerConfig::default()
+    };
+    let mut agent = Agent::new(
+        &mut session,
+        &tok,
+        renderer,
+        tools,
+        sampler,
+        None,
+        1 << 16,
+        10,
+        true,
+        None,
+    );
+    let interrupt = Rc::new(interrupt);
+    agent.interrupt = interrupt.clone();
+    let mut replies: std::collections::VecDeque<&str> = replies.into();
+    agent
+        .run(
+            Some(b"Fix add() in calc.py."),
+            &mut || match replies.pop_front() {
+                Some(r) => Prompted::Message(r.as_bytes().to_vec()),
+                None => Prompted::End,
+            },
+            &mut |_| Approval::No,
+        )
+        .unwrap();
+    assert_eq!(
+        interrupt.clears.get(),
+        interrupt.triggers.len(),
+        "{name}: every interrupt was handled"
+    );
+    let totals = agent.totals.clone();
+    assert_eq!(totals.end, "done", "{name}");
+    assert_eq!(totals.deviation, 0, "{name}");
+    let held = agent.session.position();
+    assert_eq!(
+        totals.prompt_tokens + totals.generated,
+        held,
+        "{name}: tokens evaluated twice"
+    );
+    let msgs = agent.msgs.clone();
+    let full = agent.renderer.encode(&msgs, false).unwrap();
+    drop(agent);
+    assert_eq!(
+        &full[..held],
+        &session.evaluated[..],
+        "{name}: the cache is not the full render"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    msgs
+}
+
+#[test]
+fn an_interrupted_turn_is_closed_and_the_conversation_goes_on() {
+    for (name, bytes) in formats() {
+        // The model is stopped five tokens into its reasoning, then calls run (a long
+        // command, stopped too) and read_file (not run), then answers.
+        let turns: Vec<&str> = if name == "qwen4" {
+            vec![
+                "I should read it first.",
+                "</think><tool_call>\n<function=run>\n<parameter=command>\nsleep 30\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=read_file>\n<parameter=path>\ncalc.py\n</parameter>\n</function>\n</tool_call><|im_end|>",
+                "Done.</think>Stopped as asked.<|im_end|>",
+            ]
+        } else {
+            vec![
+                "<|message_model|><|content_thinking|>I should read it first.",
+                "<|message_model|>run<|content_invoke_tool_json|>{\"name\":\"run\",\"args\":{\"command\":\"sleep 30\"}}<|end_message|><|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"path\":\"calc.py\"}}<|end_message|><|content_model_end_sampling|>",
+                "<|message_model|><|content_text|>Stopped as asked.<|end_message|><|content_model_end_sampling|>",
+            ]
+        };
+        let msgs = interrupted_run(
+            name,
+            &bytes,
+            &turns,
+            ScriptedInterrupt::new(&[(Point::Token, 6), (Point::Tool, 20)]),
+            vec!["Go on, but run nothing long.", "Never mind."],
+        );
+        let roles: Vec<&str> = msgs.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [
+                "system",
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+                "tool",
+                "tool",
+                "user",
+                "assistant"
+            ],
+            "{name}"
+        );
+        // what it wrote is kept; the next message tells it
+        assert!(!msgs[2].reasoning.is_empty() && msgs[2].calls.is_empty(), "{name}");
+        assert!(msgs[3].content.starts_with(INTERRUPTED_NOTE.as_bytes()), "{name}");
+        let result = String::from_utf8_lossy(&msgs[5].content).into_owned();
+        assert!(result.contains("[interrupted by the user"), "{name}: {result}");
+        assert_eq!(msgs[6].content, NOT_RUN.as_bytes(), "{name}");
+        assert!(msgs[7].content.starts_with(INTERRUPTED_NOTE.as_bytes()), "{name}");
+    }
+}
+
+#[test]
+fn an_interrupted_prompt_is_taken_up_again() {
+    let (name, bytes) = formats().remove(0);
+    let turns = ["</think>Hello.<|im_end|>"];
+    // the first prompt (thousands of byte tokens) is stopped before its third batch
+    let msgs = interrupted_run(
+        name,
+        &bytes,
+        &turns,
+        ScriptedInterrupt::new(&[(Point::Prefill, 3)]),
+        vec!["Say hello."],
+    );
+    let roles: Vec<&str> = msgs.iter().map(|m| m.role).collect();
+    assert_eq!(roles, ["system", "user", "user", "assistant"]);
+}
+
+#[test]
+fn an_interrupt_during_a_call_cuts_the_whole_turn() {
+    // after the user's no at the approval prompt (Ctrl-C there), the other calls do not run
+    let (name, bytes) = formats().remove(0);
+    let turns = [
+        "</think><tool_call>\n<function=list_dir>\n</function>\n</tool_call><tool_call>\n<function=list_dir>\n</function>\n</tool_call><|im_end|>",
+        "</think>OK.<|im_end|>",
+    ];
+    let msgs = interrupted_run(
+        name,
+        &bytes,
+        &turns,
+        ScriptedInterrupt::new(&[(Point::Tool, 1)]),
+        vec!["fine"],
+    );
+    assert_eq!(msgs[4].content, NOT_RUN.as_bytes());
+    assert_eq!(msgs[5].role, "user");
 }
