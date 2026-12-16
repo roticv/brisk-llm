@@ -29,8 +29,6 @@ pub enum Choice {
     Given(String),
     /// By default, the model's prediction head (its path).
     Head(String),
-    /// A head was found but not taken by default: images or audio may come.
-    HeadSkippedForMedia(String),
     /// A head was found but would worsen how the session fits: the bytes it adds,
     /// the session's total with it.
     HeadSkippedForMemory { path: String, bytes: usize, total: usize },
@@ -58,8 +56,6 @@ pub struct Facts {
     /// The model is Qwen4 (the only one with a prediction head).
     pub qwen4: bool,
     pub head: Option<Head>,
-    /// Images or audio may be evaluated (a drafter cannot follow their rows).
-    pub media: bool,
     /// The session's memory without the head, and the machine's (None: no check).
     pub needed: usize,
     pub memory: Option<Memory>,
@@ -67,7 +63,7 @@ pub struct Facts {
 
 /// What `--draft` (`spec`) comes to: `none` is no drafter; a model, a head or
 /// `lookup` as given; without it (empty), a Qwen4 model's prediction head beside
-/// it, unless media may come or it would make the session fit worse (from
+/// it, unless it would make the session fit worse (from
 /// fitting to squeezed, or to too big).
 pub fn decide(spec: &str, f: &Facts) -> Choice {
     match spec {
@@ -78,9 +74,6 @@ pub fn decide(spec: &str, f: &Facts) -> Choice {
     let (true, Some(head)) = (f.qwen4, &f.head) else {
         return Choice::Plain;
     };
-    if f.media {
-        return Choice::HeadSkippedForMedia(head.path.clone());
-    }
     if let Some(m) = f.memory {
         let rank = |x: Fit| match x {
             Fit::Fits => 0,
@@ -116,7 +109,6 @@ pub fn resolve(
     gpu: bool,
     context: usize,
     kv: KvType,
-    media: bool,
 ) -> Option<String> {
     let qwen4 = c.architecture == Architecture::Qwen4;
     let looks = spec.is_empty() && qwen4; // only then do the files and memory matter
@@ -125,7 +117,6 @@ pub fn resolve(
     let facts = Facts {
         qwen4,
         head,
-        media,
         needed: if check {
             estimate_memory_kv(file, c, !gpu, context, kv).total()
         } else {
@@ -138,10 +129,6 @@ pub fn resolve(
     let say = |text: String| crate::cio::write_err(format!("draft: {text}\n").as_bytes());
     match &choice {
         Choice::Head(path) => say(format!("the prediction head {} (--draft none: without it)", name(path))),
-        Choice::HeadSkippedForMedia(path) => say(format!(
-            "not using the prediction head {}: images and audio are not drafted",
-            name(path)
-        )),
         Choice::HeadSkippedForMemory { path, bytes, total } => say(format!(
             "not using the prediction head {}: with its {} the session would need {}, and {} is free \
              (--draft {path} takes it anyway)",
@@ -189,7 +176,8 @@ pub struct Draft {
 
 /// The drafter `spec` names for `target` (a session over `target_model`, which
 /// has evaluated nothing yet: a prediction head must see every batch);
-/// `draft_tokens` 0 takes the default (5; 1 for a prediction head).
+/// `draft_tokens` 0 takes the default (5; 1 for a prediction head); `media`: images
+/// or audio may come, which a draft model cannot see (lookup and a head follow them).
 #[allow(clippy::too_many_arguments)]
 pub fn load(
     spec: &str,
@@ -200,6 +188,7 @@ pub fn load(
     gpu: bool,
     threads: usize,
     context: usize,
+    media: bool,
 ) -> Result<Draft, Vec<u8>> {
     let tokens = |default: usize| if draft_tokens != 0 { draft_tokens } else { default };
     if spec == "lookup" {
@@ -238,6 +227,11 @@ pub fn load(
             head: true,
         });
     }
+    if media {
+        return Err(
+            b"a draft model cannot see images or audio (--draft lookup can, and Qwen4's prediction head)".to_vec(),
+        );
+    }
     Ok(Draft {
         drafter: Box::new(ModelDrafter::new(Arc::clone(&draft_model), threads, context).map_err(|e| e.0.into_bytes())?),
         tokens: tokens(5),
@@ -263,7 +257,6 @@ mod tests {
         Facts {
             qwen4: true,
             head: head(),
-            media: false,
             needed,
             memory,
         }
@@ -281,12 +274,8 @@ mod tests {
         assert_eq!(decide("lookup", &facts(0, None)), Choice::Given("lookup".into()));
         assert_eq!(decide("m.gguf", &facts(0, None)), Choice::Given("m.gguf".into()));
         assert_eq!(decide("none", &facts(0, None)), Choice::Plain);
-        // given even where the default would not draft (media, no memory to spare)
-        let tight = Facts {
-            media: true,
-            ..facts(20 * GB, mem(21, 30))
-        };
-        assert_eq!(decide("lookup", &tight).spec(), Some("lookup"));
+        // given even where the default would not draft (no memory to spare)
+        assert_eq!(decide("lookup", &facts(20 * GB, mem(21, 30))).spec(), Some("lookup"));
     }
 
     #[test]
@@ -306,16 +295,6 @@ mod tests {
             ..facts(0, None)
         };
         assert_eq!(decide("", &headless), Choice::Plain);
-    }
-
-    #[test]
-    fn the_default_head_is_skipped_with_media() {
-        let f = Facts {
-            media: true,
-            ..facts(0, None)
-        };
-        assert_eq!(decide("", &f), Choice::HeadSkippedForMedia("models/mtp-x.gguf".into()));
-        assert_eq!(decide("", &f).spec(), None);
     }
 
     #[test]

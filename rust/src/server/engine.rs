@@ -119,10 +119,7 @@ impl Engine {
             let c = model::parse_config(file).map_err(fail)?;
             let n = context_for(&c);
             let kv = resolve_kv(file, &c, gpu, n, kv, "serve").map_err(fail)?;
-            (
-                kv,
-                crate::draft::resolve(draft, &self.path, file, &c, gpu, n, kv, media),
-            )
+            (kv, crate::draft::resolve(draft, &self.path, file, &c, gpu, n, kv))
         };
         let model = Arc::new(model::load(&self.files, !gpu).map_err(fail)?);
         let n = context_for(&model.config);
@@ -141,14 +138,14 @@ impl Engine {
         self.threads = threads;
         self.gpu = gpu;
         if let Some(spec) = draft {
-            self.load_draft(&spec, draft_tokens)?;
+            self.load_draft(&spec, draft_tokens, media)?;
         }
         Ok(n)
     }
 
     /// Sets up speculative decoding (`brisk generate`'s --draft and --draft-tokens), as
     /// `load` ends: before anything is evaluated (a prediction head follows every batch).
-    fn load_draft(&mut self, spec: &str, draft_tokens: usize) -> Result<(), Fail> {
+    fn load_draft(&mut self, spec: &str, draft_tokens: usize, media: bool) -> Result<(), Fail> {
         let model = Arc::clone(self.model.as_ref().expect("the engine is loaded"));
         let (metal, gpu, threads, context) = (self.metal, self.gpu, self.threads, self.context);
         let session = self.session.as_mut().expect("the engine is loaded");
@@ -161,6 +158,7 @@ impl Engine {
             gpu,
             threads,
             context,
+            media,
         )?);
         Ok(())
     }

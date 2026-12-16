@@ -1234,7 +1234,7 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             .unwrap_or(0)
     });
     let kv = resolve_kv(file, &config, o.gpu, context, o.kv, "agent").or_else(fail)?;
-    let draft_spec = crate::draft::resolve(&o.draft, &o.model, file, &config, o.gpu, context, kv, false);
+    let draft_spec = crate::draft::resolve(&o.draft, &o.model, file, &config, o.gpu, context, kv);
     let model = Arc::new(model::load(&files, !o.gpu).or_else(fail)?);
     let mut session = session_for(metal, o.gpu, &files, &model, o.threads, context, kv)?;
     let draft = match &draft_spec {
@@ -1248,6 +1248,7 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             o.gpu,
             o.threads,
             context,
+            false,
         )?),
     };
     let load_seconds = wall.elapsed().as_secs_f64();

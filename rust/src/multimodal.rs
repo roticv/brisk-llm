@@ -16,6 +16,7 @@ use std::time::Instant;
 use brisk_engine::Token;
 use brisk_engine::audio::{AudioEncoder, CpuAudioEncoder, Features};
 use brisk_engine::engine::{AudioInput, Engine, ImageInput};
+use brisk_engine::speculative::MEDIA_ROW;
 use brisk_engine::vision::{CpuEncoder, Embeddings, Encoder, ImageEncoder, Pixels, ProjectorKind};
 
 use crate::audio;
@@ -274,6 +275,19 @@ pub fn token_count(pieces: &[Piece], media: &[usize]) -> usize {
             Piece::Media(i) => media[*i],
         })
         .sum()
+}
+
+/// A prompt's pieces one token per position, as a drafter observes them: a
+/// medium's rows (media[i]: medium i's count) as `MEDIA_ROW`.
+pub fn positions(pieces: &[Piece], media: &[usize]) -> Vec<Token> {
+    let mut out = Vec::with_capacity(token_count(pieces, media));
+    for p in pieces {
+        match p {
+            Piece::Tokens(t) => out.extend_from_slice(t),
+            Piece::Media(i) => out.resize(out.len() + media[*i], MEDIA_ROW),
+        }
+    }
+    out
 }
 
 /// The audio encoder for a projector's audio: the GPU's when `gpu` has one,

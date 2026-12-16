@@ -18,10 +18,14 @@ fn error<T>(what: &str) -> Result<T> {
     Err(Error(what.to_string()))
 }
 
+/// What a drafter observes at a position holding a row of an image or an audio
+/// clip rather than a token: observed tokens stay one per position of the target.
+pub const MEDIA_ROW: Token = -1;
+
 pub trait Drafter {
     /// Called once with the prompt, then after every round with the tokens
-    /// that were accepted plus the token the target chose next. `target` is
-    /// the session being drafted for.
+    /// that were accepted plus the token the target chose next (`MEDIA_ROW` at
+    /// a prompt's media rows). `target` is the session being drafted for.
     fn observe(&mut self, target: &dyn Engine, tokens: &[Token]) -> Result<()>;
     /// Up to `count` guesses for the tokens following everything observed so far.
     fn draft(&mut self, target: &dyn Engine, count: usize) -> Result<Vec<Token>>;
@@ -54,6 +58,9 @@ impl ModelDrafter {
 
 impl Drafter for ModelDrafter {
     fn observe(&mut self, _target: &dyn Engine, tokens: &[Token]) -> Result<()> {
+        if tokens.contains(&MEDIA_ROW) {
+            return error("a draft model cannot follow image or audio input");
+        }
         // The draft model is kept exactly one token behind what was observed, so
         // its next eval yields the logits for the first guess.
         self.pending.extend_from_slice(tokens);
@@ -261,6 +268,9 @@ impl Drafter for HeadDrafter {
     fn draft(&mut self, target: &dyn Engine, count: usize) -> Result<Vec<Token>> {
         let mut s = lock(&self.state);
         s.sync(target.position())?;
+        if s.last == MEDIA_ROW {
+            return Ok(Vec::new()); // nothing to guess from until a token follows the media
+        }
         let base = target.position(); // where the target evaluates `last`
         if s.head.position() != base || s.pending_at != base {
             return error("the prediction head lost step with the target");
@@ -311,7 +321,9 @@ impl LookupDrafter {
                 if &h[start..start + ngram] == suffix {
                     let from = start + ngram;
                     let available = count.min(n - from); // may run into the suffix itself
-                    return h[from..from + available].to_vec();
+                    // Never a media row: the guesses stop before one.
+                    let text = h[from..from + available].iter().take_while(|&&t| t != MEDIA_ROW);
+                    return text.copied().collect();
                 }
             }
             ngram -= 1;
@@ -807,5 +819,20 @@ mod tests {
         fresh.observe(&target, &[4, 5, 6, 4, 5, 6, 4, 5]).unwrap();
         assert_eq!(d.history, fresh.history);
         assert_eq!(d.draft(&target, 2).unwrap(), [6, 4]);
+    }
+    #[test]
+    fn lookup_guesses_stop_before_a_media_row() {
+        let target = Fixed {
+            tokens: Vec::new(),
+            peaked: false,
+            logits: Vec::new(),
+        };
+        // "7 8" was followed by an image's rows: no guess copies them.
+        let mut d = LookupDrafter::new();
+        d.observe(&target, &[3, 7, 8, MEDIA_ROW, MEDIA_ROW, 2, 7, 8]).unwrap();
+        assert!(d.draft(&target, 3).unwrap().is_empty());
+        // "3 7" was followed by "8" and then the rows: the guess stops before them.
+        d.observe(&target, &[9, 3, 7]).unwrap();
+        assert_eq!(d.draft(&target, 3).unwrap(), [8]);
     }
 }

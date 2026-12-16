@@ -628,9 +628,6 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     let kinds: Vec<multimodal::Kind> = o.media.iter().map(|m| m.0).collect();
     let mut user_text = o.prompt.clone();
     if !decoded.is_empty() {
-        if !o.draft.is_empty() && o.draft != "none" {
-            return fail("--draft does not take image or audio input yet");
-        }
         if multimodal::count_markers(&user_text) == 0 {
             // As llama-mtmd-cli: the media before the prompt.
             let mut t = multimodal::MARKER.repeat(decoded.len());
@@ -724,16 +721,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     // Room for the prompt, the answer, and a round of speculative guesses.
     let max_context = prompt_len + o.max_tokens + if o.draft_tokens != 0 { o.draft_tokens } else { 5 } + 1;
     let kv = resolve_kv(file, &config, o.gpu, max_context, o.kv, "generate").or_fail()?;
-    let draft_spec = crate::draft::resolve(
-        &o.draft,
-        &o.model_path,
-        file,
-        &config,
-        o.gpu,
-        max_context,
-        kv,
-        !o.media.is_empty(),
-    );
+    let draft_spec = crate::draft::resolve(&o.draft, &o.model_path, file, &config, o.gpu, max_context, kv);
     let model = Arc::new(model::load(&files, !o.gpu).or_fail()?);
     let load_seconds = seconds_since(load_start);
     let mut media = Vec::with_capacity(decoded.len());
@@ -812,6 +800,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
             o.gpu,
             o.threads,
             max_context,
+            !o.media.is_empty(),
         )?),
     };
 
@@ -842,7 +831,10 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     if let Some(d) = draft.as_mut() {
         let drafter = &mut *d.drafter;
         let generate_start = Instant::now();
-        drafter.observe(&*session, &prompt).or_fail()?;
+        // One observed token per position: a medium's rows as MEDIA_ROW.
+        drafter
+            .observe(&*session, &multimodal::positions(&pieces, &sizes))
+            .or_fail()?;
         // The first token comes from the prompt's logits, as without a drafter; it is
         // the first round's carry. (Re-evaluating the prompt's last token with the
         // guesses instead would take it through the small-batch kernels rather than

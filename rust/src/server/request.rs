@@ -428,7 +428,7 @@ pub enum Content {
 }
 
 /// The id that stands for a medium's rows in `Request::prompt`.
-pub const IMAGE_TOKEN: Token = -1;
+pub const IMAGE_TOKEN: Token = brisk_engine::speculative::MEDIA_ROW;
 
 /// What a request asks for, after the OpenAI fields are read.
 #[derive(Debug, Default)]
