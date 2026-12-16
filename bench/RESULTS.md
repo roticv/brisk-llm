@@ -252,6 +252,8 @@ Generation, `--gpu --temp 0 -n 200`, before / after, two runs each alternating: 
 
 The same requests to `serve --gpu` with and without `--draft models/mtp-Qwen4-35B-A3B-Q8_0.gguf`, temperature 0 (a three-turn conversation reusing its prefix, a streamed answer, max_tokens 3, a stop string, another conversation and back, which rolls the session and the drafter back): all 8 answers identical. Generation, tokens/s, plain / drafted (guesses accepted): 24.4 / 29.7 (103 of 116), 24.4 / 30.2, 24.6 / 27.8, 25.2 / 30.3, 25.4 / 29.5, 25.1 / 30.9, 24.9 / 29.6 (140 of 159); sampled at temperature 1.0, 24.8 / 28.7. Qwen3-1.7B with `lookup` and with Qwen3-0.6B as draft model, GPU and CPU: the 8 greedy answers identical to the plain server's; a 96-token context filled to its end with each drafter (greedy and sampled) without error. `generate` and `agent` (four modes on Qwen3-1.7B: the logged messages) unchanged against the build before.
 
+The head as the default (no `--draft`), the same requests against `--draft none`: all 8 answers identical; 24.6 / 30.1, 24.9 / 30.4, 24.7 / 27.9, 25.3 / 30.0, 24.7 / 28.6, 24.2 / 30.2, 24.2 / 29.0, sampled 24.0 / 28.4. `generate --temp 0 -n 200`: 24.9 / 31.2, the same tokens. At `--ctx 131072` (26.7 GB with 22.5 GB free) the head, 2.0 GB, would have made the session too big to fit, and was left out with a note.
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |
