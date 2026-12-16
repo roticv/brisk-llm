@@ -1,0 +1,13 @@
+# activity log, 2026-03-01
+2026-03-01T08:00:00 user=bob action=login
+2026-03-01T10:00:00+02:00 user=alice action=login
+2026-03-01T09:30:00Z user=alice action=logout
+2026-03-01T09:15:00Z user=bob action=logout
+2026-03-01T12:00:00Z user=carol action=logout
+2026-03-01T11:00:00Z user=carol action=login
+2026-03-01T13:00:00+01:00 user=carol action=logout
+2026-03-01T13:00:00Z user=dave action=login
+
+2026-03-01T14:00:00Z user=alice action=login
+2026-03-01T14:00:00Z user=alice action=login
+2026-03-01T14:45:30Z user=alice action=logout

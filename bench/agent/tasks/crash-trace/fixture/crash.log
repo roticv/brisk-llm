@@ -1,0 +1,13 @@
+Traceback (most recent call last):
+  File "<frozen runpy>", line 203, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "report/__main__.py", line 20, in <module>
+    sys.exit(main(sys.argv))
+             ~~~~^^^^^^^^^^
+  File "report/__main__.py", line 15, in main
+    print(format_report(sessions(events)))
+                        ~~~~~~~~^^^^^^^^
+  File "report/summarize.py", line 21, in sessions
+    totals[user] = totals.get(user, 0) + (when - start).total_seconds()
+                                          ~~~~~^~~~~~~
+TypeError: can't subtract offset-naive and offset-aware datetimes

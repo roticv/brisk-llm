@@ -1,0 +1,1 @@
+{"kind": "implement a data structure with edge cases (Rust)", "check": "mkdir -p tests && cp .hidden/hidden.rs tests/zz_hidden_check.rs && cargo test -q"}

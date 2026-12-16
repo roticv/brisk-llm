@@ -1,0 +1,1 @@
+{"kind": "debug a crash across modules", "check": "python3 -m unittest discover -s tests -q && python3 -m unittest discover -s .hidden -q"}

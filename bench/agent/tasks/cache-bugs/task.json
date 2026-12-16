@@ -1,0 +1,1 @@
+{"kind": "find bugs from a report (no failing tests)", "check": "python3 -m unittest discover -s tests -q && python3 -m unittest discover -s .hidden -q"}

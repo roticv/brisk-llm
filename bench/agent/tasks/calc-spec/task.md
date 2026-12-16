@@ -1,0 +1,1 @@
+Implement `evaluate` in calc.py exactly as its docstring specifies (the docstring is the whole specification; read it carefully). Add tests that cover the specification to tests/test_calc.py and check that `python3 -m unittest discover -s tests` passes. Use only the standard library, and do not use eval, exec or the ast module.

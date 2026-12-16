@@ -1,0 +1,1 @@
+Implement the methods of `IntervalSet` in src/lib.rs (they are `todo!()`) so that each does exactly what its documentation says. Add tests to tests/intervals.rs that cover the documented behaviour, including the edge cases, and check that `cargo test` passes. Do not add dependencies.
