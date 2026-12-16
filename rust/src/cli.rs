@@ -65,7 +65,9 @@ const USAGE: &str =
                   an audio clip: [--pcm <file>] [--features <file>] [--embeddings <file>]
        brisk serve <model.gguf> [--host <addr>] [--port <n>] [-t <threads>] [--gpu] [--ctx <tokens>] [--kv <auto|f16|q8>]
                   [--name <id>] [-v] [--no-prefetch] [--mlock] [--queue <n>] [--mmproj <mmproj.gguf>]
-                  OpenAI-compatible API (/v1/chat/completions, /v1/models); the weights are paged in at start
+                  [--draft <model|lookup>] [--draft-tokens <k>]
+                  OpenAI-compatible API (/v1/chat/completions, /v1/models); the weights are paged in at start;
+                  --draft as for generate
        brisk template <model.gguf> (<role> <content>)...   the rendered chat prompt
        brisk agent <model.gguf> [options] (<task> | -f <task-file>)   a coding agent in a project directory
                   (brisk agent alone lists its options)
@@ -1322,6 +1324,8 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             lock: false,
             max_queue: 8,
             mmproj: Vec::new(),
+            draft: String::new(),
+            draft_tokens: 0,
         };
         let mut i = 2;
         while i < args.len() {
@@ -1347,6 +1351,8 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
                 // requests that may wait (default 8); more get a 503
                 "--queue" => o.max_queue = stoul(&value()?)?,
                 "--mmproj" => o.mmproj = value()?.into_bytes(),
+                "--draft" => o.draft = value()?,
+                "--draft-tokens" => o.draft_tokens = stoul(&value()?)?,
                 _ => return usage(),
             }
             i += 1;

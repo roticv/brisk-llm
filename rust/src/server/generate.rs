@@ -100,6 +100,9 @@ pub struct Generated {
     pub reused: usize,
     pub prompt_seconds: f64,
     pub gen_seconds: f64,
+    /// Speculative decoding: guesses made and accepted.
+    pub drafted: usize,
+    pub accepted: usize,
 }
 
 /// Text that is safe to emit now: a trailing incomplete UTF-8 sequence (a
@@ -266,10 +269,60 @@ impl Session {
             reused,
             prompt_seconds,
             gen_seconds: 0.0,
+            drafted: 0,
+            accepted: 0,
         };
         let mut sampler = self.engine.sampler(&r.sampler)?;
         let mut split = Splitter::new(r.separate_reasoning, r.thinking_open, r.tools, r.hold_content, &r.stop);
-        while g.tokens < r.max_tokens {
+        if self.engine.drafting() {
+            self.engine.observe_prompt(&r.prompt)?;
+            // Feeds a token: false when the answer is over (an end token is not kept).
+            let cached = &mut self.cached;
+            let mut take = |t: Token, g: &mut Generated| -> Result<bool, Fail> {
+                if tokenizer.is_end_of_generation(t) {
+                    return Ok(false);
+                }
+                let piece = piece_of(t)?;
+                if split.ends_turn(g, piece) {
+                    return Ok(false);
+                }
+                g.tokens += 1;
+                cached.push(t);
+                Ok(match split.feed(g, piece, tokenizer.is_control(t), &mut emit) {
+                    Fed::Go => true,
+                    Fed::Abort => {
+                        g.finish_reason = "abort";
+                        false
+                    }
+                    Fed::Stop => false,
+                })
+            };
+            if r.max_tokens > 0 && stopping.load(Ordering::SeqCst) {
+                g.finish_reason = "length"; // shutting down, as below
+            } else if r.max_tokens > 0 {
+                let first = self.engine.sample(&mut sampler)?;
+                if take(first, &mut g)? {
+                    let mut speculator = self.engine.speculate(&mut sampler, first)?;
+                    'answer: while g.tokens < r.max_tokens {
+                        if stopping.load(Ordering::SeqCst) {
+                            g.finish_reason = "length";
+                            break;
+                        }
+                        for t in speculator.step().map_err(|e| e.0.into_bytes())? {
+                            if g.tokens >= r.max_tokens || !take(t, &mut g)? {
+                                break 'answer;
+                            }
+                        }
+                    }
+                    let stats = *speculator.stats();
+                    g.drafted = stats.drafted;
+                    g.accepted = stats.accepted;
+                }
+            }
+            drop(take);
+            self.engine.end_speculation(r.prompt.len() + g.tokens)?;
+        }
+        while !self.engine.drafting() && g.tokens < r.max_tokens {
             if stopping.load(Ordering::SeqCst) {
                 // Shutting down: end this answer here, as a truncation.
                 g.finish_reason = "length";
@@ -737,6 +790,8 @@ mod tests {
             reused: 0,
             prompt_seconds: 0.0,
             gen_seconds: 0.0,
+            drafted: 0,
+            accepted: 0,
         }
     }
 

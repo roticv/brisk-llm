@@ -733,6 +733,8 @@ impl<'a> Agent<'a> {
             reused: 0,
             prompt_seconds: 0.0,
             gen_seconds: 0.0,
+            drafted: 0,
+            accepted: 0,
         };
         let limit = TURN_TOKENS.min(self.context.saturating_sub(self.session.position() + 1));
         let display = &mut self.display;

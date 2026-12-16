@@ -6,8 +6,10 @@ use std::sync::Arc;
 
 use brisk_engine::audio::AudioEncoder;
 use brisk_engine::session::Session;
+use brisk_engine::speculative::Speculator;
 use brisk_engine::vision::{Embeddings, ImageEncoder};
 
+use crate::draft::Draft;
 use crate::memory::{KvChoice, resolve_kv};
 use crate::metal::MetalBackend;
 use crate::model;
@@ -43,6 +45,11 @@ pub struct Engine {
     /// The logits of the last eval, as the session returned them: valid until
     /// the session's next call (cleared by `rollback`, the only other call).
     logits: (*const f32, usize),
+    /// Speculative decoding (--draft), and the cached tokens its drafter has observed.
+    draft: Option<Draft>,
+    draft_seen: usize,
+    model: Option<Arc<brisk_engine::model::Model>>,
+    context: usize,
 }
 
 // SAFETY: the session is used from one thread at a time (the server holds the
@@ -64,6 +71,10 @@ impl Engine {
             threads: 1,
             gpu: false,
             logits: (std::ptr::null(), 0),
+            draft: None,
+            draft_seen: 0,
+            model: None,
+            context: 0,
         })
     }
 
@@ -98,12 +109,96 @@ impl Engine {
             }
         } else {
             debug_assert_eq!(kv, KvType::F16); // resolve_kv refuses q8 on the CPU
-            Box::new(Session::new(model, threads, n).map_err(|e| fail(e.0))?)
+            Box::new(Session::new(Arc::clone(&model), threads, n).map_err(|e| fail(e.0))?)
         };
         self.session = Some(session);
+        self.model = Some(model);
+        self.context = n;
         self.threads = threads;
         self.gpu = gpu;
         Ok(n)
+    }
+
+    /// Sets up speculative decoding (`brisk generate`'s --draft and --draft-tokens);
+    /// after `load`, before anything is evaluated (a prediction head follows every batch).
+    pub fn load_draft(&mut self, spec: &str, draft_tokens: usize) -> Result<(), Fail> {
+        let model = Arc::clone(self.model.as_ref().expect("the engine is loaded"));
+        let (metal, gpu, threads, context) = (self.metal, self.gpu, self.threads, self.context);
+        let session = self.session.as_mut().expect("the engine is loaded");
+        self.draft = Some(crate::draft::load(
+            spec,
+            draft_tokens,
+            &mut **session,
+            &model,
+            metal,
+            gpu,
+            threads,
+            context,
+        )?);
+        Ok(())
+    }
+
+    pub fn drafting(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// The drafter observes the prompt the session now holds (after `eval`s of all of it).
+    pub fn observe_prompt(&mut self, prompt: &[Token]) -> Result<(), Fail> {
+        let Some(d) = self.draft.as_mut() else {
+            return Ok(());
+        };
+        let session = self.session.as_deref().expect("the engine is loaded");
+        // A prediction head follows the batches itself: it is told of the first prompt only
+        // (later prompts' template tokens would count as generated text).
+        let tokens = if d.head && self.draft_seen > 0 {
+            &[][..]
+        } else {
+            &prompt[self.draft_seen.min(prompt.len())..]
+        };
+        d.drafter.observe(session, tokens).map_err(|e| fail(e.0))?;
+        self.draft_seen = prompt.len();
+        Ok(())
+    }
+
+    /// Speculative decoding from `first`, the token sampled after the prompt (not yet
+    /// evaluated): each step yields the tokens settled, sampled with `sampler`.
+    pub fn speculate<'a>(&'a mut self, sampler: &'a mut Sampler, first: Token) -> Result<Speculator<'a>, Fail> {
+        let d = self.draft.as_mut().expect("drafting");
+        let session = self.session.as_mut().expect("the engine is loaded");
+        d.drafter.observe(&**session, &[first]).map_err(|e| fail(e.0))?;
+        self.draft_seen += 1;
+        self.logits = (std::ptr::null(), 0);
+        Ok(Speculator::new(
+            &mut **session,
+            &mut *d.drafter,
+            &mut sampler.0,
+            first,
+            d.tokens,
+            d.back_off,
+        )
+        .limit(self.context))
+    }
+
+    /// After speculating: the session is brought back to at most `kept` tokens (it may
+    /// hold guesses or an end token past them; fewer: the next prefill evaluates the rest).
+    pub fn end_speculation(&mut self, kept: usize) -> Result<(), Fail> {
+        if self.position() > kept {
+            self.rollback(kept)?;
+        } else {
+            let at = self.position();
+            self.truncate_draft(at)?;
+        }
+        Ok(())
+    }
+
+    /// The drafter keeps what it observed of the session's first `at` tokens.
+    fn truncate_draft(&mut self, at: usize) -> Result<(), Fail> {
+        let Some(d) = self.draft.as_mut() else {
+            return Ok(());
+        };
+        let session = self.session.as_deref().expect("the engine is loaded");
+        self.draft_seen = self.draft_seen.min(at);
+        d.drafter.truncate(session, self.draft_seen).map_err(|e| fail(e.0))
     }
 
     /// Pages the weights in (and locks them); returns the bytes touched.
@@ -163,7 +258,9 @@ impl Engine {
     /// Forgets everything from `position` on.
     pub fn rollback(&mut self, position: usize) -> Result<(), Fail> {
         self.logits = (std::ptr::null(), 0);
-        self.session().rollback(position).map_err(|e| fail(e.0))
+        self.session().rollback(position).map_err(|e| fail(e.0))?;
+        let at = self.position(); // a recurrent model may only be able to restart
+        self.truncate_draft(at)
     }
 
     /// The tokens the session holds.

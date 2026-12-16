@@ -70,6 +70,10 @@ pub struct Options {
     pub max_queue: usize,
     /// A vision projector (llama.cpp's mmproj GGUF) for image input; empty: none.
     pub mmproj: Vec<u8>,
+    /// Speculative decoding: a draft model, Qwen4's prediction head or `lookup`; empty: none.
+    pub draft: String,
+    /// Guesses per round (0: the drafter's default).
+    pub draft_tokens: usize,
 }
 
 /// The largest request body read (cpp-httplib's limit; larger ones get a 413).
@@ -133,7 +137,14 @@ pub fn serve(options: Options, metal: Option<MetalBackend>) -> Result<(), Fail> 
         }
         Some(Arc::new(p))
     };
+    if !options.draft.is_empty() && projector.is_some() {
+        // An image's rows are placeholder tokens a drafter cannot follow.
+        return Err(b"--draft and --mmproj cannot be used together (yet)".to_vec());
+    }
     let context = engine.load(options.threads, options.gpu, options.max_context, options.kv)?;
+    if !options.draft.is_empty() {
+        engine.load_draft(&options.draft, options.draft_tokens)?;
+    }
     engine.projector = projector.clone();
     let name = if options.name.is_empty() {
         basename_of(&options.model_path)
@@ -426,9 +437,14 @@ impl Server {
         } else {
             0.0
         };
+        let guesses = if g.drafted > 0 {
+            format!(" | {} of {} guesses accepted", g.accepted, g.drafted)
+        } else {
+            String::new()
+        };
         log(&[format!(
             "request: prompt {} tokens ({} reused, {fresh} evaluated in {:.2} s) | generated {} tokens, {rate:.1} \
-             tokens/s | {}\n",
+             tokens/s{guesses} | {}\n",
             r.prompt.len(),
             g.reused,
             g.prompt_seconds,
