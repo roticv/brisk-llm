@@ -1,6 +1,8 @@
 //! Speculative decoding's drafter, as `generate`, `agent` and `serve` set it up
-//! from `--draft` (`lookup`, a smaller model of the same vocabulary, or Qwen4's
-//! prediction head) and `--draft-tokens`.
+//! from `--draft` (`lookup`, a smaller model of the same vocabulary, Qwen4's
+//! prediction head, or `none`) and `--draft-tokens`. Without `--draft`, a Qwen4
+//! model's prediction head is taken when it lies beside the model (as `brisk
+//! pull` puts it) and fits in memory.
 
 use std::sync::Arc;
 
@@ -9,9 +11,170 @@ use brisk_engine::model::Model;
 use brisk_engine::speculative::{Drafter, HeadDrafter, LookupDrafter, ModelDrafter};
 
 use crate::cli::{open_files, session_for};
+use crate::gguf::Gguf;
+use crate::memory::{Fit, Memory, estimate_memory_kv, fit, gb, memory};
 use crate::metal::MetalBackend;
 use crate::model;
-use crate::model_config::{Architecture, KvType};
+use crate::model_config::{Architecture, KvType, ModelConfig};
+
+/// Memory a prediction head takes beyond its file: its one layer's cache and scratch.
+const HEAD_EXTRA: usize = 128 << 20;
+
+/// What `--draft` comes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// No drafter: `none`, or no default for this model.
+    Plain,
+    /// The drafter `--draft` named.
+    Given(String),
+    /// By default, the model's prediction head (its path).
+    Head(String),
+    /// A head was found but not taken by default: images or audio may come.
+    HeadSkippedForMedia(String),
+    /// A head was found but would worsen how the session fits: the bytes it adds,
+    /// the session's total with it.
+    HeadSkippedForMemory { path: String, bytes: usize, total: usize },
+}
+
+impl Choice {
+    /// The drafter to load, if any.
+    pub fn spec(&self) -> Option<&str> {
+        match self {
+            Choice::Given(s) | Choice::Head(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+/// A prediction head found beside the model: its path and the memory it takes.
+#[derive(Clone, Debug)]
+pub struct Head {
+    pub path: String,
+    pub bytes: usize,
+}
+
+/// The facts the default depends on.
+pub struct Facts {
+    /// The model is Qwen4 (the only one with a prediction head).
+    pub qwen4: bool,
+    pub head: Option<Head>,
+    /// Images or audio may be evaluated (a drafter cannot follow their rows).
+    pub media: bool,
+    /// The session's memory without the head, and the machine's (None: no check).
+    pub needed: usize,
+    pub memory: Option<Memory>,
+}
+
+/// What `--draft` (`spec`) comes to: `none` is no drafter; a model, a head or
+/// `lookup` as given; without it (empty), a Qwen4 model's prediction head beside
+/// it, unless media may come or it would make the session fit worse (from
+/// fitting to squeezed, or to too big).
+pub fn decide(spec: &str, f: &Facts) -> Choice {
+    match spec {
+        "none" => return Choice::Plain,
+        "" => {}
+        _ => return Choice::Given(spec.to_string()),
+    }
+    let (true, Some(head)) = (f.qwen4, &f.head) else {
+        return Choice::Plain;
+    };
+    if f.media {
+        return Choice::HeadSkippedForMedia(head.path.clone());
+    }
+    if let Some(m) = f.memory {
+        let rank = |x: Fit| match x {
+            Fit::Fits => 0,
+            Fit::Squeezed => 1,
+            Fit::TooBig => 2,
+        };
+        let total = f.needed + head.bytes;
+        if rank(fit(total, m)) > rank(fit(f.needed, m)) {
+            return Choice::HeadSkippedForMemory {
+                path: head.path.clone(),
+                bytes: head.bytes,
+                total,
+            };
+        }
+    }
+    Choice::Head(head.path.clone())
+}
+
+/// Whether `head` (a GGUF's config) is a prediction head for the model of `target`.
+pub fn head_matches(target: &ModelConfig, head: &ModelConfig) -> bool {
+    head.mtp && head.vocab_size == target.vocab_size && head.residual_dim() == target.residual_dim()
+}
+
+/// `decide` for the model at `model_path` (`file`, `c`) and a session of `context`
+/// tokens with a `kv` cache, from the files beside it and the machine's memory;
+/// says on stderr what it chose by default.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve(
+    spec: &str,
+    model_path: &str,
+    file: &Gguf,
+    c: &ModelConfig,
+    gpu: bool,
+    context: usize,
+    kv: KvType,
+    media: bool,
+) -> Option<String> {
+    let qwen4 = c.architecture == Architecture::Qwen4;
+    let looks = spec.is_empty() && qwen4; // only then do the files and memory matter
+    let head = if looks { find_head(model_path, c) } else { None };
+    let check = looks && head.is_some() && std::env::var_os("BRISK_NO_MEMORY_CHECK").is_none();
+    let facts = Facts {
+        qwen4,
+        head,
+        media,
+        needed: if check {
+            estimate_memory_kv(file, c, !gpu, context, kv).total()
+        } else {
+            0
+        },
+        memory: if check { Some(memory()) } else { None },
+    };
+    let choice = decide(spec, &facts);
+    let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    let say = |text: String| crate::cio::write_err(format!("draft: {text}\n").as_bytes());
+    match &choice {
+        Choice::Head(path) => say(format!("the prediction head {} (--draft none: without it)", name(path))),
+        Choice::HeadSkippedForMedia(path) => say(format!(
+            "not using the prediction head {}: images and audio are not drafted",
+            name(path)
+        )),
+        Choice::HeadSkippedForMemory { path, bytes, total } => say(format!(
+            "not using the prediction head {}: with its {} the session would need {}, and {} is free \
+             (--draft {path} takes it anyway)",
+            name(path),
+            gb(*bytes),
+            gb(*total),
+            gb(facts.memory.unwrap_or_default().available)
+        )),
+        Choice::Plain | Choice::Given(_) => {}
+    }
+    choice.spec().map(str::to_string)
+}
+
+/// A prediction head for the model at `model_path` in its directory: the first
+/// mtp-*.gguf, by name, that `head_matches`.
+fn find_head(model_path: &str, c: &ModelConfig) -> Option<Head> {
+    let dir = match model_path.rfind('/') {
+        Some(slash) => &model_path[..slash],
+        None => ".",
+    };
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("mtp-") && n.ends_with(".gguf"))
+        .collect();
+    names.sort();
+    names.into_iter().map(|n| format!("{dir}/{n}")).find_map(|path| {
+        let files = open_files(&path).ok()?;
+        let h = model::parse_config(files.gguf()).ok()?;
+        let bytes = std::fs::metadata(&path).ok()?.len() as usize + HEAD_EXTRA;
+        head_matches(c, &h).then_some(Head { path, bytes })
+    })
+}
 
 /// A speculative-decoding setup.
 pub struct Draft {
@@ -81,4 +244,121 @@ pub fn load(
         back_off: true,
         head: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GB: usize = 1 << 30;
+
+    fn head() -> Option<Head> {
+        Some(Head {
+            path: "models/mtp-x.gguf".into(),
+            bytes: 2 * GB,
+        })
+    }
+
+    fn facts(needed: usize, memory: Option<Memory>) -> Facts {
+        Facts {
+            qwen4: true,
+            head: head(),
+            media: false,
+            needed,
+            memory,
+        }
+    }
+
+    fn mem(available: usize, limit: usize) -> Option<Memory> {
+        Some(Memory {
+            available: available * GB,
+            limit: limit * GB,
+        })
+    }
+
+    #[test]
+    fn an_explicit_draft_is_taken_as_given_and_none_means_none() {
+        assert_eq!(decide("lookup", &facts(0, None)), Choice::Given("lookup".into()));
+        assert_eq!(decide("m.gguf", &facts(0, None)), Choice::Given("m.gguf".into()));
+        assert_eq!(decide("none", &facts(0, None)), Choice::Plain);
+        // given even where the default would not draft (media, no memory to spare)
+        let tight = Facts {
+            media: true,
+            ..facts(20 * GB, mem(21, 30))
+        };
+        assert_eq!(decide("lookup", &tight).spec(), Some("lookup"));
+    }
+
+    #[test]
+    fn the_default_is_the_head_of_a_qwen4_model() {
+        assert_eq!(
+            decide("", &facts(20 * GB, mem(28, 30))),
+            Choice::Head("models/mtp-x.gguf".into())
+        );
+        assert_eq!(decide("", &facts(20 * GB, None)).spec(), Some("models/mtp-x.gguf")); // no check
+        let other = Facts {
+            qwen4: false,
+            ..facts(0, None)
+        };
+        assert_eq!(decide("", &other), Choice::Plain);
+        let headless = Facts {
+            head: None,
+            ..facts(0, None)
+        };
+        assert_eq!(decide("", &headless), Choice::Plain);
+    }
+
+    #[test]
+    fn the_default_head_is_skipped_with_media() {
+        let f = Facts {
+            media: true,
+            ..facts(0, None)
+        };
+        assert_eq!(decide("", &f), Choice::HeadSkippedForMedia("models/mtp-x.gguf".into()));
+        assert_eq!(decide("", &f).spec(), None);
+    }
+
+    #[test]
+    fn the_default_head_is_skipped_only_when_it_makes_the_fit_worse() {
+        // 20 GB fits in 21 free; 22 does not, but fits the 30 that could be had: squeezed.
+        let c = decide("", &facts(20 * GB, mem(21, 30)));
+        assert_eq!(
+            c,
+            Choice::HeadSkippedForMemory {
+                path: "models/mtp-x.gguf".into(),
+                bytes: 2 * GB,
+                total: 22 * GB
+            }
+        );
+        assert_eq!(c.spec(), None);
+        // From squeezed to too big.
+        assert!(matches!(
+            decide("", &facts(27 * GB, mem(20, 28))),
+            Choice::HeadSkippedForMemory { .. }
+        ));
+        // Squeezed either way: the head changes nothing, so it is taken.
+        assert!(matches!(decide("", &facts(22 * GB, mem(20, 30))), Choice::Head(_)));
+        // Unknown memory (0, 0) counts as fitting.
+        assert!(matches!(decide("", &facts(100 * GB, mem(0, 0))), Choice::Head(_)));
+    }
+
+    #[test]
+    fn a_head_matches_by_vocabulary_and_residual_width() {
+        let mut target = ModelConfig::new(Architecture::Qwen4, "qwen4exp".into());
+        target.vocab_size = 1000;
+        target.embedding_dim = 64;
+        target.hc_count = 4;
+        let mut head = target.clone();
+        head.mtp = true;
+        assert!(head_matches(&target, &head));
+        let mut not_mtp = head.clone();
+        not_mtp.mtp = false;
+        assert!(!head_matches(&target, &not_mtp));
+        let mut vocab = head.clone();
+        vocab.vocab_size = 999;
+        assert!(!head_matches(&target, &vocab));
+        let mut width = head.clone();
+        width.hc_count = 1;
+        assert!(!head_matches(&target, &width));
+    }
 }

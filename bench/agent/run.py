@@ -31,7 +31,7 @@ MODELS = os.path.join(ROOT, "models")
 
 # name -> (model file, extra arguments)
 PRESETS = {
-    "qwen4": ("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", []),
+    "qwen4": ("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", ["--draft", "none"]),  # the head is the default
     "qwen4-draft": (
         "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
         ["--draft", os.path.join(MODELS, "mtp-Qwen4-35B-A3B-Q8_0.gguf")],

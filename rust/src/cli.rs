@@ -65,7 +65,7 @@ const USAGE: &str =
                   an audio clip: [--pcm <file>] [--features <file>] [--embeddings <file>]
        brisk serve <model.gguf> [--host <addr>] [--port <n>] [-t <threads>] [--gpu] [--ctx <tokens>] [--kv <auto|f16|q8>]
                   [--name <id>] [-v] [--no-prefetch] [--mlock] [--queue <n>] [--mmproj <mmproj.gguf>]
-                  [--draft <model|lookup>] [--draft-tokens <k>]
+                  [--draft <model|lookup|none>] [--draft-tokens <k>]
                   OpenAI-compatible API (/v1/chat/completions, /v1/models); the weights are paged in at start;
                   --draft as for generate
        brisk template <model.gguf> (<role> <content>)...   the rendered chat prompt
@@ -90,9 +90,11 @@ generate options:
   --ids                 print token ids (prompt line, then generated line) instead of text
   --no-stop             keep generating past the end-of-turn token
   --dump-logits <file>  write the float32 logits that follow the prompt
-  --draft <model|lookup> speculative decoding: guess with a smaller model, the model's
-                        own prediction head (Qwen4: mtp-*.gguf), or by looking up
-                        repeats in the text; sampled output keeps its distribution
+  --draft <model|lookup|none> speculative decoding: guess with a smaller model, the
+                        model's own prediction head (Qwen4: mtp-*.gguf), or by looking
+                        up repeats in the text; sampled output keeps its distribution.
+                        Default: a Qwen4 model's mtp-*.gguf when it lies beside the model
+                        and fits in memory (none: never)
   --draft-tokens <k>    guesses per round (default 5; 1 for a prediction head)
   --mmproj <file>       a vision projector for the model (llama.cpp's mmproj GGUF: Qwen3.5, Qwen4,
                         Gemma 4, Inkling 2); Gemma 4's also take audio
@@ -626,7 +628,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     let kinds: Vec<multimodal::Kind> = o.media.iter().map(|m| m.0).collect();
     let mut user_text = o.prompt.clone();
     if !decoded.is_empty() {
-        if !o.draft.is_empty() {
+        if !o.draft.is_empty() && o.draft != "none" {
             return fail("--draft does not take image or audio input yet");
         }
         if multimodal::count_markers(&user_text) == 0 {
@@ -722,6 +724,16 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     // Room for the prompt, the answer, and a round of speculative guesses.
     let max_context = prompt_len + o.max_tokens + if o.draft_tokens != 0 { o.draft_tokens } else { 5 } + 1;
     let kv = resolve_kv(file, &config, o.gpu, max_context, o.kv, "generate").or_fail()?;
+    let draft_spec = crate::draft::resolve(
+        &o.draft,
+        &o.model_path,
+        file,
+        &config,
+        o.gpu,
+        max_context,
+        kv,
+        !o.media.is_empty(),
+    );
     let model = Arc::new(model::load(&files, !o.gpu).or_fail()?);
     let load_seconds = seconds_since(load_start);
     let mut media = Vec::with_capacity(decoded.len());
@@ -789,11 +801,10 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     let mut session = session_for(metal, o.gpu, &files, &model, o.threads, max_context, kv)?;
 
     // The drafter is made before the prompt is evaluated: a prediction head follows every batch.
-    let mut draft = if o.draft.is_empty() {
-        None
-    } else {
-        Some(crate::draft::load(
-            &o.draft,
+    let mut draft = match &draft_spec {
+        None => None,
+        Some(spec) => Some(crate::draft::load(
+            spec,
             o.draft_tokens,
             &mut *session,
             &model,
@@ -801,7 +812,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
             o.gpu,
             o.threads,
             max_context,
-        )?)
+        )?),
     };
 
     if o.warmup {

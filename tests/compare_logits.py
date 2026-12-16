@@ -91,7 +91,7 @@ def main():
             prompt_path.write_bytes(prompt.encode("utf-8"))
             theirs = run([str(ROOT / "build" / "llama_ref"), "eval", model, str(prompt_path), str(GENERATE),
                           str(tmp / "ref.bin")])
-            ours = run([brisk, "generate", model, "-f", str(prompt_path), "-n", str(GENERATE), "--ids", "--no-stop",
+            ours = run([brisk, "generate", model, "-f", str(prompt_path), "-n", str(GENERATE), "--ids", "--no-stop", "--draft", "none",
                         "--dump-logits", str(tmp / "ours.bin")] + THREADS)
 
             ref_logits = read_logits(tmp / "ref.bin")

@@ -64,7 +64,8 @@ options:
   --effort <level>      reasoning effort (Qwen4: xhigh, high, low, off; Inkling: none, minimal,
                         low, medium, high, xhigh, max); default the template's (high)
   --temp, --top-k, --top-p, --seed   sampling (defaults: the model's published ones)
-  --draft <model|lookup> speculative decoding (Qwen4: mtp-*.gguf); output keeps its distribution
+  --draft <model|lookup|none> speculative decoding; output keeps its distribution (default:
+                        a Qwen4 model's mtp-*.gguf beside it, if it fits in memory)
   --draft-tokens <k>    guesses per round
   --log <file.jsonl>    a transcript: messages, tool calls, results, timings
   -v                    a line of statistics per step
@@ -1233,13 +1234,13 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             .unwrap_or(0)
     });
     let kv = resolve_kv(file, &config, o.gpu, context, o.kv, "agent").or_else(fail)?;
+    let draft_spec = crate::draft::resolve(&o.draft, &o.model, file, &config, o.gpu, context, kv, false);
     let model = Arc::new(model::load(&files, !o.gpu).or_else(fail)?);
     let mut session = session_for(metal, o.gpu, &files, &model, o.threads, context, kv)?;
-    let draft = if o.draft.is_empty() {
-        None
-    } else {
-        Some(crate::draft::load(
-            &o.draft,
+    let draft = match &draft_spec {
+        None => None,
+        Some(spec) => Some(crate::draft::load(
+            spec,
             o.draft_tokens,
             &mut *session,
             &model,
@@ -1247,7 +1248,7 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             o.gpu,
             o.threads,
             context,
-        )?)
+        )?),
     };
     let load_seconds = wall.elapsed().as_secs_f64();
     let mut agent = Agent::new(
@@ -1263,7 +1264,7 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
         log_file,
     );
     agent.verbose = o.verbose;
-    agent.log_start(&o.model, &o.draft, source);
+    agent.log_start(&o.model, draft_spec.as_deref().unwrap_or(""), source);
     agent.display.status(&format!(
         "brisk agent: {} in {} | context {} | temperature {}, top-k {}, top-p {} ({source}){}",
         o.model,

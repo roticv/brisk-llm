@@ -33,6 +33,7 @@ type Backend = Box<dyn brisk_engine::engine::Engine + Send>;
 
 /// The engine: files open, then (after `load`) the model and its session.
 pub struct Engine {
+    path: String,
     files: Arc<ModelFiles>,
     metal: Option<MetalBackend>,
     session: Option<Backend>,
@@ -60,8 +61,10 @@ unsafe impl Send for Engine {}
 impl Engine {
     /// Opens the model's files.
     pub fn open(metal: Option<MetalBackend>, path: &[u8]) -> Result<Engine, Fail> {
-        let files = ModelFiles::open(&String::from_utf8_lossy(path)).map_err(fail)?;
+        let path = String::from_utf8_lossy(path).into_owned();
+        let files = ModelFiles::open(&path).map_err(fail)?;
         Ok(Engine {
+            path,
             files: Arc::new(files),
             metal,
             session: None,
@@ -88,8 +91,20 @@ impl Engine {
         self.files.shards()[0]
     }
 
-    /// Checks the memory, loads the weights and starts the session; returns the context it holds.
-    pub fn load(&mut self, threads: usize, gpu: bool, max_context: usize, kv: KvChoice) -> Result<usize, Fail> {
+    /// Checks the memory, loads the weights and starts the session, with the drafter
+    /// `draft` comes to (`crate::draft::resolve`; `media`: images or audio may come);
+    /// returns the context it holds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(
+        &mut self,
+        threads: usize,
+        gpu: bool,
+        max_context: usize,
+        kv: KvChoice,
+        draft: &str,
+        draft_tokens: usize,
+        media: bool,
+    ) -> Result<usize, Fail> {
         // The context a session holds: the request's, or the model's capped at 8192.
         let context_for = |c: &ModelConfig| {
             if max_context != 0 {
@@ -100,10 +115,14 @@ impl Engine {
         };
         let file = self.files.gguf();
         // Refuses before the weights load when the model would not fit.
-        let kv = {
+        let (kv, draft) = {
             let c = model::parse_config(file).map_err(fail)?;
             let n = context_for(&c);
-            resolve_kv(file, &c, gpu, n, kv, "serve").map_err(fail)?
+            let kv = resolve_kv(file, &c, gpu, n, kv, "serve").map_err(fail)?;
+            (
+                kv,
+                crate::draft::resolve(draft, &self.path, file, &c, gpu, n, kv, media),
+            )
         };
         let model = Arc::new(model::load(&self.files, !gpu).map_err(fail)?);
         let n = context_for(&model.config);
@@ -121,12 +140,15 @@ impl Engine {
         self.context = n;
         self.threads = threads;
         self.gpu = gpu;
+        if let Some(spec) = draft {
+            self.load_draft(&spec, draft_tokens)?;
+        }
         Ok(n)
     }
 
-    /// Sets up speculative decoding (`brisk generate`'s --draft and --draft-tokens);
-    /// after `load`, before anything is evaluated (a prediction head follows every batch).
-    pub fn load_draft(&mut self, spec: &str, draft_tokens: usize) -> Result<(), Fail> {
+    /// Sets up speculative decoding (`brisk generate`'s --draft and --draft-tokens), as
+    /// `load` ends: before anything is evaluated (a prediction head follows every batch).
+    fn load_draft(&mut self, spec: &str, draft_tokens: usize) -> Result<(), Fail> {
         let model = Arc::clone(self.model.as_ref().expect("the engine is loaded"));
         let (metal, gpu, threads, context) = (self.metal, self.gpu, self.threads, self.context);
         let session = self.session.as_mut().expect("the engine is loaded");

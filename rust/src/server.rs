@@ -137,14 +137,19 @@ pub fn serve(options: Options, metal: Option<MetalBackend>) -> Result<(), Fail> 
         }
         Some(Arc::new(p))
     };
-    if !options.draft.is_empty() && projector.is_some() {
+    if !options.draft.is_empty() && options.draft != "none" && projector.is_some() {
         // An image's rows are placeholder tokens a drafter cannot follow.
         return Err(b"--draft and --mmproj cannot be used together (yet)".to_vec());
     }
-    let context = engine.load(options.threads, options.gpu, options.max_context, options.kv)?;
-    if !options.draft.is_empty() {
-        engine.load_draft(&options.draft, options.draft_tokens)?;
-    }
+    let context = engine.load(
+        options.threads,
+        options.gpu,
+        options.max_context,
+        options.kv,
+        &options.draft,
+        options.draft_tokens,
+        projector.is_some(),
+    )?;
     engine.projector = projector.clone();
     let name = if options.name.is_empty() {
         basename_of(&options.model_path)
