@@ -496,6 +496,22 @@ No step re-evaluated anything: the model's own tokens stay in the cache, and in 
 The prediction-head runs first failed 3 of 5 with "the prediction head lost step with the target": when the model's end token came as an accepted guess, the agent rolled the session back within the last batch, and the head, which learns of rollbacks only through `observe`, met the next prefill batch out of step. With `observe` after the agent's rollbacks, the rerun above passed 5 of 5.
 
 
+## Agent: harder tasks (2026-12-16)
+
+Five harder tasks added to `bench/agent/tasks`, each checked to fail its hidden tests as shipped and pass with a reference solution: `cache-bugs` (an LRU and a TTL cache with bugs given only as symptoms; the visible tests pass), `calc-spec` (an expression evaluator to a detailed specification: precedence, right-associative `^`, unary signs, int or float results, errors with positions), `rust-intervals` (a Rust interval set that merges and splits, checked against a model over random operations), `crash-trace` (a report CLI's crash whose fix uncovers two more bugs across three modules, with time zones), `close-pairs` (make an O(n²) count fast for 100,000 points without changing any result). Run by `python3 bench/agent/run.py --models qwen4-draft,inkling --tasks cache-bugs,calc-spec,rust-intervals,crash-trace,close-pairs`, seed 1, sampled with the publishers' settings, 1800 s a run; `qwen4-draft` is Qwen4 with its prediction head (now the default). The runs are in `bench/agent/results/2026-12-16-m4-gpu-hard.*`.
+
+| task | Qwen4 + head (steps, generated, seconds) | Inkling |
+|---|---|---|
+| cache-bugs | pass: 10, 3,533, 189 | pass: 12, 6,032, 429 |
+| calc-spec | pass: 19, 13,066, 665 | fail: turn limit (3, 16,488, 1,030) |
+| rust-intervals | pass: 32, 20,555, 1,173 | pass, context full: 14, 25,561, 1,711 |
+| crash-trace | pass: 12, 3,357, 183 | pass: 10, 5,988, 407 |
+| close-pairs | fail: turn limit (3, 16,478, 892); rerun: pass (timed out at 1,800 s, still checking its own work) | fail: turn limit (3, 16,481, 1,041); rerun: fail, turn limit |
+| passed | 4/5 (5/5 with the rerun) | 3/5 |
+| generation tokens/s | 20.9 (80% of guesses accepted) | 16.1 |
+
+Every failure is the same: the model reasons through one whole turn (16,384 tokens) without writing a file or calling a tool, and the run ends there. Inkling did so on `calc-spec` hand-tracing parses it had already got right, and on `close-pairs` twice, the second time proving that float cell boundaries cannot lose a pair. The first `close-pairs` text asked for 100,000 points in two seconds "for every input", which reads as a worst case (all points equal) that cannot be met, and both models spent their turn on it; the text now says what is timed (uniform points in a 1000 × 1000 square, d = 1) and that dense inputs may stay slow but must give the same results; the hidden tests did not change. Unlike the five easy tasks, these separate the models on success, not only on cost; with one seed each, that is an indication, not a ranking.
+
 ## Raspberry Pi 4 Model B (4 GB, Cortex-A72 x4, Debian 13, 64-bit)
 
 Thermal note: the board got a heat sink on 2026-11-03. Since then four minutes of 4-thread generation plateau at 74-76 C with the clock steady at 1500 MHz and no throttling (idle 44 C); before it, long runs reached 80-83 C and throttled, so the numbers below taken over several minutes (llama-bench passes in particular) may be a few percent low.
