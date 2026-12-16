@@ -2,11 +2,16 @@
 //! the machine has: a file that does not fit swaps instead of failing, which
 //! on a Raspberry Pi turns into an unusable board rather than an error.
 
+use brisk_engine::session::{CHECKPOINTS, SNAPSHOT_STEPS};
 use brisk_kernels::dispatch;
 
 use crate::gguf::Gguf;
 use crate::model_config::{Architecture, KvType, ModelConfig};
 use crate::model_files::lazy_tensor_name;
+
+/// Copies of a recurrent layer's state: the live one, a snapshot before each of
+/// the latest batch's last SNAPSHOT_STEPS tokens, and the checkpoints.
+const RECURRENT_COPIES: usize = 1 + SNAPSHOT_STEPS + CHECKPOINTS;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryEstimate {
@@ -101,13 +106,18 @@ pub fn estimate_memory_kv(
     for l in 0..c.layer_count as usize {
         // The caches hold halves (the K/V cache `kv` on the GPU).
         if c.layer_is_recurrent(l) {
-            // the delta-rule state and the conv ring, plus the snapshot of both
-            e.cache += 2
+            // the delta-rule state and the conv ring, with their snapshots from the latest
+            // batch and the server's checkpoints of both
+            e.cache += RECURRENT_COPIES
                 * (c.ssm_v_heads as usize * c.ssm_state as usize * c.ssm_state as usize
                     + (c.ssm_conv as usize - 1) * c.ssm_qkv_dim() as usize)
                 * f;
             if c.has_ngram() && l == c.ngram_layer as usize {
-                e.cache += 2 * (c.ngram_conv as usize - 1) * c.ngram_size as usize * c.residual_dim() as usize * f;
+                e.cache += RECURRENT_COPIES
+                    * (c.ngram_conv as usize - 1)
+                    * c.ngram_size as usize
+                    * c.residual_dim() as usize
+                    * f;
             }
         } else if c.layer_is_conv(l) {
             e.cache += context * embd * 2;
@@ -196,7 +206,8 @@ fn inkling2(e: &mut MemoryEstimate, c: &ModelConfig, context: usize, gpu: bool, 
     let qdim = c.head_count as usize * c.head_dim as usize;
     let batch = if gpu { 512 } else { 256 };
     let ring = context.min(c.sliding_window as usize + batch);
-    let history = (k.conv_taps as usize - 1 + 8) * (2 * kvdim + 2 * embd) * f;
+    // (and the server's checkpoints of it)
+    let history = (1 + CHECKPOINTS) * (k.conv_taps as usize - 1 + SNAPSHOT_STEPS) * (2 * kvdim + 2 * embd) * f;
     for slot in 0..k.slots(c.layer_count) as usize {
         let rows = if c.layer_slides(k.layer_of_slot(layers, slot)) {
             ring
