@@ -706,31 +706,45 @@ struct InkGemvParams {
     uint expert_bytes;  // row t uses the matrix at ids[t] * expert_bytes (0: one matrix)
 };
 
-constant uint kFp4Rows = 2;  // rows per simdgroup; 2 simdgroups per threadgroup
-
 // out[t][row] = w_e[row] . x[t] for NVFP4 rows, after ggml's
-// kernel_mul_mv_nvfp4_f32: lane pairs take a block each (16 in flight), each
-// lane half a block (two scaled sub-blocks of 16) of every row of its simdgroup.
+// kernel_mul_mv_nvfp4_f32 (lane pairs take a block each, each lane half a
+// block: two scaled sub-blocks of 16), but with R rows per simdgroup (R times
+// the blocks of a row a multiple of 16 where it can be, up to 8) and the lane
+// pairs taking the (row, block) units in turn, so a row of few blocks (the
+// experts' down projection: 18) leaves no lane pair idle. A unit's sum goes
+// to its row's accumulator by selects (the row varies with the lane, and
+// registers cannot be indexed).
+inline uint ink_fp4_rows(uint nb) {
+    const uint g = min(nb & (~nb + 1), 16u);  // gcd(nb, 16)
+    return min(16u / g, 8u);
+}
+
 kernel void ink_gemv_nvfp4(device const uchar* w [[buffer(0)]], device const float* x [[buffer(1)]],
                            device float* out [[buffer(2)]], constant InkGemvParams& p [[buffer(3)]],
                            device const uint* ids [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     const uint t = tg.y;
-    const uint first = (tg.x * 2 + sg) * kFp4Rows;
+    const uint nb = p.cols / 64;
+    const uint R = ink_fp4_rows(nb);
+    const uint first = (tg.x * 2 + sg) * R;
     if (first >= p.rows) {
         return;
     }
-    const uint nb = p.cols / 64;
     const ulong row_bytes = (ulong)nb * 36;
     device const uchar* base = w + (p.expert_bytes != 0 ? (ulong)ids[t] * p.expert_bytes : 0) + first * row_bytes;
     const uint ix = lane / 2, it = lane % 2;
-    device const float* yb = x + (ulong)t * p.cols + ix * 64 + it * 32;
-    float sumf[kFp4Rows];
-    for (uint r = 0; r < kFp4Rows; ++r) {
+    device const float* xt = x + (ulong)t * p.cols + it * 32;
+    float sumf[8];
+    for (uint r = 0; r < 8; ++r) {
         sumf[r] = 0.0f;
     }
-    for (uint ib = ix; ib < nb; ib += 16) {
-        device const float4* y4 = (device const float4*)yb;
+    const uint units = R * nb;
+    for (uint u = ix; u < units; u += 16) {
+        const uint r = u / nb, ib = u - r * nb;
+        if (first + r >= p.rows) {
+            break;  // units run row by row: the rest are past the end too
+        }
+        device const float4* y4 = (device const float4*)(xt + ib * 64);
         float4 yl[8];
         yl[0] = y4[0];
         yl[1] = y4[2];
@@ -740,30 +754,33 @@ kernel void ink_gemv_nvfp4(device const uchar* w [[buffer(0)]], device const flo
         yl[5] = y4[6];
         yl[6] = y4[5];
         yl[7] = y4[7];
-        for (uint r = 0; r < kFp4Rows; ++r) {
-            device const uchar* blk = base + r * row_bytes + ib * 36;
-            device const uint* pw = (device const uint*)(blk + 4 + 16 * it);
-            const uint w0 = pw[0], w1 = pw[1], w2 = pw[2], w3 = pw[3];
-            float4 a1 = yl[0] * ink_e2m1_lo4(w0);
-            float4 a2 = yl[1] * ink_e2m1_hi4(w0);
-            float4 a3 = yl[2] * ink_e2m1_lo4(w1);
-            float4 a4 = yl[3] * ink_e2m1_hi4(w1);
-            float4 a5 = yl[4] * ink_e2m1_lo4(w2);
-            float4 a6 = yl[5] * ink_e2m1_hi4(w2);
-            float4 a7 = yl[6] * ink_e2m1_lo4(w3);
-            float4 a8 = yl[7] * ink_e2m1_hi4(w3);
-            a1 = (a1 + a3) + (a2 + a4);
-            a5 = (a5 + a7) + (a6 + a8);
-            // 16384 undoes the decode's 2^-14
-            sumf[r] += ue4m3_to_float(blk[2 * it]) * 16384.0f * ((a1[0] + a1[1]) + (a1[2] + a1[3])) +
-                       ue4m3_to_float(blk[2 * it + 1]) * 16384.0f * ((a5[0] + a5[1]) + (a5[2] + a5[3]));
+        device const uchar* blk = base + r * row_bytes + ib * 36;
+        device const uint* pw = (device const uint*)(blk + 4 + 16 * it);
+        const uint w0 = pw[0], w1 = pw[1], w2 = pw[2], w3 = pw[3];
+        float4 a1 = yl[0] * ink_e2m1_lo4(w0);
+        float4 a2 = yl[1] * ink_e2m1_hi4(w0);
+        float4 a3 = yl[2] * ink_e2m1_lo4(w1);
+        float4 a4 = yl[3] * ink_e2m1_hi4(w1);
+        float4 a5 = yl[4] * ink_e2m1_lo4(w2);
+        float4 a6 = yl[5] * ink_e2m1_hi4(w2);
+        float4 a7 = yl[6] * ink_e2m1_lo4(w3);
+        float4 a8 = yl[7] * ink_e2m1_hi4(w3);
+        a1 = (a1 + a3) + (a2 + a4);
+        a5 = (a5 + a7) + (a6 + a8);
+        // 16384 undoes the decode's 2^-14
+        const float v = ue4m3_to_float(blk[2 * it]) * 16384.0f * ((a1[0] + a1[1]) + (a1[2] + a1[3])) +
+                        ue4m3_to_float(blk[2 * it + 1]) * 16384.0f * ((a5[0] + a5[1]) + (a5[2] + a5[3]));
+        for (uint k = 0; k < 8; ++k) {
+            sumf[k] += k == r ? v : 0.0f;
         }
-        yb += 16 * 64;
     }
-    for (uint r = 0; r < kFp4Rows; ++r) {
-        const float s = simd_sum(sumf[r]);
-        if (lane == 0 && first + r < p.rows) {
-            out[(ulong)t * p.rows + first + r] = s;
+    for (uint k = 0; k < 8; ++k) {
+        if (k >= R) {
+            break;
+        }
+        const float s = simd_sum(sumf[k]);
+        if (lane == 0 && first + k < p.rows) {
+            out[(ulong)t * p.rows + first + k] = s;
         }
     }
 }

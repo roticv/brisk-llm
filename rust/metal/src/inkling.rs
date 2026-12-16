@@ -820,6 +820,9 @@ impl Session {
             return;
         }
         if w.format == WeightFormat::NVFP4 {
+            let nb = cols / 64;
+            // rows per simdgroup, as ink_fp4_rows: 16 / gcd(blocks, 16), at most 8
+            let r = (16 / (nb & nb.wrapping_neg()).min(16)).min(8);
             p.pipeline(&self.ik().gemv_nvfp4);
             p.set(w, 0);
             p.set_b(input.f, 1);
@@ -832,7 +835,7 @@ impl Session {
             };
             p.bytes(&gp, 3);
             p.set_b(b(&ink.expert), 4);
-            p.groups_2d(rows.div_ceil(4), n_assign, 64);
+            p.groups_2d(rows.div_ceil(2 * r), n_assign, 64);
             return;
         }
         p.pipeline(&self.k.matmul_kq);
