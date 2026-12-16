@@ -254,6 +254,8 @@ The same requests to `serve --gpu` with and without `--draft models/mtp-Qwen4-35
 
 The head as the default (no `--draft`), the same requests against `--draft none`: all 8 answers identical; 24.6 / 30.1, 24.9 / 30.4, 24.7 / 27.9, 25.3 / 30.0, 24.7 / 28.6, 24.2 / 30.2, 24.2 / 29.0, sampled 24.0 / 28.4. `generate --temp 0 -n 200`: 24.9 / 31.2, the same tokens. At `--ctx 131072` (26.7 GB with 22.5 GB free) the head, 2.0 GB, would have made the session too big to fit, and was left out with a note.
 
+With images (2026-12-16; the head and `lookup` now draft with `--mmproj`), greedy, plain / drafted: Qwen4 `generate` with the default head, a traffic-light picture (90-token prompt) 23.8 and 24.6 / 27.6 and 28.8 (88 of 111 guesses accepted), two pictures (308 tokens) 24.9 / 27.8 (138 of 162), the same text each time; `serve --mmproj` with the head against `--draft none`, two turns on a picture, a text request and the picture again: all 4 answers identical, 20.8-21.3 / 26.5-28.9 (136 of 145). `lookup` on Gemma 4 E4B and Inkling 2 Mini with a picture: the same text as without it (on Inkling's answer it loses, 17.2 / 12.8, as lookup does on most prose).
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |
