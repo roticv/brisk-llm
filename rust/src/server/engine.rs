@@ -172,7 +172,7 @@ impl Engine {
     }
 
     pub fn sampler(&self, config: &SamplerConfig) -> Result<Sampler, Fail> {
-        Ok(Sampler(brisk_engine::sampler::Sampler::new(*config)))
+        Ok(Sampler(brisk_engine::sampler::Sampler::unsorted(*config)))
     }
 
     /// A token sampled from the logits of the last eval.

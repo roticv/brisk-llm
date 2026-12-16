@@ -852,7 +852,8 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     // Kept as the session returned them (valid until its next call), as the C++ span was.
     let first_logits = (first_logits.as_ptr(), first_logits.len());
 
-    let mut sampler = Sampler::new(o.sampler);
+    // Untruncated sampling (top-k 0, top-p 1) draws from the softmax in id order: no sort of the vocabulary.
+    let mut sampler = Sampler::unsorted(o.sampler);
     let mut generated: Vec<Token> = Vec::new();
     let mut printer = Printer::default();
 
