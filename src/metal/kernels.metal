@@ -1327,6 +1327,79 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
     }
 }
 
+// Gemv for Q8_0 matrices and one activation row per grid row (tg.y), after
+// llama.cpp's kernel_mul_mv_q8_0_f32: a threadgroup per pair of rows (of up to
+// three matrices, as matmul_k), its 4 simdgroups taking every fourth group of
+// 8 blocks, 4 lanes per block (8 values each), so 32 blocks are in flight and
+// a lane's loads are short and contiguous with its neighbours'. The four
+// simdgroups' sums are added in threadgroup memory.
+kernel void matmul_q8(device const uchar* w0 [[buffer(0)]], device const uchar* w1 [[buffer(1)]],
+                      device const uchar* w2 [[buffer(2)]], device const float* x [[buffer(3)]],
+                      device float* out0 [[buffer(4)]], device float* out1 [[buffer(5)]],
+                      device float* out2 [[buffer(6)]], constant GemvParams& p [[buffer(7)]],
+                      device const float* aux [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint pairs0 = (p.rows[0] + 1) / 2, pairs1 = (p.rows[1] + 1) / 2;
+    uint pair = tg.x;
+    const uint t = tg.y;
+    device const uchar* w;
+    device float* out;
+    uint rows;
+    if (pair < pairs0) {
+        w = w0;
+        out = out0;
+        rows = p.rows[0];
+    } else if (pair < pairs0 + pairs1) {
+        pair -= pairs0;
+        w = w1;
+        out = out1;
+        rows = p.rows[1];
+    } else {
+        pair -= pairs0 + pairs1;
+        w = w2;
+        out = out2;
+        rows = p.rows[2];
+    }
+    const uint nb = p.cols / 32;
+    const ulong row_bytes = (ulong)nb * 34;
+    const uint row0 = pair * 2;
+    const bool two = row0 + 1 < rows;
+    device const uchar* a0 = w + row0 * row_bytes;
+    device const uchar* a1 = two ? a0 + row_bytes : a0;
+    const uint ix = lane / 4, il = lane % 4;
+    device const float* y = x + (ulong)t * p.cols + il * 8;
+    float s0 = 0.0f, s1 = 0.0f;
+    for (uint ib = sg * 8 + ix; ib < nb; ib += 32) {
+        device const float4* y4 = (device const float4*)(y + ib * 32);
+        const float4 ya = y4[0], yb = y4[1];
+        device const uchar* b0 = a0 + ib * 34;
+        device const uchar* b1 = a1 + ib * 34;
+        device const char* q0 = (device const char*)(b0 + 2 + il * 8);
+        device const char* q1 = (device const char*)(b1 + 2 + il * 8);
+        const float d0 = float(*(device const half*)b0), d1 = float(*(device const half*)b1);
+        const float4 qa0 = float4(q0[0], q0[1], q0[2], q0[3]), qb0 = float4(q0[4], q0[5], q0[6], q0[7]);
+        const float4 qa1 = float4(q1[0], q1[1], q1[2], q1[3]), qb1 = float4(q1[4], q1[5], q1[6], q1[7]);
+        s0 += (dot(qa0, ya) + dot(qb0, yb)) * d0;
+        s1 += (dot(qa1, ya) + dot(qb1, yb)) * d1;
+    }
+    threadgroup float partial[4][2];
+    s0 = simd_sum(s0);
+    s1 = simd_sum(s1);
+    if (lane == 0) {
+        partial[sg][0] = s0;
+        partial[sg][1] = s1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane == 0) {
+        const float r0 = (partial[0][0] + partial[1][0]) + (partial[2][0] + partial[3][0]);
+        out[t * rows + row0] = epilogue(p.mode, r0, aux[t * rows + row0]);
+        if (two) {
+            const float r1 = (partial[0][1] + partial[1][1]) + (partial[2][1] + partial[3][1]);
+            out[t * rows + row0 + 1] = epilogue(p.mode, r1, aux[t * rows + row0 + 1]);
+        }
+    }
+}
+
 // The gemv for short rows (8 or 16 sub-blocks of 32: 256 or 512 columns, as
 // Qwen4's mixer up projections and expert down projections), one matrix,
 // formats as matmul_k: each lane takes one sub-block of one row, so a

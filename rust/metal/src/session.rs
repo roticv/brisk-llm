@@ -279,6 +279,7 @@ struct Kernels {
     embed_q80: Retained<Pipeline>,
     rms_norm: Retained<Pipeline>,
     matmul_kq: Retained<Pipeline>,
+    matmul_q8: Retained<Pipeline>,
     matmul_short: Retained<Pipeline>,
     ple_combine: Retained<Pipeline>,
     to_half: Retained<Pipeline>,
@@ -1946,6 +1947,11 @@ impl Session {
             );
             return;
         }
+        // One token and only Q8_0 matrices: matmul_q8 (a threadgroup per row pair).
+        if n == 1 && targets.iter().all(|t| t.w.format == WeightFormat::Q8_0) && cols % 256 == 0 {
+            self.encode_q8(p, targets, cols, input, mode, aux, aux_offset);
+            return;
+        }
         p.pipeline(self.gemv_for(format));
         let mut gp = GemvParams {
             rows: [0; 3],
@@ -1989,6 +1995,48 @@ impl Session {
         } else {
             p.groups(kquant_groups(pairs * (n / tb as usize)), 128);
         }
+    }
+
+    /// One token's gemv of up to three Q8_0 matrices on matmul_q8.
+    fn encode_q8(
+        &self,
+        p: &Pass,
+        targets: &[Target],
+        cols: usize,
+        input: Act,
+        mode: u32,
+        aux: Option<&Buffer>,
+        aux_offset: usize,
+    ) {
+        p.pipeline(&self.k.matmul_q8);
+        let mut gp = GemvParams {
+            rows: [0; 3],
+            cols: cols as u32,
+            n: 1,
+            mode,
+            paired: 0,
+            formats: [kquant_format_id(WeightFormat::Q8_0); 3],
+            interleave: 0,
+            expert_bytes: 0,
+            token_block: 1,
+            split: 0,
+        };
+        let mut pairs = 0;
+        for (i, t) in targets.iter().enumerate() {
+            p.set(t.w, i);
+            p.set_b(t.out.f, 4 + i);
+            gp.rows[i] = t.rows as u32;
+            pairs += t.rows.div_ceil(2);
+        }
+        for i in targets.len()..3 {
+            // unused slots: bind something valid
+            p.set(targets[0].w, i);
+            p.set_b(targets[0].out.f, 4 + i);
+        }
+        p.set_b(input.f, 3);
+        p.bytes(&gp, 7);
+        p.set_at(aux.or(input.f), aux_offset, 8);
+        p.groups(pairs, 128);
     }
 
     /// One matrix's gemv on matmul_short: out (n x rows) = w x, the epilogue's operand
@@ -3771,6 +3819,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
     let embed_q5k = special("embed_k", 3, 7)?;
     let embed_q6k = special("embed_k", 3, 3)?;
     let matmul_kq = pipeline("matmul_k")?;
+    let matmul_q8 = pipeline("matmul_q8")?;
     let matmul_short = pipeline("matmul_short")?;
     let matmul_mm_q41 = tile(4)?;
     let embed_q41 = special("embed_k", 3, 4)?;
@@ -3862,6 +3911,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
         embed_q80,
         rms_norm,
         matmul_kq,
+        matmul_q8,
         matmul_short,
         ple_combine,
         to_half,
