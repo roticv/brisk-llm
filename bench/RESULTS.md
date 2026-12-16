@@ -256,6 +256,21 @@ The head as the default (no `--draft`), the same requests against `--draft none`
 
 With images (2026-12-16; the head and `lookup` now draft with `--mmproj`), greedy, plain / drafted: Qwen4 `generate` with the default head, a traffic-light picture (90-token prompt) 23.8 and 24.6 / 27.6 and 28.8 (88 of 111 guesses accepted), two pictures (308 tokens) 24.9 / 27.8 (138 of 162), the same text each time; `serve --mmproj` with the head against `--draft none`, two turns on a picture, a text request and the picture again: all 4 answers identical, 20.8-21.3 / 26.5-28.9 (136 of 145). `lookup` on Gemma 4 E4B and Inkling 2 Mini with a picture: the same text as without it (on Inkling's answer it loses, 17.2 / 12.8, as lookup does on most prose).
 
+### `brisk serve`: prefix reuse with Qwen3.5, Qwen4 and Inkling (2026-12-16)
+
+Before checkpoints, every request to these models re-evaluated its whole prompt: their recurrent states (Qwen3.5, Qwen4) and convolution histories (Inkling) step back only a few positions, and a request's prompt diverges from the session further back than that (after the previous answer). Now the server keeps the state 8 tokens before each prompt's end. The server's test conversation on the GPU (three turns, the first prompt again three times, another conversation, back), tokens reused / prompt, before and after:
+
+| request | Qwen3.5 0.8B before | after | Qwen4 before | after | Inkling before | after |
+|---|---|---|---|---|---|---|
+| turn 2 | 0 / 209 | 19 / 209 | 0 / 162 | 29 / 162 | 0 / 50 | 23 / 50 |
+| turn 3 | 0 / 386 | 201 / 386 | 0 / 181 | 154 / 181 | 0 / 64 | 42 / 64 |
+| the first prompt again (x3) | 0 / 27 | 19 / 27 | 0 / 37 | 29 / 37 | 0-30 / 31 | 23-30 / 31 |
+| a picture's second turn (Qwen4 `--mmproj`) | | | 0 / 116 | 85 / 116 | | |
+
+(Turn 2 reuses only the first prompt: the client sends the answer back without its reasoning, so the conversation diverges right after it. The other conversation and the way back reuse nothing, as the session holds one sequence.) A checkpoint at the prompt's last token instead reused 7 more tokens on Qwen4 and Inkling (a repeated Qwen4 prompt in 0.05 s rather than 0.17 s) but none of Qwen3.5's turns: its generation prompt ends with an empty `<think></think>` block that the answered turn no longer has. Qwen3.5 on the CPU reuses the same (19, 200, 19).
+
+Answers at temperature 0: the same as before except where a reused prompt's last tokens, evaluated as their own batch, round differently from the whole prompt's batch (Qwen4's GPU logits differ by up to 0.009 and two answers took another word; Inkling one answer, late in its reasoning; Qwen3.5's CPU two), as reuse does on any model; the same with Qwen4's prediction head, whose guesses kept being accepted. Resuming from a checkpoint against rolling back in place after the same prompt: the logits bit-identical on both backends for Qwen3.5 0.8B, Qwen4 and Inkling (497- and 532-token prompts, 20 to 900 tokens generated in between); Inkling falls back to restarting once its sliding rings no longer hold the checkpoint's window (the CPU after 900 tokens, the GPU's larger rings after 1,100). Generation speed is unchanged (old and new binaries alternating on Inkling: 12.5-15.0 and 11.5-15.4 tokens/s, the machine slower that hour than earlier). The memory estimate now counts the snapshots and checkpoints the sessions hold: Qwen4 at 8,192 tokens on the GPU 20.73 to 21.40 GB.
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |
