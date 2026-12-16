@@ -29,10 +29,10 @@ use crate::chat::json::{self, Json};
 use crate::chat::{self, ChatFile, Format};
 use crate::cli::{self, hardware_concurrency, open_files, parse_float, parse_unsigned, session_for};
 use crate::gguf::{Gguf, Value};
-use crate::memory::{check_memory, estimate_memory};
+use crate::memory::{KvChoice, resolve_kv};
 use crate::metal::MetalBackend;
 use crate::model;
-use crate::model_config::Architecture;
+use crate::model_config::{Architecture, KvType};
 use crate::server::generate::{Fed, Generated, Splitter, tool_calls_of};
 use crate::server::request::Request;
 use crate::tokenizer::{Token, Tokenizer};
@@ -57,6 +57,8 @@ options:
   --gpu                 run on the Metal GPU
   -t <threads>          CPU threads (default: all cores)
   --ctx <tokens>        the context (default 32768, at most the model's)
+  --kv <auto|f16|q8>    the GPU's K/V cache (q8: llama.cpp's q8_0, half the memory; Qwen4 and
+                        Inkling 2); auto (default) takes q8 only when f16 would not fit
   --yes                 run the model's commands without asking
   --allow <prefix>      run commands starting with <prefix> without asking (repeatable;
                         not commands that chain or redirect: ; & | < > ` $ ( ))
@@ -99,6 +101,8 @@ struct Options {
     gpu: bool,
     threads: usize,
     ctx: usize,
+    /// --kv: the GPU's K/V cache type.
+    kv: KvChoice,
     yes: bool,
     allow: Vec<String>,
     max_steps: usize,
@@ -125,6 +129,7 @@ fn parse_args(args: &[String]) -> Result<Options> {
         gpu: false,
         threads: hardware_concurrency(),
         ctx: 0,
+        kv: KvChoice::Auto,
         yes: false,
         allow: Vec::new(),
         max_steps: 50,
@@ -147,8 +152,8 @@ fn parse_args(args: &[String]) -> Result<Options> {
             "--gpu" => o.gpu = true,
             "--yes" | "-y" => o.yes = true,
             "-v" | "--verbose" => o.verbose = true,
-            "--dir" | "-t" | "--ctx" | "--allow" | "--max-steps" | "--effort" | "--temp" | "--top-k" | "--top-p"
-            | "--seed" | "--draft" | "--draft-tokens" | "--log" | "-f" => {
+            "--dir" | "-t" | "--ctx" | "--kv" | "--allow" | "--max-steps" | "--effort" | "--temp" | "--top-k"
+            | "--top-p" | "--seed" | "--draft" | "--draft-tokens" | "--log" | "-f" => {
                 let Some(value) = args.get(i + 1) else {
                     return fail(format!("{flag} needs a value"));
                 };
@@ -158,6 +163,7 @@ fn parse_args(args: &[String]) -> Result<Options> {
                     "--dir" => o.dir = value.clone(),
                     "-t" => o.threads = n(4096)? as usize,
                     "--ctx" => o.ctx = n(1 << 24)? as usize,
+                    "--kv" => o.kv = KvChoice::parse(value).or_else(fail)?,
                     "--allow" => o.allow.push(value.clone()),
                     "--max-steps" => o.max_steps = n(1_000_000)? as usize,
                     "--effort" => o.effort = value.as_bytes().to_vec(),
@@ -1282,9 +1288,9 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
     if !o.draft.is_empty() && sampler.temperature > 0.0 {
         return fail("--draft requires greedy sampling (--temp 0)");
     }
-    check_memory(&estimate_memory(file, &config, !o.gpu, context), context, "agent").or_else(fail)?;
+    let kv = resolve_kv(file, &config, o.gpu, context, o.kv, "agent").or_else(fail)?;
     let model = Arc::new(model::load(&files, !o.gpu).or_else(fail)?);
-    let mut session = session_for(metal, o.gpu, &files, &model, o.threads, context)?;
+    let mut session = session_for(metal, o.gpu, &files, &model, o.threads, context, kv)?;
     let mut draft = None;
     if !o.draft.is_empty() {
         if o.draft == "lookup" {
@@ -1305,7 +1311,16 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
                 if config.architecture != Architecture::Qwen4 || dc.residual_dim() != config.residual_dim() {
                     return fail("the prediction head does not belong to this model");
                 }
-                let head = session_for(metal, o.gpu, &draft_files, &draft_model, o.threads, context)?;
+                // (its one layer's cache stays in halves)
+                let head = session_for(
+                    metal,
+                    o.gpu,
+                    &draft_files,
+                    &draft_model,
+                    o.threads,
+                    context,
+                    KvType::F16,
+                )?;
                 draft = Some(Draft {
                     drafter: Box::new(HeadDrafter::new(
                         &mut *session,

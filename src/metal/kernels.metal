@@ -172,6 +172,73 @@ inline bool qsa_hidden(constant AttentionParams& p, device const uchar* mask, ui
     return blocks > p.qsa_blocks && pos < blocks * p.qsa_block && mask[t * p.mask_stride + pos / p.qsa_block] == 0;
 }
 
+// ---- K/V cache rows: halves, or ggml's q8_0 (--kv q8) ------------------------
+//
+// A q8_0 block is ggml's block_q8_0: a half scale d = amax / 127, then 32
+// signed bytes round(x / d) (34 bytes). A cache row of `dim` values is dim / 32
+// blocks. The kernels that read or write the cache are templates over the row
+// element (half or KvQ8), instantiated under their own names for q8_0; the
+// half overloads below are the f16 kernels' original expressions.
+struct KvQ8 {
+    half d;
+    char qs[32];
+};
+
+// Row `row` (cache rows of `dim` values) from `base`.
+inline device half* kv_row(device half* base, ulong row, uint dim) { return base + row * dim; }
+inline device KvQ8* kv_row(device KvQ8* base, ulong row, uint dim) { return base + row * (dim / 32); }
+inline device const half* kv_row(device const half* base, ulong row, uint dim) { return base + row * dim; }
+inline device const KvQ8* kv_row(device const KvQ8* base, ulong row, uint dim) { return base + row * (dim / 32); }
+// The same with a 32-bit row index.
+inline device const half* kv_at(device const half* base, uint pos, uint dim) { return base + pos * dim; }
+inline device const KvQ8* kv_at(device const KvQ8* base, uint pos, uint dim) { return base + pos * (dim / 32); }
+
+// Values d .. d + 3 of a row (d a multiple of 4).
+inline float4 kv_get4(device const half* row, uint d) { return float4(*(device const half4*)(row + d)); }
+inline float4 kv_get4(device const KvQ8* row, uint d) {
+    device const KvQ8& b = row[d / 32];
+    device const char* q = b.qs + d % 32;  // 2-byte aligned
+    const char2 lo = *(device const char2*)q, hi = *(device const char2*)(q + 2);
+    return float4(float(lo.x), float(lo.y), float(hi.x), float(hi.y)) * float(b.d);
+}
+
+// The quantisation is ggml's quantize_q8_0 (its Metal kernel's, in safe math):
+// d = amax / 127, q = round(x * (1 / d)), d stored as half.
+inline float q8_inverse(float d) { return d != 0.0f ? precise::divide(1.0f, d) : 0.0f; }
+
+// Value i of a row, written by a whole simdgroup: lane l writes i = l + 32 k
+// for each k at once (all 32 lanes active), so a q8_0 block is one simdgroup step.
+inline void kv_put(device half* row, uint i, float x) { row[i] = half(x); }
+inline void kv_put(device KvQ8* row, uint i, float x) {
+    const float amax = simd_max(fabs(x));
+    const float d = precise::divide(amax, 127.0f);
+    const float id = q8_inverse(d);
+    device KvQ8& b = row[i / 32];
+    if (i % 32 == 0) {
+        b.d = half(d);
+    }
+    b.qs[i % 32] = char(round(x * id));
+}
+
+// Values d0 .. d0 + 3 of a row from lane d0 / 4 of a simdgroup (all 32 lanes
+// active, a 128-value row per simdgroup step): a q8_0 block is 8 lanes.
+inline void kv_put4(device half* row, uint d0, float4 x) { *(device half4*)(row + d0) = half4(x); }
+inline void kv_put4(device KvQ8* row, uint d0, float4 x) {
+    float amax = max(max(fabs(x.x), fabs(x.y)), max(fabs(x.z), fabs(x.w)));
+    amax = max(amax, simd_shuffle_xor(amax, 1));
+    amax = max(amax, simd_shuffle_xor(amax, 2));
+    amax = max(amax, simd_shuffle_xor(amax, 4));
+    const float d = precise::divide(amax, 127.0f);
+    const float id = q8_inverse(d);
+    device KvQ8& b = row[d0 / 32];
+    if (d0 % 32 == 0) {
+        b.d = half(d);
+    }
+    device char* q = b.qs + d0 % 32;  // 2-byte aligned
+    *(device char2*)q = char2(char(round(x.x * id)), char(round(x.y * id)));
+    *(device char2*)(q + 2) = char2(char(round(x.z * id)), char(round(x.w * id)));
+}
+
 // ---- embedding ---------------------------------------------------------------
 
 // One thread per (token, block of 32): dequantises the token's row.
@@ -1627,15 +1694,16 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
 // One simdgroup per (token, head). Heads 0 .. head_count-1 are query heads
 // (normalised and rotated in place); the rest are key heads (normalised,
 // rotated and written to the cache, with the matching value row copied).
-kernel void qk_norm_rope(device float* q [[buffer(0)]], device float* k_stage [[buffer(1)]],
-                         device const float* v_stage [[buffer(2)]], device const float* q_norm [[buffer(3)]],
-                         device const float* k_norm [[buffer(4)]], device half* k_cache [[buffer(5)]],
-                         device half* v_cache [[buffer(6)]], constant RopeParams& p [[buffer(7)]],
-                         device const float* q_bias [[buffer(8)]], device const float* k_bias [[buffer(9)]],
-                         device const float* v_bias [[buffer(10)]], device const float* factors [[buffer(11)]],
-                         device float* v_stage_out [[buffer(12)]], device const int* rope_pos [[buffer(13)]],
-                         uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]]) {
+template <typename KV>
+kernel void qk_norm_rope_t(device float* q [[buffer(0)]], device float* k_stage [[buffer(1)]],
+                           device const float* v_stage [[buffer(2)]], device const float* q_norm [[buffer(3)]],
+                           device const float* k_norm [[buffer(4)]], device KV* k_cache [[buffer(5)]],
+                           device KV* v_cache [[buffer(6)]], constant RopeParams& p [[buffer(7)]],
+                           device const float* q_bias [[buffer(8)]], device const float* k_bias [[buffer(9)]],
+                           device const float* v_bias [[buffer(10)]], device const float* factors [[buffer(11)]],
+                           device float* v_stage_out [[buffer(12)]], device const int* rope_pos [[buffer(13)]],
+                           uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
     const uint item = tg * 4 + sg;
     const uint heads = p.head_count + (p.has_kv ? p.kv_head_count : 0);
     if (item >= p.n * heads) {
@@ -1690,8 +1758,8 @@ kernel void qk_norm_rope(device float* q [[buffer(0)]], device float* k_stage [[
         vec[b] = x0 * s + x1 * c;
     }
     if (!is_query) {
-        device half* kc = k_cache + ((ulong)kv * p.max_context + position) * p.head_dim;
-        device half* vc = v_cache + ((ulong)kv * p.max_context + position) * p.head_dim;
+        device KV* kc = kv_row(k_cache, (ulong)kv * p.max_context + position, p.head_dim);
+        device KV* vc = kv_row(v_cache, (ulong)kv * p.max_context + position, p.head_dim);
         device const float* vs = v_stage + (t * p.kv_head_count + kv) * p.head_dim;
         float vscale = 1.0f;
         if (p.value_norm) {
@@ -1703,11 +1771,17 @@ kernel void qk_norm_rope(device float* q [[buffer(0)]], device float* k_stage [[
             vscale = rsqrt(sum / float(p.head_dim) + p.eps);
         }
         for (uint i = lane; i < p.head_dim; i += 32) {
-            kc[i] = half(vec[i]);
-            vc[i] = half(vs[i] * vscale);
+            kv_put(kc, i, vec[i]);
+            kv_put(vc, i, vs[i] * vscale);
         }
     }
 }
+
+typedef decltype(qk_norm_rope_t<half>) qk_norm_rope_f16_t;
+typedef decltype(qk_norm_rope_t<KvQ8>) qk_norm_rope_q8_t;
+template [[host_name("qk_norm_rope")]] kernel qk_norm_rope_f16_t qk_norm_rope_t<half>;
+// --kv q8: the cache rows in q8_0 (the head size a multiple of 32).
+template [[host_name("qk_norm_rope_q8")]] kernel qk_norm_rope_q8_t qk_norm_rope_t<KvQ8>;
 
 // ---- attention --------------------------------------------------------------
 
@@ -1901,11 +1975,12 @@ constant uint kSmallChunk = 128;  // positions per split (the host dispatches ce
 constant uint kD4 = kAttnDim / 128;  // float4s per lane
 constant uint kMaxGroup = 8 / kD4;   // query heads per threadgroup: 8, 4 or 2
 
-kernel void attention_small(device const float* q [[buffer(0)]], device const half* k_cache [[buffer(1)]],
-                            device const half* v_cache [[buffer(2)]], device float* partial [[buffer(3)]],
-                            constant AttentionParams& p [[buffer(4)]], device const uchar* mask [[buffer(5)]],
-                            uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+template <typename KV>
+kernel void attention_small_t(device const float* q [[buffer(0)]], device const KV* k_cache [[buffer(1)]],
+                              device const KV* v_cache [[buffer(2)]], device float* partial [[buffer(3)]],
+                              constant AttentionParams& p [[buffer(4)]], device const uchar* mask [[buffer(5)]],
+                              uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sc[8 * kSmallChunk];
     // Per-simdgroup value sums: slot g * kD4 + j holds query g's float4 j of each lane (16 KB either way).
     threadgroup float4 part[4][8][32];
@@ -1923,8 +1998,8 @@ kernel void attention_small(device const float* q [[buffer(0)]], device const ha
     const uint start = (p.window != 0 && visible > p.window) ? visible - p.window : 0;  // sliding window
     const uint pos0 = split * kSmallChunk, end = min(visible, pos0 + kSmallChunk);
     const uint first = max(pos0, start);  // first position this split scores
-    device const half* keys = k_cache + (ulong)kv * p.max_context * p.head_dim;
-    device const half* values = v_cache + (ulong)kv * p.max_context * p.head_dim;
+    device const KV* keys = kv_row(k_cache, (ulong)kv * p.max_context, p.head_dim);
+    device const KV* values = kv_row(v_cache, (ulong)kv * p.max_context, p.head_dim);
     // Lane dimensions: 4 at lane * 4, and for 256-wide heads 4 more at 128 + lane * 4.
     const uint d4 = lane * 4;
     const bool has_dim = d4 < p.head_dim;
@@ -1951,7 +2026,7 @@ kernel void attention_small(device const float* q [[buffer(0)]], device const ha
         }
         float4 k[4];
         for (uint j = 0; j < kD4; ++j) {
-            k[j] = has_dim ? float4(*(device const half4*)(keys + pos * p.head_dim + d4 + 128 * j)) : float4(0.0f);
+            k[j] = has_dim ? kv_get4(kv_at(keys, pos, p.head_dim), d4 + 128 * j) : float4(0.0f);
         }
         for (uint g = 0; g < group; ++g) {
             float dotp = 0.0f;
@@ -1999,7 +2074,7 @@ kernel void attention_small(device const float* q [[buffer(0)]], device const ha
         }
         float4 v[4];
         for (uint j = 0; j < kD4; ++j) {
-            v[j] = has_dim ? float4(*(device const half4*)(values + pos * p.head_dim + d4 + 128 * j)) : float4(0.0f);
+            v[j] = has_dim ? kv_get4(kv_at(values, pos, p.head_dim), d4 + 128 * j) : float4(0.0f);
         }
         for (uint g = 0; g < group; ++g) {
             const float w = sc[g * kSmallChunk + pos - pos0];
@@ -2030,6 +2105,34 @@ kernel void attention_small(device const float* q [[buffer(0)]], device const ha
             o[p.head_dim + 1] = stats[g][1];
         }
     }
+}
+
+typedef decltype(attention_small_t<half>) attention_small_f16_t;
+typedef decltype(attention_small_t<KvQ8>) attention_small_q8_t;
+template [[host_name("attention_small")]] kernel attention_small_f16_t attention_small_t<half>;
+template [[host_name("attention_small_q8")]] kernel attention_small_q8_t attention_small_t<KvQ8>;
+
+// --kv q8, a batch: the batched kernel reads halves, so a layer's q8_0 rows
+// (positions below p.end, every kv head) are first widened into half rows of
+// the same layout. One thread per 4 values.
+struct KvWidenParams {
+    uint kv_heads;
+    uint max_context;
+    uint head_dim;
+    uint end;
+};
+
+kernel void kv_widen_q8(device const KvQ8* k_cache [[buffer(0)]], device const KvQ8* v_cache [[buffer(1)]],
+                        device half* k_out [[buffer(2)]], device half* v_out [[buffer(3)]],
+                        constant KvWidenParams& p [[buffer(4)]], uint id [[thread_position_in_grid]]) {
+    const uint per_row = p.head_dim / 4;
+    if (id >= p.kv_heads * p.end * per_row) {
+        return;
+    }
+    const uint d = id % per_row * 4, r = id / per_row;
+    const ulong row = (ulong)(r / p.end) * p.max_context + r % p.end;
+    *(device half4*)(kv_row(k_out, row, p.head_dim) + d) = half4(kv_get4(kv_row(k_cache, row, p.head_dim), d));
+    *(device half4*)(kv_row(v_out, row, p.head_dim) + d) = half4(kv_get4(kv_row(v_cache, row, p.head_dim), d));
 }
 
 // Merges the splits' partial softmax sums: one simdgroup per (token, head).

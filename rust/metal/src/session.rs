@@ -10,7 +10,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use brisk_engine::config::{Architecture, ModelConfig};
+use brisk_engine::config::{Architecture, KvType, ModelConfig};
 use brisk_engine::engine::{AudioInput, Engine, HiddenSink, ImageInput, MAX_SCORED_TOKENS};
 use brisk_engine::model::{Floats, HcMixer, Matrix, Model};
 use brisk_engine::mrope::Positions;
@@ -295,6 +295,8 @@ struct Kernels {
     /// By head size class (a model with two head sizes, Gemma 4, gets two of each).
     attention_by_kind: [Retained<Pipeline>; 2],
     attention_small_by_kind: [Retained<Pipeline>; 2],
+    /// --kv q8: widens a layer's q8_0 rows into halves for the batched kernel.
+    kv_widen: Option<Retained<Pipeline>>,
     matmul: Retained<Pipeline>,
     matmul_tq2: Retained<Pipeline>,
     matmul_mm: Retained<Pipeline>,
@@ -422,6 +424,9 @@ struct Scratch {
     logits: Option<Retained<Buffer>>,
     k_cache: Option<Retained<Buffer>>,
     v_cache: Option<Retained<Buffer>>,
+    /// --kv q8: one layer's cache widened to halves (kv_widen), for the batched kernel.
+    k_wide: Option<Retained<Buffer>>,
+    v_wide: Option<Retained<Buffer>>,
     /// Qwen3.5/4: every slot's rotary position (t, y, x, e) once an image is in the sequence.
     rope_pos: Option<Retained<Buffer>>,
 }
@@ -699,6 +704,8 @@ pub struct Session {
     _keep_alive: Arc<dyn Any + Send + Sync>,
     max_context: usize,
     position: usize,
+    /// The K/V cache's element type (--kv).
+    kv: KvType,
 
     device: Retained<Device>,
     queue: Retained<Queue>,
@@ -782,6 +789,7 @@ impl Session {
     /// A session over `model`, whose matrices and vectors point into `files`
     /// (the mappings the model was parsed from: every shard of a split model, in
     /// order) or into the model's own buffers. A context of 0 is the model's.
+    /// The K/V cache holds `kv` (q8_0 for the models `ModelConfig::kv_q8_supported` takes).
     ///
     /// # Safety
     /// `files` must stay mapped, unchanged, while `keep_alive` lives.
@@ -790,8 +798,14 @@ impl Session {
         files: &[&[u8]],
         keep_alive: Arc<dyn Any + Send + Sync>,
         max_context: usize,
+        kv: KvType,
     ) -> Result<Session> {
         let c = &model.config;
+        if kv == KvType::Q8 && !c.kv_q8_supported() {
+            return Err(fail(
+                "--kv q8 is supported for Qwen4 (qwen4exp) and Inkling 2 (inkling2_loop) only",
+            ));
+        }
         let context = c.context_length as usize;
         let mut max_context = if max_context == 0 {
             context
@@ -818,7 +832,7 @@ impl Session {
         } else {
             Span { ptr: 0, len: 0 }
         };
-        let (library, k) = compile(&device, c)?;
+        let (library, k) = compile(&device, c, kv)?;
         let mut session = Session {
             files: files
                 .iter()
@@ -830,6 +844,7 @@ impl Session {
             _keep_alive: keep_alive,
             max_context,
             position: 0,
+            kv,
             device,
             queue,
             library,
@@ -1601,10 +1616,13 @@ impl Session {
         s.logits = self.make(MAX_SCORED_TOKENS * c.vocab_size as usize * 4)?;
         // One K/V region per layer that has its own cache, sized by that layer's head size.
         let mut cache = 0;
+        let mut widest = 0; // the largest layer's cache in halves (--kv q8: the widened copy)
         for l in 0..self.layers.len() {
             if self.layers[l].own_kv {
                 self.layers[l].cache_offset = cache;
-                cache += c.kv_head_count_of(l) as usize * max_context * c.head_dim_of(l) as usize * 2; // halves
+                let rows = c.kv_head_count_of(l) as usize * max_context;
+                cache += rows * self.kv.row_bytes(c.head_dim_of(l) as usize);
+                widest = widest.max(rows * c.head_dim_of(l) as usize * 2);
             }
         }
         for l in 0..self.layers.len() {
@@ -1614,6 +1632,15 @@ impl Session {
         }
         s.k_cache = self.make(cache)?;
         s.v_cache = self.make(cache)?;
+        if self.kv == KvType::Q8 {
+            s.k_wide = self.make(widest)?;
+            s.v_wide = self.make(widest)?;
+            // SAFETY: the buffers' own contents, at least `widest` bytes (finite rows, as below).
+            unsafe {
+                std::ptr::write_bytes(contents::<u8>(&s.k_wide), 0, widest);
+                std::ptr::write_bytes(contents::<u8>(&s.v_wide), 0, widest);
+            }
+        }
         // The attention kernel multiplies whole 8-position blocks, so cache rows past
         // the sequence are read (with zero weights): they must hold finite values.
         // SAFETY: the buffers' own contents, at least `cache` bytes.
@@ -2473,6 +2500,28 @@ impl Session {
             p.groups(n * kv_head_count * head_blocks * splits as usize, 128);
             p.checkpoint("attention_small");
         } else {
+            // --kv q8: the batched kernel reads halves, so the layer's rows up to the
+            // batch's end (in blocks of 8, as the kernel reads them) are widened first.
+            let (k_rows, v_rows, rows_at) = match &self.k.kv_widen {
+                Some(widen) => {
+                    let wp = KvWidenParams {
+                        kv_heads: kv_head_count as u32,
+                        max_context: self.max_context as u32,
+                        head_dim: head_dim as u32,
+                        end: (visible.div_ceil(8) * 8).min(self.max_context) as u32,
+                    };
+                    p.pipeline(widen);
+                    p.set_at(s.k_cache.as_deref(), cache_layer, 0);
+                    p.set_at(s.v_cache.as_deref(), cache_layer, 1);
+                    p.set_b(s.k_wide.as_deref(), 2);
+                    p.set_b(s.v_wide.as_deref(), 3);
+                    p.bytes(&wp, 4);
+                    p.groups((kv_head_count * wp.end as usize * head_dim / 4).div_ceil(256), 256);
+                    p.checkpoint("kv_widen");
+                    (s.k_wide.as_deref(), s.v_wide.as_deref(), 0)
+                }
+                None => (s.k_cache.as_deref(), s.v_cache.as_deref(), cache_layer),
+            };
             // Token chunks of at most ATTENTION_GROUPS threadgroups, each reusing the scores buffer.
             let per_block = kv_head_count * head_blocks;
             let chunk_tokens = 1.max(ATTENTION_GROUPS / per_block) * block_tokens_l;
@@ -2484,8 +2533,8 @@ impl Session {
                 cp.position0 = (self.position + t0) as u32;
                 p.pipeline(&self.k.attention_by_kind[kind]);
                 p.set_at(s.q.as_deref(), t0 * qdim * 4, 0);
-                p.set_at(s.k_cache.as_deref(), cache_layer, 1);
-                p.set_at(s.v_cache.as_deref(), cache_layer, 2);
+                p.set_at(k_rows, rows_at, 1);
+                p.set_at(v_rows, rows_at, 2);
                 p.set_at(s.attended.as_deref(), t0 * qdim * 4, 3);
                 p.set_b(s.scores.as_deref(), 4);
                 p.bytes(&cp, 5);
@@ -3675,7 +3724,7 @@ impl Session {
 }
 
 /// Compiles the shaders and builds the session's pipelines.
-fn compile(device: &Device, mc: &ModelConfig) -> Result<(Retained<Library>, Kernels)> {
+fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Library>, Kernels)> {
     let options = MTLCompileOptions::new();
     // Inkling's kernels are compiled for its sessions only (the others' library is kernels.metal alone).
     let inkling = mc.architecture == Architecture::Inkling2;
@@ -3729,7 +3778,9 @@ fn compile(device: &Device, mc: &ModelConfig) -> Result<(Retained<Library>, Kern
     let matmul_mm_q80 = tile(6)?;
     let embed_q50 = special("embed_k", 3, 5)?;
     let embed_q80 = special("embed_k", 3, 6)?;
-    let rope = pipeline("qk_norm_rope")?;
+    // --kv q8: the cache's writer and the small attention kernel in their q8_0 forms.
+    let q8 = kv == KvType::Q8;
+    let rope = pipeline(if q8 { "qk_norm_rope_q8" } else { "qk_norm_rope" })?;
     // The attention kernels are specialised per head size; a model with two
     // head sizes (Gemma 4) gets two of each.
     let dim_class = |d: u32| -> u32 {
@@ -3752,7 +3803,8 @@ fn compile(device: &Device, mc: &ModelConfig) -> Result<(Retained<Library>, Kern
             mc.head_dim
         };
         attention.push(special("attention", 5, dim_class(d))?);
-        attention_small.push(special("attention_small", 5, dim_class(d))?);
+        let small = if q8 { "attention_small_q8" } else { "attention_small" };
+        attention_small.push(special(small, 5, dim_class(d))?);
     }
     let pair = |mut v: Vec<Retained<Pipeline>>| -> [Retained<Pipeline>; 2] {
         let second = v.pop().unwrap();
@@ -3796,7 +3848,7 @@ fn compile(device: &Device, mc: &ModelConfig) -> Result<(Retained<Library>, Kern
         None
     };
     let ink = if inkling {
-        Some(inkling::InkKernels::new(&pipeline, &tile)?)
+        Some(inkling::InkKernels::new(&pipeline, &tile, q8)?)
     } else {
         None
     };
@@ -3825,6 +3877,7 @@ fn compile(device: &Device, mc: &ModelConfig) -> Result<(Retained<Library>, Kern
         sigmoid_mul,
         attention_by_kind: pair(attention),
         attention_small_by_kind: pair(attention_small),
+        kv_widen: if q8 { Some(pipeline("kv_widen_q8")?) } else { None },
         matmul,
         matmul_tq2,
         matmul_mm,

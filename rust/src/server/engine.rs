@@ -8,9 +8,10 @@ use brisk_engine::audio::AudioEncoder;
 use brisk_engine::session::Session;
 use brisk_engine::vision::{Embeddings, ImageEncoder};
 
-use crate::memory::{check_memory, estimate_memory};
+use crate::memory::{KvChoice, resolve_kv};
 use crate::metal::MetalBackend;
 use crate::model;
+use crate::model_config::KvType;
 use crate::model_config::ModelConfig;
 use crate::model_files::ModelFiles;
 use crate::multimodal;
@@ -72,7 +73,7 @@ impl Engine {
     }
 
     /// Checks the memory, loads the weights and starts the session; returns the context it holds.
-    pub fn load(&mut self, threads: usize, gpu: bool, max_context: usize) -> Result<usize, Fail> {
+    pub fn load(&mut self, threads: usize, gpu: bool, max_context: usize, kv: KvChoice) -> Result<usize, Fail> {
         // The context a session holds: the request's, or the model's capped at 8192.
         let context_for = |c: &ModelConfig| {
             if max_context != 0 {
@@ -82,20 +83,21 @@ impl Engine {
             }
         };
         let file = self.files.gguf();
-        {
-            // Refuses before the weights load when the model would not fit.
+        // Refuses before the weights load when the model would not fit.
+        let kv = {
             let c = model::parse_config(file).map_err(fail)?;
             let n = context_for(&c);
-            check_memory(&estimate_memory(file, &c, !gpu, n), n, "serve").map_err(fail)?;
-        }
+            resolve_kv(file, &c, gpu, n, kv, "serve").map_err(fail)?
+        };
         let model = Arc::new(model::load(&self.files, !gpu).map_err(fail)?);
         let n = context_for(&model.config);
         let session: Backend = if gpu {
             match self.metal {
-                Some(backend) => (backend.session)(&model, &self.files, n).map_err(|e| fail(e.0))?,
+                Some(backend) => (backend.session)(&model, &self.files, n, kv).map_err(|e| fail(e.0))?,
                 None => return Err(fail("this build has no GPU backend")),
             }
         } else {
+            debug_assert_eq!(kv, KvType::F16); // resolve_kv refuses q8 on the CPU
             Box::new(Session::new(model, threads, n).map_err(|e| fail(e.0))?)
         };
         self.session = Some(session);

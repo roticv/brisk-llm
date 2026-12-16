@@ -20,10 +20,10 @@ use libc::{c_char, c_double, c_int, c_uint};
 use crate::chat::{self, ChatFile, Message};
 use crate::cio::{self, flush_out, stderr, write_out};
 use crate::gguf::{Array, Type, Value, tensor_type_name, type_name};
-use crate::memory::{available_memory, check_memory, estimate_memory};
+use crate::memory::{KvChoice, auto_kv, check_memory, estimate_memory, estimate_memory_kv, gb, resolve_kv};
 use crate::metal::MetalBackend;
 use crate::model;
-use crate::model_config::Architecture;
+use crate::model_config::{Architecture, KvType};
 use crate::model_files::{MappedFile, ModelFiles, clear_errno};
 use crate::tokenizer::{Token, Tokenizer};
 use crate::{audio, catalog, image, multimodal, projector, server};
@@ -64,7 +64,7 @@ const USAGE: &str =
        brisk encode <mmproj.gguf> <image> [-t <threads>] [--gpu] [--rgb <file>] [--pixels <file>] [--embeddings <file>]
                   an image through a vision projector (diagnostics: the decoded, preprocessed and encoded image);
                   an audio clip: [--pcm <file>] [--features <file>] [--embeddings <file>]
-       brisk serve <model.gguf> [--host <addr>] [--port <n>] [-t <threads>] [--gpu] [--ctx <tokens>]
+       brisk serve <model.gguf> [--host <addr>] [--port <n>] [-t <threads>] [--gpu] [--ctx <tokens>] [--kv <auto|f16|q8>]
                   [--name <id>] [-v] [--no-prefetch] [--mlock] [--queue <n>] [--mmproj <mmproj.gguf>]
                   OpenAI-compatible API (/v1/chat/completions, /v1/models); the weights are paged in at start
        brisk template <model.gguf> (<role> <content>)...   the rendered chat prompt
@@ -76,6 +76,8 @@ generate options:
   -n <count>            most tokens to generate (default 128)
   -t <threads>          CPU threads to use (default: all cores)
   --gpu                 run on the Metal GPU (Apple silicon; Q4_0 models)
+  --kv <auto|f16|q8>    the GPU's K/V cache: f16, or llama.cpp's q8_0 (half the memory; Qwen4 and
+                        Inkling 2); auto (default) takes q8 only when f16 would not fit in memory
   --warmup              evaluate the prompt once untimed first (benchmarking)
   --chat                treat the prompt as a user message
   --no-think            with --chat, answer without a reasoning block
@@ -479,6 +481,8 @@ fn cmd_tokenize(model_path: &str, parse_special: bool, batch_path: &str, text: &
 
 struct GenerateOptions {
     model_path: String,
+    /// --kv: the GPU's K/V cache type.
+    kv: KvChoice,
     prompt: Vec<u8>,
     max_tokens: usize,
     /// Wrap the prompt as a single user turn.
@@ -522,13 +526,17 @@ pub(crate) fn session_for(
     model: &Arc<brisk_engine::model::Model>,
     threads: usize,
     max_context: usize,
+    kv: KvType,
 ) -> Result<Backend> {
     if gpu {
         let Some(backend) = metal else {
             return fail("this build has no GPU backend");
         };
         files.prefetch(false); // the GPU pins the weights: read them in at the disk's speed first
-        return (backend.session)(model, files, max_context).or_fail();
+        return (backend.session)(model, files, max_context, kv).or_fail();
+    }
+    if kv != KvType::F16 {
+        return fail("--kv q8 needs --gpu (the CPU's cache is halves)");
     }
     Ok(Box::new(
         Session::new(Arc::clone(model), threads, max_context).or_fail()?,
@@ -712,12 +720,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
 
     // Room for the prompt, the answer, and a round of speculative guesses.
     let max_context = prompt_len + o.max_tokens + if o.draft_tokens != 0 { o.draft_tokens } else { 5 } + 1;
-    check_memory(
-        &estimate_memory(file, &config, !o.gpu, max_context),
-        max_context,
-        "generate",
-    )
-    .or_fail()?;
+    let kv = resolve_kv(file, &config, o.gpu, max_context, o.kv, "generate").or_fail()?;
     let model = Arc::new(model::load(&files, !o.gpu).or_fail()?);
     let load_seconds = seconds_since(load_start);
     let mut media = Vec::with_capacity(decoded.len());
@@ -782,7 +785,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
             }
         }
     }
-    let mut session = session_for(metal, o.gpu, &files, &model, o.threads, max_context)?;
+    let mut session = session_for(metal, o.gpu, &files, &model, o.threads, max_context, kv)?;
 
     // The drafter is made before the prompt is evaluated: a prediction head follows every batch.
     let mut drafter: Option<Box<dyn Drafter>> = None;
@@ -807,7 +810,16 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
                 if config.architecture != Architecture::Qwen4 || dc.residual_dim() != config.residual_dim() {
                     return fail("the prediction head does not belong to this model");
                 }
-                let head = session_for(metal, o.gpu, &draft_files, &draft_model, o.threads, max_context)?;
+                // (its one layer's cache stays in halves)
+                let head = session_for(
+                    metal,
+                    o.gpu,
+                    &draft_files,
+                    &draft_model,
+                    o.threads,
+                    max_context,
+                    KvType::F16,
+                )?;
                 drafter = Some(Box::new(HeadDrafter::new(
                     &mut *session,
                     head,
@@ -1014,7 +1026,7 @@ fn cmd_perplexity(
     )
     .or_fail()?;
     let model = Arc::new(model::load(&files, !gpu).or_fail()?);
-    let mut session = session_for(metal, gpu, &files, &model, threads, tokens.len())?;
+    let mut session = session_for(metal, gpu, &files, &model, threads, tokens.len(), KvType::F16)?;
     let start = Instant::now();
     let log_likelihood = session.log_likelihood(&tokens).or_fail()?;
     let scored = (tokens.len() - 1) as f64;
@@ -1204,17 +1216,39 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
                 (config.context_length as usize).min(8192)
             };
             let cpu = c_text(&estimate_memory(file, &config, true, context).describe());
-            let gpu = c_text(&estimate_memory(file, &config, false, context).describe());
+            let gpu_f16 = estimate_memory(file, &config, false, context);
+            let gpu = c_text(&gpu_f16.describe());
+            let mem = crate::memory::memory();
             // SAFETY: printf with matching arguments.
             unsafe {
                 libc::printf(
-                    c"context %zu tokens\nCPU: %s\nGPU: %s\navailable now: %.2f GB\n".as_ptr(),
+                    c"context %zu tokens\nCPU: %s\nGPU: %s\n".as_ptr(),
                     context,
                     cpu.as_ptr(),
                     gpu.as_ptr(),
-                    available_memory() as f64 / (1024.0 * 1024.0 * 1024.0),
                 );
             }
+            if config.kv_q8_supported() {
+                // The GPU with the cache in q8_0 (--kv q8), and what --kv auto would take.
+                let gpu_q8 = estimate_memory_kv(file, &config, false, context, KvType::Q8);
+                let auto = auto_kv(gpu_f16.total(), gpu_q8.total(), mem);
+                write_out(
+                    format!(
+                        "GPU, --kv q8: {}\n--kv auto (the default) on the GPU now: {}\n",
+                        gpu_q8.describe(),
+                        if auto == KvType::Q8 { "q8" } else { "f16" }
+                    )
+                    .as_bytes(),
+                );
+            }
+            write_out(
+                format!(
+                    "available now: {} free, at most {} with other programs' memory compressed or swapped out\n",
+                    gb(mem.available),
+                    gb(mem.limit)
+                )
+                .as_bytes(),
+            );
             return Ok(0);
         }
         if args.len() != if list_tensors { 3 } else { 2 } {
@@ -1315,6 +1349,7 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             threads: hardware_concurrency(),
             gpu: false,
             max_context: 0,
+            kv: KvChoice::Auto,
             name: Vec::new(),
             verbose: false,
             prefetch: true,
@@ -1338,6 +1373,7 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
                 "-t" => o.threads = stoul(&value()?)?,
                 "--gpu" => o.gpu = true,
                 "--ctx" => o.max_context = stoul(&value()?)?,
+                "--kv" => o.kv = KvChoice::parse(&value()?).or_else(fail)?,
                 "--name" => o.name = value()?.into_bytes(),
                 "-v" | "--verbose" => o.verbose = true,
                 "--no-prefetch" => o.prefetch = false,
@@ -1452,6 +1488,7 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
         }
         let mut o = GenerateOptions {
             model_path: args[1].clone(),
+            kv: KvChoice::Auto,
             prompt: Vec::new(),
             max_tokens: 128,
             chat: false,
@@ -1484,7 +1521,7 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
                 "--warmup" => o.warmup = true,
                 _ if !has_value => return usage(),
                 "-p" | "-f" | "-n" | "-t" | "--temp" | "--top-k" | "--top-p" | "--seed" | "--dump-logits"
-                | "--draft" | "--draft-tokens" | "--mmproj" | "--image" | "--audio" => {
+                | "--draft" | "--draft-tokens" | "--mmproj" | "--image" | "--audio" | "--kv" => {
                     i += 1;
                     let value = args[i].as_str();
                     match flag {
@@ -1504,6 +1541,7 @@ fn run(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
                         "--seed" => o.sampler.seed = parse_unsigned(flag, value, u64::MAX)?,
                         "--dump-logits" => o.logits_path = value.to_string(),
                         "--draft" => o.draft = value.to_string(),
+                        "--kv" => o.kv = KvChoice::parse(value).or_else(fail)?,
                         "--mmproj" => o.mmproj = value.to_string(),
                         "--image" => o.media.push((multimodal::Kind::Image, value.to_string())),
                         "--audio" => o.media.push((multimodal::Kind::Audio, value.to_string())),

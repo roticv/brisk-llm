@@ -6,7 +6,8 @@
 //!
 //! State on the GPU: per cache slot (48: the physical layers, then the core
 //! layers of the later loop passes) the keys and values (a ring of window +
-//! MAX_BATCH positions on the sliding layers, the context on the full ones)
+//! MAX_BATCH positions on the sliding layers, the context on the full ones;
+//! rows of halves, or of q8_0 blocks with --kv q8)
 //! and the convolution history (the inputs of the last conv_taps - 1 +
 //! SNAPSHOT_STEPS positions, by position, so a rollback of up to that many
 //! tokens needs no copy, as on the CPU). The depth attention's normalised
@@ -81,6 +82,9 @@ pub(super) struct InkKernels {
     pub(super) conv: Retained<Pipeline>,
     pub(super) qkv: Retained<Pipeline>,
     pub(super) attention: Retained<Pipeline>,
+    /// --kv q8: the attention reading q8_0 rows (a few tokens; a batch's take
+    /// the half kernel over the slot widened by kv_widen_q8).
+    pub(super) attention_q8: Option<Retained<Pipeline>>,
     pub(super) attn_combine: Retained<Pipeline>,
     pub(super) route: Retained<Pipeline>,
     pub(super) situ: Retained<Pipeline>,
@@ -100,6 +104,7 @@ impl InkKernels {
     pub(super) fn new(
         pipeline: &dyn Fn(&str) -> Result<Retained<Pipeline>>,
         tile: &dyn Fn(u32) -> Result<Retained<Pipeline>>,
+        q8: bool,
     ) -> Result<InkKernels> {
         Ok(InkKernels {
             norm: pipeline("ink_norm")?,
@@ -107,8 +112,10 @@ impl InkKernels {
             mix: pipeline("ink_mix")?,
             control: pipeline("ink_control")?,
             conv: pipeline("ink_conv")?,
-            qkv: pipeline("ink_qkv")?,
+            // --kv q8: the cache's writer and reader in their q8_0 forms
+            qkv: pipeline(if q8 { "ink_qkv_q8" } else { "ink_qkv" })?,
             attention: pipeline("ink_attention")?,
+            attention_q8: if q8 { Some(pipeline("ink_attention_q8")?) } else { None },
             attn_combine: pipeline("ink_attn_combine")?,
             route: pipeline("ink_route")?,
             situ: pipeline("ink_situ")?,
@@ -186,6 +193,9 @@ pub(super) struct Ink {
     moe_out: B,
     k_cache: B,
     v_cache: B,
+    /// --kv q8: the largest slot's keys and values widened to halves, for a batch's attention.
+    k_wide: B,
+    v_wide: B,
     history: B,
 }
 
@@ -412,7 +422,7 @@ impl Session {
             };
             ink.slot_rows.push(rows);
             ink.slot_offset.push(cache);
-            cache += kv_heads * rows * hd * 2;
+            cache += kv_heads * rows * self.kv.row_bytes(hd);
         }
         let zeroed = |s: &Session, bytes: usize| -> Result<B> {
             let buffer = s.make(bytes)?;
@@ -422,6 +432,11 @@ impl Session {
         };
         ink.k_cache = zeroed(self, cache)?;
         ink.v_cache = zeroed(self, cache)?;
+        if self.kv == KvType::Q8 {
+            let widest = kv_heads * ink.slot_rows.iter().max().copied().unwrap_or(0) * hd * 2;
+            ink.k_wide = zeroed(self, widest)?;
+            ink.v_wide = zeroed(self, widest)?;
+        }
         ink.history = zeroed(self, slots * ink.hist * ink.channels * f)?;
         let rows = |w: usize| b * w * f;
         ink.states = self.make(STATE_SLOTS * rows(embd))?;
@@ -1047,10 +1062,33 @@ impl Session {
         } else {
             b(&ink.attended)
         };
-        p.pipeline(&ik.attention);
+        // --kv q8: a few tokens read the q8_0 rows; a batch widens the slot's rows to
+        // halves first (its kernel is bound by arithmetic, not the cache's bytes).
+        let (pipeline, k_rows, v_rows, rows_at) = match (&ik.attention_q8, &self.k.kv_widen) {
+            (Some(q8), _) if n <= SMALL_BATCH => (q8, b(&ink.k_cache), b(&ink.v_cache), off),
+            (Some(_), Some(widen)) => {
+                let wp = KvWidenParams {
+                    kv_heads: kv_heads as u32,
+                    max_context: rows as u32,
+                    head_dim: hd as u32,
+                    end: rows.min(self.position + n) as u32,
+                };
+                p.pipeline(widen);
+                p.set_at(b(&ink.k_cache), off, 0);
+                p.set_at(b(&ink.v_cache), off, 1);
+                p.set_b(b(&ink.k_wide), 2);
+                p.set_b(b(&ink.v_wide), 3);
+                p.bytes(&wp, 4);
+                p.groups((kv_heads * wp.end as usize * hd / 4).div_ceil(256), 256);
+                p.checkpoint("kv_widen");
+                (&ik.attention, b(&ink.k_wide), b(&ink.v_wide), 0)
+            }
+            _ => (&ik.attention, b(&ink.k_cache), b(&ink.v_cache), off),
+        };
+        p.pipeline(pipeline);
         p.set_b(b(&ink.q), 0);
-        p.set_at(b(&ink.k_cache), off, 1);
-        p.set_at(b(&ink.v_cache), off, 2);
+        p.set_at(k_rows, rows_at, 1);
+        p.set_at(v_rows, rows_at, 2);
         p.set_b(b(&ink.rel), 3);
         p.set_b(b(&ink.sink), 4);
         p.set(&g.rel_bias, 5);

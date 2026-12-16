@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use brisk_engine::Result;
 use brisk_engine::audio::{AudioEncoder, AudioModel};
+use brisk_engine::config::KvType;
 use brisk_engine::engine::Engine;
 use brisk_engine::model::Model;
 use brisk_engine::vision::{ImageEncoder, VisionModel};
@@ -14,8 +15,8 @@ use brisk_engine::vision::{ImageEncoder, VisionModel};
 use crate::model_files::ModelFiles;
 
 /// Starts a GPU session for `model`, loaded (without repacking) from `files`,
-/// holding `max_context` tokens (0: the model's context).
-pub type SessionFn = fn(&Arc<Model>, &Arc<ModelFiles>, usize) -> Result<Box<dyn Engine + Send>>;
+/// holding `max_context` tokens (0: the model's context) with its K/V cache in `KvType`.
+pub type SessionFn = fn(&Arc<Model>, &Arc<ModelFiles>, usize, KvType) -> Result<Box<dyn Engine + Send>>;
 
 /// Starts a GPU vision encoder for a projector's model.
 pub type EncoderFn = fn(&Arc<VisionModel>) -> Result<Box<dyn ImageEncoder + Send>>;

@@ -28,6 +28,34 @@ pub enum Architecture {
     Inkling2 = 11,
 }
 
+/// The element type of the GPU's key/value cache (`--kv`): halves, or ggml's
+/// q8_0 (blocks of 32 values: a half scale, then 32 signed bytes; 34 bytes),
+/// which only the Metal backend's Qwen4 and Inkling 2 sessions take
+/// (`ModelConfig::kv_q8_supported`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvType {
+    #[default]
+    F16,
+    Q8,
+}
+
+impl KvType {
+    /// Bytes of a cache row of `dim` values (dim a multiple of 32 for q8_0).
+    pub fn row_bytes(self, dim: usize) -> usize {
+        match self {
+            KvType::F16 => dim * 2,
+            KvType::Q8 => dim / 32 * 34,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            KvType::F16 => "f16",
+            KvType::Q8 => "q8_0",
+        }
+    }
+}
+
 /// Inkling 2's own hyperparameters (`inkling` in `ModelConfig`; see the
 /// engine's `inkling2` module for what each does). The physical layers are
 /// `layer_count`; the loop core [loop_start, loop_end) runs `loop_count`
@@ -286,6 +314,14 @@ impl ModelConfig {
 
     pub fn residual_dim(&self) -> u64 {
         u64::from(self.embedding_dim) * u64::from(if self.hc_count == 0 { 1 } else { self.hc_count })
+    }
+
+    /// Whether the GPU session can hold this model's key/value cache in q8_0
+    /// (`KvType::Q8`): Qwen4 and Inkling 2, with head sizes in multiples of 32.
+    pub fn kv_q8_supported(&self) -> bool {
+        matches!(self.architecture, Architecture::Qwen4 | Architecture::Inkling2)
+            && self.head_dim % 32 == 0
+            && (self.head_dim_local == 0 || self.head_dim_local % 32 == 0)
     }
 
     pub fn has_ngram(&self) -> bool {

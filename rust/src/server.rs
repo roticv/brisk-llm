@@ -56,6 +56,8 @@ pub struct Options {
     pub gpu: bool,
     /// Tokens the session holds (0: the model's limit, capped at 8192).
     pub max_context: usize,
+    /// --kv: the GPU's K/V cache type.
+    pub kv: crate::memory::KvChoice,
     /// The model name /v1/models reports (empty: the file's basename).
     pub name: Vec<u8>,
     /// Log each request's tokens and timings to stderr.
@@ -131,7 +133,7 @@ pub fn serve(options: Options, metal: Option<MetalBackend>) -> Result<(), Fail> 
         }
         Some(Arc::new(p))
     };
-    let context = engine.load(options.threads, options.gpu, options.max_context)?;
+    let context = engine.load(options.threads, options.gpu, options.max_context, options.kv)?;
     engine.projector = projector.clone();
     let name = if options.name.is_empty() {
         basename_of(&options.model_path)

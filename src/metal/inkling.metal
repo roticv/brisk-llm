@@ -239,11 +239,12 @@ inline float clip_scale(float sumsq, float t) { return 1.0f / max(sqrt(sumsq), t
 // One simdgroup per (unit, token): units 0 .. heads-1 clip query head h (after
 // its channel scales) and its bias features; then a key head each (clipped,
 // into the cache) and a value head each (RMS-normalised, into the cache).
-kernel void ink_qkv(device float* q [[buffer(0)]], device float* r [[buffer(1)]], device const float* k [[buffer(2)]],
-                    device const float* v [[buffer(3)]], device const float* q_clip [[buffer(4)]],
-                    device const float* rel_clip [[buffer(5)]], device half* k_cache [[buffer(6)]],
-                    device half* v_cache [[buffer(7)]], constant InkQkvParams& p [[buffer(8)]],
-                    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+template <typename KV>
+kernel void ink_qkv_t(device float* q [[buffer(0)]], device float* r [[buffer(1)]], device const float* k [[buffer(2)]],
+                      device const float* v [[buffer(3)]], device const float* q_clip [[buffer(4)]],
+                      device const float* rel_clip [[buffer(5)]], device KV* k_cache [[buffer(6)]],
+                      device KV* v_cache [[buffer(7)]], constant InkQkvParams& p [[buffer(8)]],
+                      uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint unit = tg.x, t = tg.y;
     const uint pos = p.position + t;
     const uint d0 = lane * 4;
@@ -281,14 +282,19 @@ kernel void ink_qkv(device float* q [[buffer(0)]], device float* r [[buffer(1)]]
         float4 kv = *(device const float4*)(k + ((ulong)t * p.kv_heads + g) * p.dim + d0);
         const float ks = clip_scale(simd_sum(dot(kv, kv)), p.qk_clip);
         kv = kv * ks * p.qk_clip;
-        *(device half4*)(k_cache + ((ulong)g * p.rows + row) * p.dim + d0) = half4(kv);
+        kv_put4(kv_row(k_cache, (ulong)g * p.rows + row, p.dim), d0, kv);
         return;
     }
     const uint g = unit - p.heads - p.kv_heads;
     float4 vv = *(device const float4*)(v + ((ulong)t * p.kv_heads + g) * p.dim + d0);
     const float vs = rsqrt(simd_sum(dot(vv, vv)) / float(p.dim) + p.eps);
-    *(device half4*)(v_cache + ((ulong)g * p.rows + row) * p.dim + d0) = half4(vv * vs);
+    kv_put4(kv_row(v_cache, (ulong)g * p.rows + row, p.dim), d0, vv * vs);
 }
+
+typedef decltype(ink_qkv_t<half>) ink_qkv_f16_t;
+typedef decltype(ink_qkv_t<KvQ8>) ink_qkv_q8_t;
+template [[host_name("ink_qkv")]] kernel ink_qkv_f16_t ink_qkv_t<half>;
+template [[host_name("ink_qkv_q8")]] kernel ink_qkv_q8_t ink_qkv_t<KvQ8>;
 
 // ---- attention ---------------------------------------------------------------
 
@@ -310,20 +316,77 @@ struct InkAttnParams {
 
 constant uint kInkGroup = 4;  // query heads per kv head, at most
 
+// The scores' dot products q . k of one 128-value key row with the group's
+// query heads (staged in threadgroup memory as float4s).
+inline void ink_key_dots(device const half* kr, threadgroup float4 (&qs)[kInkGroup][32], uint group,
+                         thread float (&d)[kInkGroup]) {
+    for (uint h = 0; h < kInkGroup; ++h) {
+        d[h] = 0.0f;
+    }
+    for (uint i = 0; i < 32; ++i) {
+        const float4 kv = kv_get4(kr, 4 * i);
+        for (uint h = 0; h < kInkGroup; ++h) {
+            if (h < group) {
+                d[h] += dot(kv, qs[h][i]);
+            }
+        }
+    }
+}
+
+// q8_0: the row's 4 blocks (136 bytes, 8-byte aligned) read as 17 uint2s; a
+// block's bytes start at 34 b, so the odd blocks' values are word-aligned and
+// the even blocks' straddle words (rejoined by shifts). Each block's sums are
+// scaled once.
+inline void ink_key_dots(device const KvQ8* kr, threadgroup float4 (&qs)[kInkGroup][32], uint group,
+                         thread float (&d)[kInkGroup]) {
+    uint w[34];
+    device const uint2* r2 = (device const uint2*)kr;
+    for (uint i = 0; i < 17; ++i) {
+        const uint2 x = r2[i];
+        w[2 * i] = x.x;
+        w[2 * i + 1] = x.y;
+    }
+    for (uint h = 0; h < kInkGroup; ++h) {
+        d[h] = 0.0f;
+    }
+    for (uint b = 0; b < 4; ++b) {
+        const uint first = (34 * b) / 4;  // the word holding the scale
+        const bool odd = b % 2 == 1;
+        const float scale = float(as_type<half2>(w[first])[odd ? 1 : 0]);
+        float bd[kInkGroup];
+        for (uint h = 0; h < kInkGroup; ++h) {
+            bd[h] = 0.0f;
+        }
+        for (uint i = 0; i < 8; ++i) {
+            const uint word = odd ? w[first + 1 + i] : (w[first + i] >> 16) | (w[first + i + 1] << 16);
+            const float4 kv = float4(as_type<char4>(word));
+            for (uint h = 0; h < kInkGroup; ++h) {
+                if (h < group) {
+                    bd[h] += dot(kv, qs[h][8 * b + i]);
+                }
+            }
+        }
+        for (uint h = 0; h < kInkGroup; ++h) {
+            d[h] = fma(bd[h], scale, d[h]);
+        }
+    }
+}
+
 // Threadgroup (split, kv head g, token t), 4 simdgroups taking 32 positions at
 // a time, a lane per position: scores q . k * scale + bias(d) - sink with
 // bias(d) = table[d] . r for distance d < extent, an online softmax that
 // starts from the zero sink logit (m = 0, l = 1 in split 0), and the weighted
 // values (a lane per 4 dimensions). The simdgroups merge in threadgroup
 // memory; with one split the output is normalised and gated (x sigmoid(gate)).
-kernel void ink_attention(device const float* q [[buffer(0)]], device const half* k_cache [[buffer(1)]],
-                          device const half* v_cache [[buffer(2)]], device const float* r [[buffer(3)]],
-                          device const float* sinks [[buffer(4)]], device const float* table [[buffer(5)]],
-                          device const float* gate [[buffer(6)]], device float* out [[buffer(7)]],
-                          device half* out_h [[buffer(8)]], device float* partial [[buffer(9)]],
-                          constant InkAttnParams& p [[buffer(10)]], uint3 tg [[threadgroup_position_in_grid]],
-                          uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
-                          uint sg [[simdgroup_index_in_threadgroup]]) {
+template <typename KV>
+kernel void ink_attention_t(device const float* q [[buffer(0)]], device const KV* k_cache [[buffer(1)]],
+                            device const KV* v_cache [[buffer(2)]], device const float* r [[buffer(3)]],
+                            device const float* sinks [[buffer(4)]], device const float* table [[buffer(5)]],
+                            device const float* gate [[buffer(6)]], device float* out [[buffer(7)]],
+                            device half* out_h [[buffer(8)]], device float* partial [[buffer(9)]],
+                            constant InkAttnParams& p [[buffer(10)]], uint3 tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float4 qs[kInkGroup][32];
     threadgroup float rs[kInkGroup][32];
     threadgroup float ms[4][kInkGroup], ls[4][kInkGroup];
@@ -350,24 +413,14 @@ kernel void ink_attention(device const float* q [[buffer(0)]], device const half
         l[h] = (split == 0 && sg == 0) ? 1.0f : 0.0f;  // ... and once in the sum
         acc[h] = 0.0f;
     }
-    device const half* kbase = k_cache + (ulong)g * p.rows * p.dim;
-    device const half* vbase = v_cache + (ulong)g * p.rows * p.dim;
+    device const KV* kbase = kv_row(k_cache, (ulong)g * p.rows, p.dim);
+    device const KV* vbase = kv_row(v_cache, (ulong)g * p.rows, p.dim);
     for (uint j0 = lo + sg * 32; j0 < hi; j0 += 128) {
         const uint j = j0 + lane;
         const bool valid = j < hi;
-        device const half4* kr = (device const half4*)(kbase + (ulong)((valid ? j : j0) % p.rows) * p.dim);
+        device const KV* kr = kv_row(kbase, (ulong)((valid ? j : j0) % p.rows), p.dim);
         float d[kInkGroup];
-        for (uint h = 0; h < kInkGroup; ++h) {
-            d[h] = 0.0f;
-        }
-        for (uint i = 0; i < 32; ++i) {
-            const float4 kv = float4(kr[i]);
-            for (uint h = 0; h < kInkGroup; ++h) {
-                if (h < group) {
-                    d[h] += dot(kv, qs[h][i]);
-                }
-            }
-        }
+        ink_key_dots(kr, qs, group, d);
         const uint dist = pos - (valid ? j : j0);
         const bool biased = dist < p.extent;
         device const float* tb = table + (ulong)(biased ? dist : 0) * p.rel;
@@ -393,7 +446,7 @@ kernel void ink_attention(device const float* q [[buffer(0)]], device const half
         }
         const uint count = min(32u, hi - j0);
         for (uint u = 0; u < count; ++u) {
-            const float4 vv = float4(*((device const half4*)(vbase + (ulong)((j0 + u) % p.rows) * p.dim) + lane));
+            const float4 vv = kv_get4(kv_row(vbase, (ulong)((j0 + u) % p.rows), p.dim), 4 * lane);
             for (uint h = 0; h < kInkGroup; ++h) {
                 if (h < group) {
                     acc[h] += simd_shuffle(pl[h], u) * vv;
@@ -440,6 +493,11 @@ kernel void ink_attention(device const float* q [[buffer(0)]], device const half
         }
     }
 }
+
+typedef decltype(ink_attention_t<half>) ink_attention_f16_t;
+typedef decltype(ink_attention_t<KvQ8>) ink_attention_q8_t;
+template [[host_name("ink_attention")]] kernel ink_attention_f16_t ink_attention_t<half>;
+template [[host_name("ink_attention_q8")]] kernel ink_attention_q8_t ink_attention_t<KvQ8>;
 
 // One threadgroup (128 threads, a dimension each) per (token, head): the splits merged, normalised and gated.
 kernel void ink_attn_combine(device const float* partial [[buffer(0)]], device const float* gate [[buffer(1)]],

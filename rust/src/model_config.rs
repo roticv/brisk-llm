@@ -15,7 +15,7 @@
 
 use crate::gguf::{Array, Gguf, Type, Value};
 
-pub use brisk_engine::config::{Architecture, MAX_HEADS_PER_KV, MAX_SSM_STATE, ModelConfig};
+pub use brisk_engine::config::{Architecture, KvType, MAX_HEADS_PER_KV, MAX_SSM_STATE, ModelConfig};
 
 /// Experts per token, at most (model_qwen4.cpp `kMaxExpertsUsed`).
 pub const MAX_EXPERTS_USED: u32 = 32;

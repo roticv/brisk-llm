@@ -95,6 +95,16 @@ pub struct AttentionParams {
     pub span_end: u32,
 }
 
+/// --kv q8: kv_widen_q8's range (positions below `end` of every kv head).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvWidenParams {
+    pub kv_heads: u32,
+    pub max_context: u32,
+    pub head_dim: u32,
+    pub end: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct QsaParams {
