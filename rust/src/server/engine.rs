@@ -216,6 +216,34 @@ impl Engine {
         Ok(())
     }
 
+    /// After a prompt of `len` tokens: a checkpoint for the next request to resume
+    /// from (the conversation's next turn, or the prompt again), as far back as the
+    /// session reaches (a template may render the turn's header differently once
+    /// answered: Qwen3.5's empty <think> block), else before the last token.
+    pub fn checkpoint_prompt(&mut self, len: usize) {
+        let reach = brisk_engine::session::SNAPSHOT_STEPS;
+        if len > reach && self.checkpoint(len - reach) {
+            return;
+        }
+        self.checkpoint(len - 1);
+    }
+
+    /// Keeps the session's state after its first `at` tokens for a later request to
+    /// resume from (a recurrent model's state otherwise steps back only within its
+    /// latest batch: Qwen3.5, Qwen4; Inkling's convolution histories a few positions);
+    /// the drafter first keeps what it needs there. Whether it was kept.
+    fn checkpoint(&mut self, at: usize) -> bool {
+        let Some(session) = self.session.as_deref_mut() else {
+            return false;
+        };
+        if let Some(d) = self.draft.as_mut() {
+            if !d.drafter.checkpoint(session, at) {
+                return false;
+            }
+        }
+        session.checkpoint(at)
+    }
+
     /// The drafter keeps what it observed of the session's first `at` tokens.
     fn truncate_draft(&mut self, at: usize) -> Result<(), Fail> {
         let Some(d) = self.draft.as_mut() else {

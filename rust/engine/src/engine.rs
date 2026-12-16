@@ -80,9 +80,19 @@ pub trait Engine {
     }
 
     /// Forgets everything from `position` on, so the next eval continues there.
-    /// A recurrent model that cannot step back that far restarts; `position()`
-    /// tells the caller.
+    /// A recurrent model that cannot step back that far resumes at its latest
+    /// checkpoint before it, or restarts; `position()` tells the caller.
     fn rollback(&mut self, position: usize) -> Result<()>;
+
+    /// Keeps the state after the first `position` tokens (at most the current
+    /// position, and within the latest batch's last few) so that a later rollback
+    /// to it or past it resumes there: a recurrent model's state otherwise steps
+    /// back only within its latest batch. The newest few are kept, and a rollback
+    /// drops those past it. Whether one was kept: models that roll back anywhere
+    /// keep none.
+    fn checkpoint(&mut self, _position: usize) -> bool {
+        false
+    }
 
     fn position(&self) -> usize;
 

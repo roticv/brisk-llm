@@ -43,7 +43,11 @@ type ResidencySet = ProtocolObject<dyn MTLResidencySet>;
 
 /// Recurrent snapshots kept per batch (as the CPU Session's SNAPSHOT_STEPS): the
 /// states before each of its last tokens, so a rollback steps back over them.
-const SNAPSHOT_STEPS: usize = 8;
+const SNAPSHOT_STEPS: usize = brisk_engine::session::SNAPSHOT_STEPS;
+/// Checkpoints of the recurrent states kept (`Engine::checkpoint`), as on the CPU.
+const CHECKPOINTS: usize = brisk_engine::session::CHECKPOINTS;
+/// A buffer the model may not need.
+type MaybeBuffer = Option<Retained<Buffer>>;
 /// Positions per split of a small batch's attention (as in the kernel).
 const SMALL_CHUNK: usize = 128;
 /// Rows that take the gemv and the split attention.
@@ -720,6 +724,9 @@ pub struct Session {
     /// Recurrent models: the position of snapshot slot 0 and the slots held.
     snap_first: usize,
     snap_count: usize,
+    /// Recurrent models: the states after the first `.0` tokens, each buffer's
+    /// bytes in `recurrent_buffers` order; oldest first, none past the position.
+    checkpoints: Vec<(usize, Vec<Vec<u8>>)>,
     /// Every matrix has rows and columns in multiples of 64, as the tiled kernel needs.
     tiles_fit: bool,
 
@@ -855,6 +862,7 @@ impl Session {
             mask_stride: 0,
             snap_first: 0,
             snap_count: 0,
+            checkpoints: Vec::new(),
             tiles_fit: false,
             windows: Vec::new(),
             cpu_table,
@@ -3750,6 +3758,20 @@ impl Session {
         Ok(())
     }
 
+    /// The recurrent states, each with its snapshots: per recurrent layer the
+    /// delta-rule state and the conv ring, then Qwen4's n-gram ring.
+    fn recurrent_buffers(&self) -> Vec<(&MaybeBuffer, &MaybeBuffer)> {
+        let mut v = Vec::new();
+        for g in self.layers.iter().filter(|g| g.ssm_state.is_some()) {
+            v.push((&g.ssm_state, &g.ssm_state_snap));
+            v.push((&g.ssm_ring, &g.ssm_ring_snap));
+        }
+        if self.s.ng_ring.is_some() {
+            v.push((&self.s.ng_ring, &self.s.ng_ring_snap));
+        }
+        v
+    }
+
     /// The first slot whose rotary position the table holds (u32::MAX: no image in the sequence).
     fn mrope_first(&self) -> u32 {
         if self.mrope.active_before(self.max_context + 1) {
@@ -4070,14 +4092,28 @@ impl Engine for Session {
         if position > self.position {
             return Err(fail("cannot roll forward"));
         }
+        self.checkpoints.retain(|c| c.0 <= position);
         if self.ink.is_some() {
             self.rollback_inkling(position);
             return Ok(());
         }
         let mut position = position;
         if self.model.config.has_recurrent() && position != self.position {
-            // As on the CPU: step back to a snapshot from the latest batch, or start over.
+            // As on the CPU: step back to a snapshot from the latest batch, else to the
+            // latest checkpoint before the position, or start over.
             let restore = position >= self.snap_first && position < self.snap_first + self.snap_count;
+            let latest = if restore { None } else { self.checkpoints.last() };
+            if let Some((at, saved)) = latest {
+                let at = *at;
+                for ((live, _), bytes) in self.recurrent_buffers().into_iter().zip(saved) {
+                    // SAFETY: a checkpoint holds each buffer's bytes, taken from it.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents::<u8>(live), bytes.len()) };
+                }
+                self.snap_count = 0;
+                self.position = at;
+                self.mrope.rollback(at);
+                return Ok(());
+            }
             let slot = if restore { position - self.snap_first } else { 0 };
             let restore_from = |dst: &Option<Retained<Buffer>>, snap: &Option<Retained<Buffer>>| {
                 let bytes = length(dst);
@@ -4117,6 +4153,53 @@ impl Engine for Session {
 
     fn position(&self) -> usize {
         self.position
+    }
+
+    fn checkpoint(&mut self, position: usize) -> bool {
+        if self.ink.is_some() {
+            let Some(history) = self.inkling_checkpoint(position) else {
+                return false;
+            };
+            self.checkpoints.retain(|c| c.0 != position);
+            if self.checkpoints.len() == CHECKPOINTS {
+                self.checkpoints.remove(0);
+            }
+            self.checkpoints.push((position, vec![history]));
+            self.checkpoints.sort_by_key(|c| c.0);
+            return true;
+        }
+        if !self.model.config.has_recurrent() {
+            return false;
+        }
+        let current = position == self.position;
+        if !current && !(position >= self.snap_first && position < self.snap_first + self.snap_count) {
+            return false;
+        }
+        let slot = position.saturating_sub(self.snap_first);
+        let saved = self
+            .recurrent_buffers()
+            .into_iter()
+            .map(|(live, snap)| {
+                let bytes = length(live);
+                // SAFETY: the live buffer, or snapshot slot `slot` of its SNAPSHOT_STEPS copies;
+                // the GPU is done with both (evals wait for their command buffers).
+                unsafe {
+                    let from = if current {
+                        contents::<u8>(live)
+                    } else {
+                        contents::<u8>(snap).add(slot * bytes)
+                    };
+                    std::slice::from_raw_parts(from, bytes).to_vec()
+                }
+            })
+            .collect();
+        self.checkpoints.retain(|c| c.0 != position);
+        if self.checkpoints.len() == CHECKPOINTS {
+            self.checkpoints.remove(0);
+        }
+        self.checkpoints.push((position, saved));
+        self.checkpoints.sort_by_key(|c| c.0);
+        true
     }
 
     fn set_head_vocab(&mut self, rows: usize) {

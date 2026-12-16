@@ -32,6 +32,11 @@ pub trait Drafter {
     /// The target rolled back: what was observed is now its first `len` tokens
     /// (at most what was observed), as if the rest had never been.
     fn truncate(&mut self, target: &dyn Engine, len: usize) -> Result<()>;
+    /// The target is keeping a checkpoint at `position` (`Engine::checkpoint`), to
+    /// which it may later roll back; whether the drafter can follow it there.
+    fn checkpoint(&mut self, _target: &dyn Engine, _position: usize) -> bool {
+        true
+    }
 }
 
 /// Guesses with a smaller model of the same tokenizer, decoding greedily.
@@ -119,6 +124,8 @@ struct HeadState {
     /// The last observed token: the one the target evaluates next.
     last: Token,
     vocab: usize,
+    /// The target's residual at p - 1 for its checkpoints p (oldest first).
+    saved: Vec<(usize, Vec<f32>)>,
 }
 
 impl HeadState {
@@ -149,16 +156,50 @@ impl HeadState {
         Ok(())
     }
 
+    /// The target's residual at `at` - 1, while the head still holds it.
+    fn row_before(&self, at: usize) -> Option<Vec<f32>> {
+        let r = self.residual;
+        if at == self.pending_at {
+            Some(self.pending.clone())
+        } else if at == self.batch_first {
+            Some(self.before_batch.clone())
+        } else if at > self.batch_first && at < self.pending_at {
+            let row = at - 1 - self.batch_first;
+            Some(self.batch_rows[row * r..(row + 1) * r].to_vec())
+        } else {
+            self.saved.iter().find(|(p, _)| *p == at).map(|(_, row)| row.clone())
+        }
+    }
+
+    /// Keeps the target's residual at `position` - 1 for a rollback to its
+    /// checkpoint there; whether it could.
+    fn save(&mut self, position: usize) -> bool {
+        let Some(row) = self.row_before(position) else {
+            return position == 0;
+        };
+        self.saved.retain(|(p, _)| *p != position);
+        if self.saved.len() == crate::session::CHECKPOINTS {
+            self.saved.remove(0);
+        }
+        self.saved.push((position, row));
+        self.saved.sort_by_key(|(p, _)| *p);
+        true
+    }
+
     /// After the target rolled back: the head and the pending row follow.
     fn sync(&mut self, at: usize) -> Result<()> {
         let r = self.residual;
         if at < self.pending_at {
             // The residual at at - 1: from the latest batch, or the row before it.
+            self.saved.retain(|(p, _)| *p <= at);
             if at < self.batch_first {
-                if at != 0 {
+                if at == 0 {
+                    self.pending.fill(0.0);
+                } else if let Some((_, row)) = self.saved.iter().find(|(p, _)| *p == at) {
+                    self.pending.clone_from(row); // a checkpoint of the target's
+                } else {
                     return error("the target stepped back past the prediction head's latest batch");
                 }
-                self.pending.fill(0.0);
             } else if at == self.batch_first {
                 self.pending.clone_from(&self.before_batch);
             } else {
@@ -230,6 +271,7 @@ impl HeadDrafter {
             before_batch: Vec::new(),
             last: 0,
             vocab,
+            saved: Vec::new(),
         }));
         {
             let state = Arc::clone(&state);
@@ -293,6 +335,10 @@ impl Drafter for HeadDrafter {
     fn truncate(&mut self, target: &dyn Engine, _len: usize) -> Result<()> {
         // The head follows the target's batches, so the target's position is what counts.
         lock(&self.state).sync(target.position())
+    }
+
+    fn checkpoint(&mut self, _target: &dyn Engine, position: usize) -> bool {
+        lock(&self.state).save(position)
     }
 }
 
@@ -820,6 +866,71 @@ mod tests {
         assert_eq!(d.history, fresh.history);
         assert_eq!(d.draft(&target, 2).unwrap(), [6, 4]);
     }
+    /// A prediction head that only counts positions.
+    struct HeadStub {
+        position: usize,
+    }
+
+    impl Engine for HeadStub {
+        fn eval(&mut self, _tokens: &[Token]) -> Result<&[f32]> {
+            unreachable!()
+        }
+        fn eval_all(&mut self, _tokens: &[Token]) -> Result<&[f32]> {
+            unreachable!()
+        }
+        fn eval_head(&mut self, tokens: &[Token], _hidden: &[f32], _logits: bool) -> Result<&[f32]> {
+            self.position += tokens.len();
+            Ok(&[])
+        }
+        fn rollback(&mut self, position: usize) -> Result<()> {
+            self.position = position;
+            Ok(())
+        }
+        fn position(&self) -> usize {
+            self.position
+        }
+        fn set_hidden_sink(&mut self, _sink: Option<HiddenSink>) {}
+    }
+
+    #[test]
+    fn the_head_follows_the_target_back_to_a_checkpoint() {
+        // The target's residual rows (2 wide): row p is [p, -p].
+        let rows = |from: usize, n: usize| {
+            (from..from + n)
+                .flat_map(|p| [p as f32, -(p as f32)])
+                .collect::<Vec<_>>()
+        };
+        let mut s = HeadState {
+            head: Box::new(HeadStub { position: 0 }),
+            residual: 2,
+            pending: vec![0.0; 2],
+            pending_at: 0,
+            batch_first: 0,
+            batch_rows: Vec::new(),
+            before_batch: Vec::new(),
+            last: 0,
+            vocab: VOCAB,
+            saved: Vec::new(),
+        };
+        // A 10-token prompt, a checkpoint at 9, then generation in batches of 5 and 1.
+        s.follow(&[1; 10], 0, &rows(0, 10), 10).unwrap();
+        assert!(s.save(9));
+        s.follow(&[1; 5], 10, &rows(10, 5), 15).unwrap();
+        s.follow(&[1], 15, &rows(15, 1), 16).unwrap();
+        // Back to the checkpoint: the row before it is the target's at 8.
+        s.sync(9).unwrap();
+        assert_eq!(
+            (s.pending_at, s.head.position(), &s.pending[..]),
+            (9, 9, &[8.0, -8.0][..])
+        );
+        // Evaluating on from there works as from any batch.
+        s.follow(&[1; 3], 9, &rows(9, 3), 12).unwrap();
+        assert_eq!(s.pending, [11.0, -11.0]);
+        // Before the checkpoint and the latest batch, the head cannot follow.
+        assert!(s.sync(5).is_err());
+        assert!(!s.save(5));
+    }
+
     #[test]
     fn lookup_guesses_stop_before_a_media_row() {
         let target = Fixed {

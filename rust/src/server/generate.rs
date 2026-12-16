@@ -174,6 +174,7 @@ impl Session {
             self.cached = prompt[..common].to_vec();
             self.engine.eval(&prompt[common..])?;
             self.cached = prompt.to_vec();
+            self.engine.checkpoint_prompt(prompt.len());
             return Ok(common);
         }
         let starts = image_starts(prompt, images);
@@ -237,6 +238,7 @@ impl Session {
         }
         self.cached = prompt.to_vec();
         self.cached_images = starts;
+        self.engine.checkpoint_prompt(prompt.len());
         Ok(common)
     }
 

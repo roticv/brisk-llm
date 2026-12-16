@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use brisk_engine::Result;
 use brisk_engine::model::Matrix;
+use brisk_engine::session::ink_window_held;
 use brisk_kernels::WeightFormat;
 use objc2::rc::Retained;
 
@@ -505,12 +506,30 @@ impl Session {
     }
 
     /// Steps back to `position` (the CPU's semantics): up to SNAPSHOT_STEPS
-    /// positions in place; further back, or to 0, the session starts over.
+    /// positions in place; further back, to the latest checkpoint before it whose
+    /// window the sliding rings still hold; else, or to 0, the session starts over.
     pub(super) fn rollback_inkling(&mut self, position: usize) {
         if position == self.position {
             return;
         }
         if self.position - position > SNAPSHOT_STEPS || position == 0 {
+            let c = &self.model.config;
+            let window = c.sliding_window as usize;
+            let ring = self.max_context.min(window + MAX_BATCH);
+            let current = self.position;
+            let usable = self
+                .checkpoints
+                .iter()
+                .rev()
+                .find(|(at, _)| *at <= position && *at > 0 && ink_window_held(*at, current, window, ring));
+            if let Some((at, saved)) = usable {
+                let history = &self.ink().history;
+                // SAFETY: the checkpoint holds the buffer's bytes, taken from it (no command
+                // buffer is in flight between batches).
+                unsafe { std::ptr::copy_nonoverlapping(saved[0].as_ptr(), contents::<u8>(history), saved[0].len()) };
+                self.position = *at;
+                return;
+            }
             let history = &self.ink().history;
             // SAFETY: the buffer's own contents (no command buffer is in flight between batches).
             unsafe { std::ptr::write_bytes(contents::<u8>(history), 0, length(history)) };
@@ -518,6 +537,17 @@ impl Session {
             return;
         }
         self.position = position;
+    }
+
+    /// The convolution histories' bytes for a checkpoint at `position`
+    /// (`Engine::checkpoint`): within their rollback margin.
+    pub(super) fn inkling_checkpoint(&self, position: usize) -> Option<Vec<u8>> {
+        if position == 0 || position > self.position || self.position - position > SNAPSHOT_STEPS {
+            return None;
+        }
+        let history = &self.ink().history;
+        // SAFETY: the buffer's own contents (no command buffer is in flight between batches).
+        Some(unsafe { std::slice::from_raw_parts(contents::<u8>(history), length(history)).to_vec() })
     }
 
     // ---- encoding ----

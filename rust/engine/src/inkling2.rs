@@ -45,7 +45,7 @@ use brisk_kernels::f32 as fk;
 
 use crate::cxx::partial_sort;
 use crate::model::{Floats, Model, embedding_row, rms_norm_raw};
-use crate::session::{GroupedTarget, MAX_BATCH, SNAPSHOT_STEPS, Session, Target, add_time};
+use crate::session::{GroupedTarget, MAX_BATCH, SNAPSHOT_STEPS, Session, Target, add_time, ink_window_held};
 use crate::{Result, Shared, Token, cxx_max, fail, filled, fmadd};
 
 /// llama.cpp's epsilon for the depth-attention states and the controllers' inputs.
@@ -1085,19 +1085,39 @@ impl Session {
 
     /// Steps back to `position`: the caches keep the positions before it, the
     /// convolution histories the last SNAPSHOT_STEPS inputs, and the sliding
-    /// slots' rings a batch beyond their window; further back, the session
+    /// slots' rings a batch beyond their window; further back, to the latest
+    /// checkpoint before it whose window the rings still hold, or the session
     /// restarts (position 0).
     pub(crate) fn rollback_inkling(&mut self, position: usize) {
         if position == self.position {
             return;
         }
         if self.position - position > SNAPSHOT_STEPS || position == 0 {
+            let window = self.model.config.sliding_window as usize;
+            let current = self.position;
             if let Some(st) = self.inkling.as_mut() {
+                let ring = st.ring;
+                let usable = self.checkpoints.iter().rev().find(|c| {
+                    c.position <= position && c.position > 0 && ink_window_held(c.position, current, window, ring)
+                });
+                if let Some(c) = usable {
+                    st.conv.clone_from(&c.state);
+                    self.position = c.position;
+                    return;
+                }
                 st.reset();
             }
             self.position = 0;
             return;
         }
         self.position = position;
+    }
+
+    /// The convolution histories for a checkpoint at `position` (`Engine::checkpoint`):
+    /// within the histories' rollback margin.
+    pub(crate) fn inkling_checkpoint(&self, position: usize) -> Option<Vec<Vec<f32>>> {
+        let st = self.inkling.as_ref()?;
+        (position > 0 && position <= self.position && self.position - position <= SNAPSHOT_STEPS)
+            .then(|| st.conv.clone())
     }
 }

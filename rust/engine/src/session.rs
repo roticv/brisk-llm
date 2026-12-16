@@ -27,7 +27,16 @@ pub const MAX_BATCH: usize = 256;
 /// Snapshots of the recurrent states kept from before each of the latest
 /// batch's last tokens, so a rollback can step back over them (a speculative
 /// round's rejected guesses).
-pub(crate) const SNAPSHOT_STEPS: usize = 8;
+pub const SNAPSHOT_STEPS: usize = 8;
+/// Checkpoints of the recurrent states kept (`Engine::checkpoint`): the newest.
+pub const CHECKPOINTS: usize = 4;
+
+/// Whether sliding caches of `ring` positions, at `current`, still hold the
+/// `window` positions before `position` (they hold the latest `ring`): Inkling's
+/// checkpoint there is usable.
+pub fn ink_window_held(position: usize, current: usize, window: usize, ring: usize) -> bool {
+    position.saturating_sub(window) >= current.saturating_sub(ring)
+}
 
 /// A matrix and the rows its product goes to (stride: the matrix's rows).
 #[derive(Clone, Copy)]
@@ -51,6 +60,15 @@ pub(crate) struct GroupedTarget<'a> {
 
 // SAFETY: as Target; `x` is only read.
 unsafe impl Sync for GroupedTarget<'_> {}
+
+/// The recurrent states after the first `position` tokens (`Engine::checkpoint`).
+pub(crate) struct Checkpoint {
+    pub(crate) position: usize,
+    /// Per layer the delta-rule states (Inkling: per slot the convolution histories).
+    pub(crate) state: Vec<Vec<f32>>,
+    ring: Vec<Vec<f32>>,
+    ngram_ring: Vec<f32>,
+}
 
 #[derive(Default)]
 pub(crate) struct Snapshot {
@@ -92,6 +110,8 @@ pub struct Session {
     pub(crate) ssm_state: Vec<Vec<f32>>,
     pub(crate) ssm_ring: Vec<Vec<f32>>,
     pub(crate) snapshot: Snapshot,
+    /// Oldest first; none past the position.
+    pub(crate) checkpoints: Vec<Checkpoint>,
     pub(crate) ssm_qkv: Vec<f32>,
     pub(crate) ssm_z: Vec<f32>,
     pub(crate) ssm_ab: Vec<f32>,
@@ -304,6 +324,7 @@ impl Session {
             ssm_state: Vec::new(),
             ssm_ring: Vec::new(),
             snapshot: Snapshot::default(),
+            checkpoints: Vec::new(),
             ssm_qkv: Vec::new(),
             ssm_z: Vec::new(),
             ssm_ab: Vec::new(),
@@ -1585,14 +1606,16 @@ impl Engine for Session {
         if position > self.position {
             return fail("cannot roll forward");
         }
+        self.checkpoints.retain(|c| c.position <= position);
         if self.model.config.architecture == Architecture::Inkling2 {
             self.rollback_inkling(position);
             return Ok(());
         }
         if self.model.config.has_recurrent() && position != self.position {
             // The recurrent layers' states absorb every token: they can step back to
-            // a snapshot from before one of the latest batch's last tokens, or start
-            // over. Any other position becomes a restart; position() tells the caller.
+            // a snapshot from before one of the latest batch's last tokens, else to
+            // the latest checkpoint before the position, or start over; position()
+            // tells the caller.
             let snap = &self.snapshot;
             if position >= snap.first && position < snap.first + snap.count {
                 let s = position - snap.first;
@@ -1602,6 +1625,12 @@ impl Engine for Session {
                     self.ngram_ring.clone_from(&self.snapshot.ngram_ring[s]);
                 }
                 self.snapshot.count = 0; // the states after it are gone
+            } else if let Some(c) = self.checkpoints.last() {
+                self.ssm_state.clone_from(&c.state);
+                self.ssm_ring.clone_from(&c.ring);
+                self.ngram_ring.clone_from(&c.ngram_ring);
+                self.snapshot.count = 0;
+                position = c.position;
             } else {
                 self.reset_recurrent();
                 position = 0;
@@ -1614,6 +1643,51 @@ impl Engine for Session {
 
     fn position(&self) -> usize {
         self.position
+    }
+
+    fn checkpoint(&mut self, position: usize) -> bool {
+        let snap = &self.snapshot;
+        let c = if self.model.config.architecture == Architecture::Inkling2 {
+            let Some(conv) = self.inkling_checkpoint(position) else {
+                return false;
+            };
+            Checkpoint {
+                position,
+                state: conv,
+                ring: Vec::new(),
+                ngram_ring: Vec::new(),
+            }
+        } else if !self.model.config.has_recurrent() {
+            return false;
+        } else if position == self.position {
+            Checkpoint {
+                position,
+                state: self.ssm_state.clone(),
+                ring: self.ssm_ring.clone(),
+                ngram_ring: self.ngram_ring.clone(),
+            }
+        } else if position >= snap.first && position < snap.first + snap.count {
+            let s = position - snap.first;
+            Checkpoint {
+                position,
+                state: snap.state[s].clone(),
+                ring: snap.ring[s].clone(),
+                ngram_ring: if self.ngram_ring.is_empty() {
+                    Vec::new()
+                } else {
+                    snap.ngram_ring[s].clone()
+                },
+            }
+        } else {
+            return false;
+        };
+        self.checkpoints.retain(|k| k.position != position);
+        if self.checkpoints.len() == CHECKPOINTS {
+            self.checkpoints.remove(0);
+        }
+        self.checkpoints.push(c);
+        self.checkpoints.sort_by_key(|k| k.position);
+        true
     }
 
     fn set_head_vocab(&mut self, rows: usize) {
