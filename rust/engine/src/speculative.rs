@@ -1,13 +1,16 @@
 //! Speculative decoding: a cheap drafter guesses the next few tokens, and the
 //! target model checks them all in one batched pass. The output is exactly
-//! what greedy decoding with the target alone would produce; the gain is
-//! that one pass over the target's weights yields several tokens when the
-//! guesses are right.
+//! what decoding with the target alone would produce: greedily, the same
+//! tokens; sampling, tokens with the same distribution (speculative sampling,
+//! Leviathan et al. and Chen et al., 2023, with the guesses as point masses).
+//! The gain is that one pass over the target's weights yields several tokens
+//! when the guesses are right.
 
 use std::sync::{Arc, Mutex};
 
 use crate::engine::{Engine, MAX_SCORED_TOKENS};
 use crate::model::Model;
+use crate::sampler::Sampler;
 use crate::session::Session;
 use crate::{Error, Result, Token, argmax};
 
@@ -318,6 +321,7 @@ pub struct SpeculativeStats {
 pub struct Speculator<'a> {
     target: &'a mut dyn Engine,
     drafter: &'a mut dyn Drafter,
+    sampler: &'a mut Sampler,
     carry: Token,
     draft_tokens: usize,
     back_off: bool,
@@ -335,10 +339,12 @@ impl<'a> Speculator<'a> {
     /// `target` must already have evaluated the prompt except its last token,
     /// which is `carry`; the drafter must have observed the whole prompt.
     /// Without `back_off`, every round drafts (for a drafter whose misses are
-    /// rare and cheap, as a prediction head's single guess).
+    /// rare and cheap, as a prediction head's single guess). Tokens are chosen by
+    /// `sampler`, greedy or not.
     pub fn new(
         target: &'a mut dyn Engine,
         drafter: &'a mut dyn Drafter,
+        sampler: &'a mut Sampler,
         carry: Token,
         draft_tokens: usize,
         back_off: bool,
@@ -346,6 +352,7 @@ impl<'a> Speculator<'a> {
         Speculator {
             target,
             drafter,
+            sampler,
             carry,
             draft_tokens: draft_tokens.min(MAX_SCORED_TOKENS - 1),
             back_off,
@@ -365,7 +372,7 @@ impl<'a> Speculator<'a> {
     pub fn step(&mut self) -> Result<Vec<Token>> {
         if self.backoff > 0 {
             self.backoff -= 1;
-            let next = argmax(self.target.eval(&[self.carry])?) as Token;
+            let next = self.sampler.sample(self.target.eval(&[self.carry])?);
             let settled = vec![next];
             self.drafter.observe(&*self.target, &settled)?;
             self.carry = next;
@@ -381,14 +388,34 @@ impl<'a> Speculator<'a> {
         let logits = self.target.eval_all(&self.batch)?;
         let vocab = logits.len() / self.batch.len();
 
-        // Row i predicts the token after batch[i]; guess i+1 is right if row i picks it.
+        // Row i predicts the token after batch[i]: the target's distribution there,
+        // given that the guesses before it are the text. Each row in turn yields a
+        // token drawn from exactly that distribution (greedy: its likeliest), coupled
+        // to the row's guess (`sample_guessed`): the guess with the probability the
+        // target gives it, otherwise a token drawn from the rest. While the token is
+        // the guess, the next row's condition holds and it goes on; the first token
+        // that is not ends the round, and the rows after it (conditioned on a rejected
+        // guess) are dropped; with every guess taken, the last row gives one more.
+        // So each settled token is drawn from the target's distribution given every
+        // token settled before it, by one draw per position as plain sampling makes:
+        // the output is distributed exactly as plain sampling's, whatever the guesses
+        // (they depend only on the text so far). For a given seed the output differs
+        // from plain sampling's, as the draws differ. Greedy, the tokens are greedy
+        // decoding's.
         let mut settled = Vec::new();
         let mut accepted = 0;
-        let mut next = argmax(&logits[..vocab]) as Token;
+        let mut next = match guesses.first() {
+            Some(&guess) => self.sampler.sample_guessed(&logits[..vocab], guess),
+            None => self.sampler.sample(&logits[..vocab]),
+        };
         while accepted < guesses.len() && guesses[accepted] == next {
             settled.push(next);
             accepted += 1;
-            next = argmax(&logits[accepted * vocab..(accepted + 1) * vocab]) as Token;
+            let row = &logits[accepted * vocab..(accepted + 1) * vocab];
+            next = match guesses.get(accepted) {
+                Some(&guess) => self.sampler.sample_guessed(row, guess),
+                None => self.sampler.sample(row), // all taken: the target's next token
+            };
         }
         settled.push(next); // the target's own choice after the accepted run
 
@@ -455,5 +482,269 @@ mod tests {
         let mut fresh = LookupDrafter::new();
         fresh.history.extend_from_slice(&[1, 2, 3]);
         assert!(draft(&fresh, 4).is_empty());
+    }
+
+    use crate::engine::HiddenSink;
+    use crate::sampler::{SamplerConfig, assert_distributed};
+
+    const VOCAB: usize = 5;
+    /// Tokens per sequence compared: the first (from the prompt's logits) and three after it.
+    const LENGTH: usize = 4;
+
+    /// The logits following `token` at `position` (a fixed function of both, so the
+    /// distribution of each token depends on the text before it).
+    fn row(position: usize, token: Token, peaked: bool) -> Vec<f32> {
+        let mut r: Vec<f32> = (0..VOCAB)
+            .map(|v| ((position * 7 + token as usize * 13 + v * v * 5) % 11) as f32 * 0.25 + v as f32 * 0.01)
+            .collect();
+        if peaked {
+            r[(position + token as usize) % VOCAB] += 3.0;
+        }
+        r
+    }
+
+    /// A target whose logits are `row`s.
+    struct Fixed {
+        tokens: Vec<Token>,
+        peaked: bool,
+        logits: Vec<f32>,
+    }
+
+    impl Engine for Fixed {
+        fn eval(&mut self, tokens: &[Token]) -> Result<&[f32]> {
+            self.eval_all(tokens)?;
+            let n = self.logits.len();
+            Ok(&self.logits[n - VOCAB..])
+        }
+        fn eval_all(&mut self, tokens: &[Token]) -> Result<&[f32]> {
+            self.logits.clear();
+            for &t in tokens {
+                self.logits.extend(row(self.tokens.len(), t, self.peaked));
+                self.tokens.push(t);
+            }
+            Ok(&self.logits)
+        }
+        fn rollback(&mut self, position: usize) -> Result<()> {
+            self.tokens.truncate(position);
+            Ok(())
+        }
+        fn position(&self) -> usize {
+            self.tokens.len()
+        }
+        fn set_hidden_sink(&mut self, _sink: Option<HiddenSink>) {}
+    }
+
+    /// Deterministic guesses from the text so far: `likeliest` follows the target's
+    /// likeliest tokens (mostly right on peaked rows: every guess taken, the bonus
+    /// token drawn); otherwise a scramble that is sometimes right and sometimes a
+    /// token the truncation rules out. Counts the guesses the target ruled out.
+    struct Guesser {
+        history: Vec<Token>,
+        likeliest: bool,
+        peaked: bool,
+        reference: Sampler,
+        ruled_out: usize,
+    }
+
+    impl Drafter for Guesser {
+        fn observe(&mut self, _target: &dyn Engine, tokens: &[Token]) -> Result<()> {
+            self.history.extend_from_slice(tokens);
+            Ok(())
+        }
+        fn draft(&mut self, _target: &dyn Engine, count: usize) -> Result<Vec<Token>> {
+            let n = self.history.len();
+            let mut last = *self.history.last().unwrap();
+            // a short draft now and then, and none at all
+            let count = count.min(n % 4);
+            let mut guesses = Vec::new();
+            for i in 0..count {
+                let position = n - 1 + i;
+                let r = row(position, last, self.peaked);
+                let guess = if self.likeliest {
+                    argmax(&r) as Token
+                } else {
+                    ((n * 3 + i * 2 + last as usize) % VOCAB) as Token
+                };
+                if self.reference.probabilities(&r)[guess as usize] == 0.0 {
+                    self.ruled_out += 1;
+                }
+                guesses.push(guess);
+                last = guess;
+            }
+            Ok(guesses)
+        }
+    }
+
+    /// The first LENGTH tokens after a one-token prompt, decoded speculatively.
+    fn generate(
+        sampler: &mut Sampler,
+        drafter: &mut Guesser,
+        peaked: bool,
+        draft_tokens: usize,
+    ) -> (Vec<Token>, SpeculativeStats, usize) {
+        let mut target = Fixed {
+            tokens: Vec::new(),
+            peaked,
+            logits: Vec::new(),
+        };
+        let prompt = [1];
+        let first = sampler.sample(target.eval(&prompt).unwrap());
+        drafter.observe(&target, &prompt).unwrap();
+        drafter.observe(&target, &[first]).unwrap();
+        let mut out = vec![first];
+        let mut all_taken = 0;
+        let mut speculator = Speculator::new(&mut target, drafter, sampler, first, draft_tokens, true);
+        while out.len() < LENGTH {
+            let before = speculator.stats().accepted;
+            let settled = speculator.step().unwrap();
+            if settled.len() > 1
+                && speculator.stats().accepted - before == settled.len() - 1
+                && settled.len() - 1 == draft_tokens
+            {
+                all_taken += 1;
+            }
+            out.extend(settled);
+        }
+        out.truncate(LENGTH);
+        (out, *speculator.stats(), all_taken)
+    }
+
+    /// The exact probability of every LENGTH-token sequence under plain sampling.
+    fn exact(config: SamplerConfig, unsorted: bool, peaked: bool) -> Vec<f64> {
+        let mut s = if unsorted {
+            Sampler::unsorted(config)
+        } else {
+            Sampler::new(config)
+        };
+        let mut p = vec![1.0f64; VOCAB.pow(LENGTH as u32)];
+        for (index, q) in p.iter_mut().enumerate() {
+            let mut last = 1; // the prompt, at position 0
+            let mut code = index;
+            for position in 0..LENGTH {
+                let t = (code % VOCAB) as Token;
+                code /= VOCAB;
+                *q *= s.probabilities(&row(position, last, peaked))[t as usize];
+                last = t;
+            }
+        }
+        p
+    }
+
+    fn index(tokens: &[Token]) -> usize {
+        tokens.iter().rev().fold(0, |i, &t| i * VOCAB + t as usize)
+    }
+
+    fn check(
+        what: &str,
+        config: SamplerConfig,
+        unsorted: bool,
+        peaked: bool,
+        likeliest: bool,
+        draft_tokens: usize,
+    ) -> (usize, usize, usize, usize) {
+        const SEEDS: u64 = 100_000;
+        let exact = exact(config, unsorted, peaked);
+        let mut speculative = vec![0u64; exact.len()];
+        let mut plain = vec![0u64; exact.len()];
+        let (mut drafted, mut accepted, mut ruled_out, mut all_taken) = (0, 0, 0, 0);
+        for seed in 0..SEEDS {
+            let c = SamplerConfig { seed, ..config };
+            let make = || {
+                if unsorted {
+                    Sampler::unsorted(c)
+                } else {
+                    Sampler::new(c)
+                }
+            };
+            let mut drafter = Guesser {
+                history: Vec::new(),
+                likeliest,
+                peaked,
+                reference: make(),
+                ruled_out: 0,
+            };
+            let mut sampler = make();
+            let (tokens, stats, all) = generate(&mut sampler, &mut drafter, peaked, draft_tokens);
+            speculative[index(&tokens)] += 1;
+            drafted += stats.drafted;
+            accepted += stats.accepted;
+            ruled_out += drafter.ruled_out;
+            all_taken += all;
+
+            let mut target = Fixed {
+                tokens: Vec::new(),
+                peaked,
+                logits: Vec::new(),
+            };
+            let mut sampler = make();
+            let mut tokens = Vec::new();
+            let mut logits = target.eval(&[1]).unwrap().to_vec();
+            while tokens.len() < LENGTH {
+                let t = sampler.sample(&logits);
+                tokens.push(t);
+                logits = target.eval(&[t]).unwrap().to_vec();
+            }
+            plain[index(&tokens)] += 1;
+        }
+        eprintln!(
+            "{what}: {accepted} of {drafted} guesses accepted, {ruled_out} ruled out, {all_taken} rounds took every guess"
+        );
+        assert_distributed(&format!("{what}, plain"), &plain, &exact);
+        assert_distributed(&format!("{what}, speculative"), &speculative, &exact);
+        (drafted, accepted, ruled_out, all_taken)
+    }
+
+    #[test]
+    fn speculative_sampling_keeps_the_distribution() {
+        let untruncated = SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 0,
+        };
+        let (drafted, accepted, _, _) = check("untruncated", untruncated, false, false, false, 3);
+        assert!(accepted > 0 && accepted < drafted);
+        check("untruncated, unsorted", untruncated, true, false, false, 3);
+        // Truncated: some guesses lie outside the top-k / top-p set, and are never taken.
+        let truncated = SamplerConfig {
+            temperature: 0.8,
+            top_k: 3,
+            top_p: 0.85,
+            seed: 0,
+        };
+        let (_, accepted, ruled_out, _) = check("top-k 3, top-p 0.85", truncated, false, false, false, 3);
+        assert!(ruled_out > 10_000 && accepted > 0);
+        // Peaked rows and guesses of the likeliest token: whole rounds taken, then the bonus token.
+        let (_, _, _, all_taken) = check("peaked, all taken", untruncated, false, true, true, 2);
+        assert!(all_taken > 10_000);
+        let wide = SamplerConfig {
+            temperature: 1.5,
+            top_k: 3,
+            top_p: 0.95,
+            seed: 0,
+        };
+        check("peaked, top-k 3, top-p 0.95, T 1.5", wide, false, true, true, 2);
+    }
+
+    #[test]
+    fn greedy_speculation_is_greedy_decoding() {
+        for peaked in [false, true] {
+            for likeliest in [false, true] {
+                let mut sampler = Sampler::new(SamplerConfig::default());
+                let mut drafter = Guesser {
+                    history: Vec::new(),
+                    likeliest,
+                    peaked,
+                    reference: Sampler::new(SamplerConfig::default()),
+                    ruled_out: 0,
+                };
+                let (tokens, _, _) = generate(&mut sampler, &mut drafter, peaked, 3);
+                let mut last = 1;
+                for (position, &t) in tokens.iter().enumerate() {
+                    assert_eq!(t, argmax(&row(position, last, peaked)) as Token);
+                    last = t;
+                }
+            }
+        }
     }
 }

@@ -20,7 +20,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use brisk_engine::argmax;
 use brisk_engine::engine::Engine;
 use brisk_engine::sampler::{Sampler, SamplerConfig};
 use brisk_engine::speculative::{Drafter, HeadDrafter, LookupDrafter, ModelDrafter, Speculator};
@@ -66,7 +65,7 @@ options:
   --effort <level>      reasoning effort (Qwen4: xhigh, high, low, off; Inkling: none, minimal,
                         low, medium, high, xhigh, max); default the template's (high)
   --temp, --top-k, --top-p, --seed   sampling (defaults: the model's published ones)
-  --draft <model|lookup> speculative decoding, greedy sampling only (Qwen4: mtp-*.gguf)
+  --draft <model|lookup> speculative decoding (Qwen4: mtp-*.gguf); output keeps its distribution
   --draft-tokens <k>    guesses per round
   --log <file.jsonl>    a transcript: messages, tool calls, results, timings
   -v                    a line of statistics per step
@@ -249,61 +248,6 @@ pub fn default_sampling(file: &Gguf, format: Format, effort: &[u8]) -> (SamplerC
         );
     }
     (c, "brisk's defaults (the file publishes none)")
-}
-
-/// The sampler: the engine's, but for untruncated sampling (top-k 0, top-p 1: Inkling's
-/// published setting), which is drawn directly from the softmax instead of after sorting
-/// the whole vocabulary for every token (a sort of 200,000 logits costs as much as a
-/// tenth of a token's forward pass).
-enum TokenSampler {
-    Engine(Sampler),
-    Full {
-        temperature: f32,
-        rng: brisk_engine::sampler::Mt19937_64,
-        weights: Vec<f64>,
-    },
-}
-
-impl TokenSampler {
-    fn new(c: SamplerConfig) -> TokenSampler {
-        if c.temperature > 0.0 && c.top_k == 0 && c.top_p >= 1.0 {
-            TokenSampler::Full {
-                temperature: c.temperature,
-                rng: brisk_engine::sampler::Mt19937_64::new(c.seed),
-                weights: Vec::new(),
-            }
-        } else {
-            TokenSampler::Engine(Sampler::new(c))
-        }
-    }
-
-    fn sample(&mut self, logits: &[f32]) -> Token {
-        match self {
-            TokenSampler::Engine(s) => s.sample(logits),
-            TokenSampler::Full {
-                temperature,
-                rng,
-                weights,
-            } => {
-                let max = logits[argmax(logits)];
-                weights.clear();
-                let mut total = 0.0f64;
-                for &v in logits {
-                    let w = (((v - max) / *temperature) as f64).exp();
-                    total += w;
-                    weights.push(w);
-                }
-                let mut target = total * rng.canonical();
-                for (i, &w) in weights.iter().enumerate() {
-                    target -= w;
-                    if target < 0.0 {
-                        return i as Token;
-                    }
-                }
-                argmax(logits) as Token
-            }
-        }
-    }
 }
 
 // ---- display ----
@@ -557,8 +501,9 @@ pub struct Agent<'a> {
     log: Log,
     /// The cached tokens the drafter has observed.
     drafter_seen: usize,
-    /// One generator for the whole conversation.
-    token_sampler: TokenSampler,
+    /// One generator for the whole conversation (unsorted: untruncated sampling, as
+    /// Inkling's published setting, skips sorting the vocabulary).
+    token_sampler: Sampler,
     pub interrupt: Rc<dyn Interrupt + 'a>,
     /// The last turn was interrupted: the next user message says so.
     note: bool,
@@ -647,7 +592,7 @@ impl<'a> Agent<'a> {
                 start: Instant::now(),
             },
             drafter_seen: 0,
-            token_sampler: TokenSampler::new(sampler),
+            token_sampler: Sampler::unsorted(sampler),
             interrupt: Rc::new(Never),
             note: false,
         }
@@ -840,7 +785,7 @@ impl<'a> Agent<'a> {
                 }
             }
             Some(d) => {
-                let first = argmax(&logits) as Token;
+                let first = self.token_sampler.sample(&logits);
                 interrupted = interrupt.check(Point::Token);
                 // The drafter sees what the session evaluated since its last turn (a prediction
                 // head: only the first prompt, to know it has started; it follows every batch itself).
@@ -854,8 +799,14 @@ impl<'a> Agent<'a> {
                 }
                 if interrupted == Signal::None && take(first, &mut g, &mut produced)? {
                     d.drafter.observe(&*self.session, &[first]).map_err(engine_error)?;
-                    let mut speculator =
-                        Speculator::new(&mut *self.session, &mut *d.drafter, first, d.tokens, d.back_off);
+                    let mut speculator = Speculator::new(
+                        &mut *self.session,
+                        &mut *d.drafter,
+                        &mut self.token_sampler,
+                        first,
+                        d.tokens,
+                        d.back_off,
+                    );
                     'turn: loop {
                         if produced.len() >= limit {
                             cut = true;
@@ -1265,11 +1216,7 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
     } else {
         DEFAULT_CONTEXT.min(config.context_length as usize)
     };
-    let (mut sampler, mut source) = default_sampling(file, renderer.format, &o.effort);
-    if !o.draft.is_empty() && o.temp.is_none() {
-        sampler.temperature = 0.0;
-        source = "greedy: --draft verifies guesses against the model's likeliest token";
-    }
+    let (mut sampler, source) = default_sampling(file, renderer.format, &o.effort);
     if let Some(t) = o.temp {
         sampler.temperature = t;
     }
@@ -1285,9 +1232,6 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0)
     });
-    if !o.draft.is_empty() && sampler.temperature > 0.0 {
-        return fail("--draft requires greedy sampling (--temp 0)");
-    }
     let kv = resolve_kv(file, &config, o.gpu, context, o.kv, "agent").or_else(fail)?;
     let model = Arc::new(model::load(&files, !o.gpu).or_else(fail)?);
     let mut session = session_for(metal, o.gpu, &files, &model, o.threads, context, kv)?;

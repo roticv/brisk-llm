@@ -36,7 +36,9 @@ PRESETS = {
         "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
         ["--draft", os.path.join(MODELS, "mtp-Qwen4-35B-A3B-Q8_0.gguf")],
     ),
+    "qwen4-lookup": ("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", ["--draft", "lookup"]),
     "inkling": ("Inkling-2-Mini-NVFP4.gguf", []),
+    "inkling-lookup": ("Inkling-2-Mini-NVFP4.gguf", ["--draft", "lookup"]),
     "qwen3-1.7b": ("Qwen3-1.7B-Q4_K_M.gguf", []),
 }
 
@@ -147,12 +149,16 @@ def summarize(results):
     by_model = {}
     for r in results:
         by_model.setdefault(r["model"], []).append(r)
-    lines = ["| model | passed | steps (mean) | generated tokens (mean) | context used (mean) | tool calls (mean) | wall s (mean) | gen tok/s |",
-             "|---|---|---|---|---|---|---|---|"]
+    lines = ["| model | passed | steps (mean) | generated tokens (mean) | context used (mean) | tool calls (mean) | wall s (mean) | gen tok/s | guesses accepted |",
+             "|---|---|---|---|---|---|---|---|---|"]
 
     def mean(rs, key):
         vals = [r[key] for r in rs if isinstance(r.get(key), (int, float))]
         return sum(vals) / len(vals) if vals else float("nan")
+
+    def accepted(rs):
+        drafted = sum(r.get("drafted") or 0 for r in rs)
+        return f"{sum(r.get('accepted') or 0 for r in rs)}/{drafted}" if drafted else "-"
 
     for model, rs in by_model.items():
         passed = sum(r["passed"] for r in rs)
@@ -161,7 +167,7 @@ def summarize(results):
         lines.append(
             f"| {model} | {passed}/{len(rs)} | {mean(rs, 'steps'):.1f} | {mean(rs, 'generated_tokens'):.0f} | "
             f"{mean(rs, 'context_used'):.0f} | {mean(rs, 'tool_calls'):.1f} | {mean(rs, 'wall_seconds'):.0f} | "
-            f"{gen / gen_s if gen_s else float('nan'):.1f} |")
+            f"{gen / gen_s if gen_s else float('nan'):.1f} | {accepted(rs)} |")
     lines.append("")
     lines.append("| model | task | passed | end | steps | generated | context | tool calls (failed) | wall s |")
     lines.append("|---|---|---|---|---|---|---|---|---|")

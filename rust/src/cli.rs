@@ -9,7 +9,6 @@ use std::ffi::CString;
 use std::sync::Arc;
 use std::time::Instant;
 
-use brisk_engine::argmax;
 use brisk_engine::engine::Engine;
 use brisk_engine::sampler::{Sampler, SamplerConfig};
 use brisk_engine::session::Session;
@@ -91,7 +90,7 @@ generate options:
   --dump-logits <file>  write the float32 logits that follow the prompt
   --draft <model|lookup> speculative decoding: guess with a smaller model, the model's
                         own prediction head (Qwen4: mtp-*.gguf), or by looking up
-                        repeats in the text (greedy sampling only)
+                        repeats in the text; sampled output keeps its distribution
   --draft-tokens <k>    guesses per round (default 5; 1 for a prediction head)
   --mmproj <file>       a vision projector for the model (llama.cpp's mmproj GGUF: Qwen3.5, Qwen4,
                         Gemma 4, Inkling 2); Gemma 4's also take audio
@@ -792,10 +791,6 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     let mut draft_tokens = if o.draft_tokens != 0 { o.draft_tokens } else { 5 };
     let mut back_off = true; // plain rounds after a round of rejected guesses
     if !o.draft.is_empty() {
-        // Speculative decoding reproduces greedy output exactly, so it only applies there.
-        if o.sampler.temperature > 0.0 {
-            return fail("--draft requires greedy sampling (--temp 0)");
-        }
         if o.draft == "lookup" {
             drafter = Some(Box::new(LookupDrafter::new()));
         } else {
@@ -868,9 +863,9 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
         // the first round's carry. (Re-evaluating the prompt's last token with the
         // guesses instead would take it through the small-batch kernels rather than
         // the prompt's batch: other rounding, and at a near tie another output than
-        // greedy decoding's.)
+        // decoding without a drafter.)
         // SAFETY: the logits of the prompt's eval; the session was not called since.
-        let first = argmax(unsafe { std::slice::from_raw_parts(first_logits.0, first_logits.1) }) as Token;
+        let first = sampler.sample(unsafe { std::slice::from_raw_parts(first_logits.0, first_logits.1) });
         let mut done = o.max_tokens == 0 || (o.stop_at_end && tokenizer.is_end_of_generation(first));
         if !done {
             generated.push(first);
@@ -879,7 +874,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
             }
             drafter.observe(&*session, &[first]).or_fail()?;
         }
-        let mut speculator = Speculator::new(&mut *session, drafter, first, draft_tokens, back_off);
+        let mut speculator = Speculator::new(&mut *session, drafter, &mut sampler, first, draft_tokens, back_off);
         while !done && generated.len() < o.max_tokens {
             for next in speculator.step().or_fail()? {
                 if (o.stop_at_end && tokenizer.is_end_of_generation(next)) || generated.len() >= o.max_tokens {
