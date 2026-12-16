@@ -79,6 +79,11 @@ impl Engine {
     }
 
     /// The bytes of the first shard (its metadata: the tokenizer's and the template's).
+    /// The model's GGUF across its shards (its tensors, for the config).
+    pub fn gguf(&self) -> &crate::gguf::Gguf<'_> {
+        self.files.gguf()
+    }
+
     pub fn gguf_bytes(&self) -> &[u8] {
         self.files.shards()[0]
     }
