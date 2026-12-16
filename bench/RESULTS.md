@@ -183,6 +183,36 @@ Correctness against llama.cpp (`tests/ref/mtmd_ref`; prompt tokens identical in 
 - **Transcriptions** (`--chat --no-think`, "Transcribe this audio."): E2B and E4B, CPU and GPU, word for word on all seven speech clips, the 40 s story included; silence: "I'm sorry, but I cannot transcribe the audio." (E2B), "The audio is silent." (E4B). The 12B transcribes the fox, Paris, directions and story clips exactly but answers the reminder and the cats clips instead of transcribing them, and invents an essay for silence: its greedy output is llama.cpp's on the same prompt. Questions about a clip ("How tall does the speaker say the Eiffel Tower is?") and an image and a clip in one prompt are answered correctly.
 - **Unchanged paths**: output byte-identical to the build before audio input (39260ab) for the 24 model files in `models/`, CPU and GPU, three prompts each (144 of 144), and every image path: Qwen3.5, Qwen4, Gemma 4 E2B, E4B and 12B (both of its projector files, which now also load their audio part) and Inkling, four images, two prompts, both backends (112 of 112).
 
+### 8-bit K/V cache: Qwen4 and Inkling 2 on the M4's GPU (2026-12-15)
+
+`--kv q8`: the K/V cache in ggml's q8_0 (34-byte blocks of 32 values, d = amax / 127, rounded as llama.cpp's Metal `quantize_q8_0`); decoding (up to 8 tokens) reads it directly, a prompt batch reads the layer's rows widened to halves in a scratch copy. Qwen4's QSA indexer keeps its own float keys (llama.cpp stores them as q8_0 too under `-ctk q8_0`). Default (`--kv auto` choosing halves) output byte-identical to the build before (110 of 110: 13 files x CPU/GPU x 3 prompts with the kernel variants, Qwen4 and Inkling CPU and GPU).
+
+Accuracy: logits after the prompt (cosine / largest difference / greedy tokens agreeing of 32), the same prompt token ids on both sides, llama.cpp `230c2d5d` Metal with flash attention; the top token was the same everywhere.
+
+| model, prompt (tokens) | brisk q8 vs llama.cpp q8_0 | brisk f16 vs llama.cpp f16 | brisk q8 vs brisk f16 | llama.cpp q8_0 vs its f16 |
+|---|---|---|---|---|
+| Qwen4, code (20) | 0.998237 / 0.51 / 32 | 0.994715 / 0.60 / 32 | 0.997682 / 0.42 / 32 | 0.999993 / 0.028 / 32 |
+| Qwen4, prompt512 (497) | 0.973154 / 3.31 / 32 | 0.987085 / 3.52 / 32 | 0.995232 / 1.67 / 32 | 0.984544 / 2.55 / 32 |
+| Qwen4, 4,872 | 0.996065 / 1.25 / 13 | 0.996400 / 1.29 / 24 | 0.998790 / 0.58 / 13 | 0.998030 / 0.83 / 32 |
+| Inkling, code (24) | 0.999608 / 0.52 / 32 | | 0.999542 / 0.53 / 32 | 0.999936 / 0.22 / 32 |
+| Inkling, prompt512 (532) | 0.998956 / 0.69 / 32 | 0.998304 / 0.79 / 32 | 0.996289 / 1.08 / 32 | 0.998852 / 0.80 / 32 |
+| Inkling, 5,296 (the sliding layers' rings wrap) | 0.998056 / 0.90 / 22 | 0.988526 / 1.40 / 22 | 0.999610 / 0.51 / 30 | 0.992186 / 1.07 / 32 |
+
+A build whose half-precision writers stored the q8_0-rounded values gave prompt logits bit-identical to `--kv q8` on all six. With the prediction head (`--draft`), greedy output equals plain `--kv q8` over 128 tokens on three prompts.
+
+Memory (`brisk info --memory`, GPU; cache, then the session's total):
+
+| | f16 | q8 |
+|---|---|---|
+| Qwen4, 32,768 tokens | 0.94 / 21.93 GB | 0.65 / 21.70 GB |
+| Qwen4, 131,072 | 3.40 / 26.73 GB | 2.23 / 25.81 GB |
+| Inkling, 32,768 | 1.25 / 17.98 GB | 0.67 / 17.52 GB |
+| Inkling, 262,144 | 8.25 / 24.98 GB | 4.39 / 22.12 GB |
+
+(Qwen4's cache does not halve: 0.32 GB of it at 32k is the indexer's float keys. The widened copy for prompt batches is scratch: one layer's keys and values for Qwen4, one slot's for Inkling.)
+
+Speed (tokens/s, medians of 3, f16 and q8 alternating, 20 s pauses, `caffeinate -dims`): no gain. Qwen4: prompt 512 292.6 / 292.7, generation 23.2 / 23.1, prompt of 15,873 208.7 / 204.2, generation after it 18.1 / 17.5. Inkling: 161.3 / 161.3, 18.1 / 18.0, prompt of 17,024 101.9 / 101.3, generation after it 13.5 / 13.6. At 8.6k positions attention is about 6 of Inkling's 61 ms a token and limited by arithmetic rather than bytes; Qwen4's sparse attention reads few positions, and its decode attention is slower reading q8_0 (3.34 against 3.03 ms a token). The cache type is for memory: a long context that fits.
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |

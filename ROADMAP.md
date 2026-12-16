@@ -231,6 +231,12 @@ A coding agent built into brisk (2026-12-11), chosen over pointing an existing a
 
 Open: trimming or summarising a full context; a sandbox for `run`; tool calls of one turn run concurrently; speculative decoding with sampling (rejection sampling), so `--draft` can keep the published temperatures; more and harder tasks before reading much into the comparison.
 
+## The 8-bit K/V cache (`--kv`) — done for Qwen4 and Inkling 2 on the GPU (2026-12-15)
+
+`--kv auto|f16|q8` on `generate`, `serve` and `agent`: the GPU's K/V cache in ggml's q8_0 for Qwen4 and Inkling 2 (llama.cpp's `-ctk q8_0 -ctv q8_0`), checked against llama.cpp's q8_0 cache (`bench/RESULTS.md`). The cache-touching kernels (`qk_norm_rope`, `attention_small`, `ink_qkv`, `ink_attention`) are templates over halves and q8_0 blocks, the half instantiations under their old names (default output byte-identical); prompt batches read a layer's rows widened to halves by `kv_widen_q8`. `auto`, the default, takes q8_0 only where it changes whether the session fits. Halves the cache's memory and nothing else: generation at 16k positions is no faster (Inkling) or 3% slower (Qwen4), attention not being bound by the cache's bytes on either. With it the memory check became two-tier: on macOS the free memory is counted as Activity Monitor does (the free, inactive and file-backed counts overlapped, so the old sum counted pages twice: 34.5 GB "available" on a 32 GB machine), refusing past what the process could have with other programs' memory compressed or swapped out, warning between the two.
+
+Open: the CPU's cache, the other families (the same kernels serve Qwen3, Gemma and Llama, so mostly a matter of allowing them and checking), q8_0 for Qwen4's indexer keys, a smaller widened copy for Inkling's prompt batches (chunked), the decode kernels' 3% on Qwen4.
+
 ## Housekeeping notes
 
 - `bench/run_mac_sweep.sh` produces the Summary table in one run; the 2026-10-26 run was on battery (both engines ~10% low) and stopped at Mistral 7B, whose llama-bench CPU run did not finish in two hours. Rerun plugged in.
