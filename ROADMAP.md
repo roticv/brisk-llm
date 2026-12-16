@@ -229,13 +229,19 @@ A coding agent built into brisk (2026-12-11), chosen over pointing an existing a
 
 **Interactive use** (2026-12-14): at a terminal the task may be left out (asked for after loading); Ctrl-C stops the model at the next token, a command (its process group killed), or a prompt between 512-token batches, and returns to the prompt with the turn closed as the template closes it (the cache stays the full render; the model is told it was interrupted); two Ctrl-C within a second exit; multi-line messages by a trailing backslash or bracketed paste; `/help`, `/exit` (`agent/input.rs`: a SIGINT handler that only sets a flag, input read from the descriptor in cooked mode). Tried for real on Qwen4 (also with its prediction head) and Inkling under a pty.
 
-Open: trimming or summarising a full context; a sandbox for `run`; tool calls of one turn run concurrently; speculative decoding with sampling (rejection sampling), so `--draft` can keep the published temperatures; more and harder tasks before reading much into the comparison.
+Open: trimming or summarising a full context; a sandbox for `run`; tool calls of one turn run concurrently; more and harder tasks before reading much into the comparison.
 
 ## The 8-bit K/V cache (`--kv`) — done for Qwen4 and Inkling 2 on the GPU (2026-12-15)
 
 `--kv auto|f16|q8` on `generate`, `serve` and `agent`: the GPU's K/V cache in ggml's q8_0 for Qwen4 and Inkling 2 (llama.cpp's `-ctk q8_0 -ctv q8_0`), checked against llama.cpp's q8_0 cache (`bench/RESULTS.md`). The cache-touching kernels (`qk_norm_rope`, `attention_small`, `ink_qkv`, `ink_attention`) are templates over halves and q8_0 blocks, the half instantiations under their old names (default output byte-identical); prompt batches read a layer's rows widened to halves by `kv_widen_q8`. `auto`, the default, takes q8_0 only where it changes whether the session fits. Halves the cache's memory and nothing else: generation at 16k positions is no faster (Inkling) or 3% slower (Qwen4), attention not being bound by the cache's bytes on either. With it the memory check became two-tier: on macOS the free memory is counted as Activity Monitor does (the free, inactive and file-backed counts overlapped, so the old sum counted pages twice: 34.5 GB "available" on a 32 GB machine), refusing past what the process could have with other programs' memory compressed or swapped out, warning between the two.
 
 Open: the CPU's cache, the other families (the same kernels serve Qwen3, Gemma and Llama, so mostly a matter of allowing them and checking), q8_0 for Qwen4's indexer keys, a smaller widened copy for Inkling's prompt batches (chunked), the decode kernels' 3% on Qwen4.
+
+## Speculative decoding with sampling — done (2026-12-16)
+
+`--draft` no longer needs greedy decoding (`generate`, `agent`): guesses are point masses checked by `Sampler::sample_guessed` (taken with the probability the processed distribution gives them, otherwise a draw from the rest), so the output keeps plain sampling's distribution, checked by chi-square tests against exact probabilities and end to end (`bench/RESULTS.md`). The agent drafts at the published temperatures. Qwen4's prediction head gains about 30% in `generate` (93-95% of guesses taken at T 1.0); lookup's 5 guesses lose on fresh text under sampling, and Inkling has no drafter that pays: its DSpark head, measured in llama.cpp on the M4, is no faster than no drafter.
+
+Open: `brisk serve` drafting; fewer lookup guesses by default when sampling (2 gained on Inkling's repeat prompt where 5 lost).
 
 ## Housekeeping notes
 

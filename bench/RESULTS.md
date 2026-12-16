@@ -213,6 +213,35 @@ Memory (`brisk info --memory`, GPU; cache, then the session's total):
 
 Speed (tokens/s, medians of 3, f16 and q8 alternating, 20 s pauses, `caffeinate -dims`): no gain. Qwen4: prompt 512 292.6 / 292.7, generation 23.2 / 23.1, prompt of 15,873 208.7 / 204.2, generation after it 18.1 / 17.5. Inkling: 161.3 / 161.3, 18.1 / 18.0, prompt of 17,024 101.9 / 101.3, generation after it 13.5 / 13.6. At 8.6k positions attention is about 6 of Inkling's 61 ms a token and limited by arithmetic rather than bytes; Qwen4's sparse attention reads few positions, and its decode attention is slower reading q8_0 (3.34 against 3.03 ms a token). The cache type is for memory: a long context that fits.
 
+### Speculative decoding with sampling: Qwen4 and Inkling 2 on the M4's GPU (2026-12-16)
+
+`--draft` with temperature sampling (`generate`, `agent`): each guess is taken with the probability the sampler's distribution (after temperature, top-k and top-p) gives it, otherwise a token is drawn from that distribution without the guess; with every guess taken the last row gives one more. The output is distributed exactly as plain sampling's (`Sampler::sample_guessed`; for a given seed the text differs). Checks: unit tests against exact sequence probabilities (a fake target, 100,000 seeds per scenario, untruncated, unsorted, top-k/top-p with guesses the cut rules out, peaked rows where every guess is taken: chi-square under the p = 1e-6 critical value in all; dropping the guess's exclusion on rejection fails it at 21,804 against 776); Qwen3-0.6B, 400 plain runs against 400 drafted with disjoint seeds, a two-sample chi-square per position (smallest p 0.046 of 24 informative positions at T 1.5, 0.19 at T 1 top-k 20). Greedy and plain sampling unchanged: 92 of 92 token streams identical to the previous build (4 small files x CPU/GPU x 2 prompts x greedy, two sampled configurations and greedy lookup at 5 and 2 guesses; a draft model; Qwen4 with its head at 1 and 2 guesses and sampled; Inkling greedy lookup and sampled).
+
+`generate --gpu -n 200`, tokens/s, medians of 3 seeds, configurations alternating (Qwen4 T 1.0 top-p 0.95 top-k 20; Inkling T 1.0 untruncated); guesses accepted in brackets:
+
+| model, prompt | no draft | lookup (5 guesses) | MTP head, 1 guess | MTP head, 2 |
+|---|---|---|---|---|
+| Qwen4, palindrome | 23.0 | 18.5 (17%) | 30.3 (93%) | 28.4 (73%) |
+| Qwen4, repeat the code | 22.5 | 29.1 (59%) | 30.5 (95%) | 30.4 (80%) |
+| Inkling, palindrome | 14.4 | 11.1 (15%) | | |
+| Inkling, repeat the code | 14.2 | 11.8 (14%) | | |
+
+Inkling, repeat prompt, `-n 600`: no draft 12.8, lookup 10.9 (34%), lookup with 2 guesses 14.5 (51%). Sampled guesses survive less often than greedy ones, so a round's expected gain is smaller and lookup's 5 guesses lose to no draft on fresh text.
+
+`brisk agent`, the 5 bench tasks once each at the published sampling (T 1.0):
+
+| | passed | wall s | generated | tokens/s | guesses accepted |
+|---|---|---|---|---|---|
+| Inkling | 5/5 | 1398 | 16,019 | 13.4 | |
+| Inkling, lookup | 5/5 | 1632 | 17,512 | 11.9 | 3,718 of 11,200 |
+| Qwen4 | 5/5 | 387 | 4,959 | 20.2 | |
+| Qwen4, lookup | 4/5 | 436 | 4,730 | 18.7 | 1,375 of 3,916 |
+| Qwen4, MTP head | 5/5 | 518 | 7,397 | 22.6 | 3,471 of 3,933 |
+
+(Wall time follows the tokens and steps, which vary with the seed; the failure is the model's, not the engine's.)
+
+Inkling's own drafter (DSpark: 3 layers reading the target's hidden states, block 8) is not in brisk; measured in unsloth's llama.cpp (branch `inkling2-dspark-0a9105de4`, Metal, flash attention), the same rendered prompt, 400 tokens at T 1.0 untruncated, 3 seeds: no drafter 16.9 tokens/s; DSpark (Q8_0, 0.50 GB) 2 guesses 16.3 (49-60% accepted), 3 guesses 15.2; the older padded-vocabulary file 13.9 and 13.3. On the M4's GPU a verification batch costs nearly as much as a token and half the guesses fail under sampling, so it gains nothing; not ported. (brisk on the same runs: 14.2, the generate sampler sorting the 200,000 logits for top-k 0; 16.4 greedy.)
+
 ### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
 
 | File | brisk | llama.cpp |
