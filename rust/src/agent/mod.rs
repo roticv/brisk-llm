@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use brisk_engine::engine::Engine;
 use brisk_engine::sampler::{Sampler, SamplerConfig};
-use brisk_engine::speculative::{Drafter, HeadDrafter, LookupDrafter, ModelDrafter, Speculator};
+use brisk_engine::speculative::Speculator;
 
 use crate::chat::json::{self, Json};
 use crate::chat::{self, ChatFile, Format};
@@ -31,7 +31,6 @@ use crate::gguf::{Gguf, Value};
 use crate::memory::{KvChoice, resolve_kv};
 use crate::metal::MetalBackend;
 use crate::model;
-use crate::model_config::{Architecture, KvType};
 use crate::server::generate::{Fed, Generated, Splitter, tool_calls_of};
 use crate::server::request::Request;
 use crate::tokenizer::{Token, Tokenizer};
@@ -474,14 +473,7 @@ impl Interrupt for CtrlC {
     }
 }
 
-/// A speculative-decoding setup.
-pub struct Draft {
-    pub drafter: Box<dyn Drafter>,
-    pub tokens: usize,
-    pub back_off: bool,
-    /// A prediction head (it follows the target's batches itself).
-    pub head: bool,
-}
+pub use crate::draft::Draft;
 
 /// The agent over a session.
 pub struct Agent<'a> {
@@ -635,7 +627,11 @@ impl<'a> Agent<'a> {
         if self.kv.cached.len() > plan.keep {
             self.session.rollback(plan.keep).map_err(engine_error)?;
             if let Some(d) = self.draft.as_mut() {
-                d.drafter.observe(&*self.session, &[]).map_err(engine_error)?;
+                // The drafter forgets what was dropped (a prediction head: follows the target).
+                self.drafter_seen = self.drafter_seen.min(plan.keep);
+                d.drafter
+                    .truncate(&*self.session, self.drafter_seen)
+                    .map_err(engine_error)?;
             }
         }
         // A recurrent model may only be able to restart: what it lost is evaluated again.
@@ -806,7 +802,8 @@ impl<'a> Agent<'a> {
                         first,
                         d.tokens,
                         d.back_off,
-                    );
+                    )
+                    .limit(self.context);
                     'turn: loop {
                         if produced.len() >= limit {
                             cut = true;
@@ -833,12 +830,13 @@ impl<'a> Agent<'a> {
                 let want = turn_start + produced.len();
                 if pos > want {
                     self.session.rollback(want).map_err(engine_error)?;
-                    // A prediction head follows the target's batches, but learns of a rollback
-                    // only when told: before the next batch (the next prefill).
-                    d.drafter.observe(&*self.session, &[]).map_err(engine_error)?;
                 } else if pos < want {
                     self.session.eval(&produced[pos - turn_start..]).map_err(engine_error)?;
                 }
+                // The drafter has observed every token settled, the turn's end among them: it
+                // keeps the turn's tokens only. (A prediction head follows the target's batches,
+                // but learns of a rollback only when told.)
+                d.drafter.truncate(&*self.session, want).map_err(engine_error)?;
             }
         }
         let in_call = split.in_call();
@@ -1235,59 +1233,20 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
     let kv = resolve_kv(file, &config, o.gpu, context, o.kv, "agent").or_else(fail)?;
     let model = Arc::new(model::load(&files, !o.gpu).or_else(fail)?);
     let mut session = session_for(metal, o.gpu, &files, &model, o.threads, context, kv)?;
-    let mut draft = None;
-    if !o.draft.is_empty() {
-        if o.draft == "lookup" {
-            draft = Some(Draft {
-                drafter: Box::new(LookupDrafter::new()),
-                tokens: if o.draft_tokens != 0 { o.draft_tokens } else { 5 },
-                back_off: true,
-                head: false,
-            });
-        } else {
-            let draft_files = Arc::new(open_files(&o.draft)?);
-            let draft_model = Arc::new(model::load(&draft_files, !o.gpu).or_else(fail)?);
-            let dc = &draft_model.config;
-            if dc.vocab_size != model.config.vocab_size {
-                return fail("the draft model's vocabulary differs from the target's");
-            }
-            if dc.mtp {
-                if config.architecture != Architecture::Qwen4 || dc.residual_dim() != config.residual_dim() {
-                    return fail("the prediction head does not belong to this model");
-                }
-                // (its one layer's cache stays in halves)
-                let head = session_for(
-                    metal,
-                    o.gpu,
-                    &draft_files,
-                    &draft_model,
-                    o.threads,
-                    context,
-                    KvType::F16,
-                )?;
-                draft = Some(Draft {
-                    drafter: Box::new(HeadDrafter::new(
-                        &mut *session,
-                        head,
-                        config.residual_dim() as usize,
-                        config.vocab_size as usize,
-                    )),
-                    tokens: if o.draft_tokens != 0 { o.draft_tokens } else { 1 },
-                    back_off: false,
-                    head: true,
-                });
-            } else {
-                draft = Some(Draft {
-                    drafter: Box::new(
-                        ModelDrafter::new(Arc::clone(&draft_model), o.threads, context).or_else(|e| fail(e.0))?,
-                    ),
-                    tokens: if o.draft_tokens != 0 { o.draft_tokens } else { 5 },
-                    back_off: true,
-                    head: false,
-                });
-            }
-        }
-    }
+    let draft = if o.draft.is_empty() {
+        None
+    } else {
+        Some(crate::draft::load(
+            &o.draft,
+            o.draft_tokens,
+            &mut *session,
+            &model,
+            metal,
+            o.gpu,
+            o.threads,
+            context,
+        )?)
+    };
     let load_seconds = wall.elapsed().as_secs_f64();
     let mut agent = Agent::new(
         &mut *session,

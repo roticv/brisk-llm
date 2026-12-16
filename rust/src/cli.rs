@@ -12,7 +12,7 @@ use std::time::Instant;
 use brisk_engine::engine::Engine;
 use brisk_engine::sampler::{Sampler, SamplerConfig};
 use brisk_engine::session::Session;
-use brisk_engine::speculative::{Drafter, HeadDrafter, LookupDrafter, ModelDrafter, Speculator};
+use brisk_engine::speculative::Speculator;
 use brisk_kernels::dispatch;
 use libc::{c_char, c_double, c_int, c_uint};
 
@@ -22,7 +22,7 @@ use crate::gguf::{Array, Type, Value, tensor_type_name, type_name};
 use crate::memory::{KvChoice, auto_kv, check_memory, estimate_memory, estimate_memory_kv, gb, resolve_kv};
 use crate::metal::MetalBackend;
 use crate::model;
-use crate::model_config::{Architecture, KvType};
+use crate::model_config::KvType;
 use crate::model_files::{MappedFile, ModelFiles, clear_errno};
 use crate::tokenizer::{Token, Tokenizer};
 use crate::{audio, catalog, image, multimodal, projector, server};
@@ -787,51 +787,20 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     let mut session = session_for(metal, o.gpu, &files, &model, o.threads, max_context, kv)?;
 
     // The drafter is made before the prompt is evaluated: a prediction head follows every batch.
-    let mut drafter: Option<Box<dyn Drafter>> = None;
-    let mut draft_tokens = if o.draft_tokens != 0 { o.draft_tokens } else { 5 };
-    let mut back_off = true; // plain rounds after a round of rejected guesses
-    if !o.draft.is_empty() {
-        if o.draft == "lookup" {
-            drafter = Some(Box::new(LookupDrafter::new()));
-        } else {
-            let draft_files = Arc::new(open_files(&o.draft)?);
-            let draft_model = Arc::new(model::load(&draft_files, !o.gpu).or_fail()?);
-            let dc = &draft_model.config;
-            if dc.vocab_size != model.config.vocab_size {
-                return fail("the draft model's vocabulary differs from the target's");
-            }
-            if dc.mtp {
-                // The target's own multi-token prediction head.
-                if config.architecture != Architecture::Qwen4 || dc.residual_dim() != config.residual_dim() {
-                    return fail("the prediction head does not belong to this model");
-                }
-                // (its one layer's cache stays in halves)
-                let head = session_for(
-                    metal,
-                    o.gpu,
-                    &draft_files,
-                    &draft_model,
-                    o.threads,
-                    max_context,
-                    KvType::F16,
-                )?;
-                drafter = Some(Box::new(HeadDrafter::new(
-                    &mut *session,
-                    head,
-                    config.residual_dim() as usize,
-                    config.vocab_size as usize,
-                )));
-                // Its first guess lands ~95% of the time, the ones chained after it ~45%: on both
-                // backends one guess per round was fastest (Qwen4: GPU 21.5 to 25.3 tokens/s).
-                draft_tokens = if o.draft_tokens != 0 { o.draft_tokens } else { 1 };
-                back_off = false; // a miss costs one more token in the verifying batch
-            } else {
-                drafter = Some(Box::new(
-                    ModelDrafter::new(Arc::clone(&draft_model), o.threads, max_context).or_fail()?,
-                ));
-            }
-        }
-    }
+    let mut draft = if o.draft.is_empty() {
+        None
+    } else {
+        Some(crate::draft::load(
+            &o.draft,
+            o.draft_tokens,
+            &mut *session,
+            &model,
+            metal,
+            o.gpu,
+            o.threads,
+            max_context,
+        )?)
+    };
 
     if o.warmup {
         // Like llama-bench: an untimed pass first, so the timed one sees warmed
@@ -857,7 +826,8 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
     let mut generated: Vec<Token> = Vec::new();
     let mut printer = Printer::default();
 
-    if let Some(drafter) = drafter.as_deref_mut() {
+    if let Some(d) = draft.as_mut() {
+        let drafter = &mut *d.drafter;
         let generate_start = Instant::now();
         drafter.observe(&*session, &prompt).or_fail()?;
         // The first token comes from the prompt's logits, as without a drafter; it is
@@ -875,7 +845,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
             }
             drafter.observe(&*session, &[first]).or_fail()?;
         }
-        let mut speculator = Speculator::new(&mut *session, drafter, &mut sampler, first, draft_tokens, back_off);
+        let mut speculator = Speculator::new(&mut *session, drafter, &mut sampler, first, d.tokens, d.back_off);
         while !done && generated.len() < o.max_tokens {
             for next in speculator.step().or_fail()? {
                 if (o.stop_at_end && tokenizer.is_end_of_generation(next)) || generated.len() >= o.max_tokens {

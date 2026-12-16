@@ -17,6 +17,7 @@ pub mod catalog;
 pub mod chat;
 mod cio;
 pub mod cli;
+pub mod draft;
 pub mod gguf;
 pub mod image;
 pub mod memory;

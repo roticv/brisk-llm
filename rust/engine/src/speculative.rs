@@ -25,6 +25,9 @@ pub trait Drafter {
     fn observe(&mut self, target: &dyn Engine, tokens: &[Token]) -> Result<()>;
     /// Up to `count` guesses for the tokens following everything observed so far.
     fn draft(&mut self, target: &dyn Engine, count: usize) -> Result<Vec<Token>>;
+    /// The target rolled back: what was observed is now its first `len` tokens
+    /// (at most what was observed), as if the rest had never been.
+    fn truncate(&mut self, target: &dyn Engine, len: usize) -> Result<()>;
 }
 
 /// Guesses with a smaller model of the same tokenizer, decoding greedily.
@@ -76,6 +79,21 @@ impl Drafter for ModelDrafter {
             return error("the draft model could not roll back its guesses");
         }
         Ok(guesses)
+    }
+
+    fn truncate(&mut self, _target: &dyn Engine, len: usize) -> Result<()> {
+        // Observed: the session's tokens, then the pending ones.
+        let evaluated = self.session.position();
+        if len >= evaluated {
+            self.pending.truncate(len - evaluated);
+            return Ok(());
+        }
+        self.pending.clear();
+        self.session.rollback(len)?;
+        if self.session.position() != len {
+            return error("the draft model could not roll back");
+        }
+        Ok(())
     }
 }
 
@@ -261,6 +279,11 @@ impl Drafter for HeadDrafter {
         s.head.rollback(base)?; // the head re-evaluates these positions with the target's rows
         Ok(guesses)
     }
+
+    fn truncate(&mut self, target: &dyn Engine, _len: usize) -> Result<()> {
+        // The head follows the target's batches, so the target's position is what counts.
+        lock(&self.state).sync(target.position())
+    }
 }
 
 /// Guesses by finding the most recent earlier occurrence of the last few
@@ -306,6 +329,11 @@ impl Drafter for LookupDrafter {
     fn draft(&mut self, _target: &dyn Engine, count: usize) -> Result<Vec<Token>> {
         Ok(self.guesses(count))
     }
+
+    fn truncate(&mut self, _target: &dyn Engine, len: usize) -> Result<()> {
+        self.history.truncate(len);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -330,6 +358,8 @@ pub struct Speculator<'a> {
     last_backoff: usize,
     stats: SpeculativeStats,
     batch: Vec<Token>,
+    /// The positions the target may hold (its context): guesses past it are not made.
+    limit: usize,
 }
 
 impl<'a> Speculator<'a> {
@@ -360,7 +390,15 @@ impl<'a> Speculator<'a> {
             last_backoff: 0,
             stats: SpeculativeStats::default(),
             batch: Vec::new(),
+            limit: usize::MAX,
         }
+    }
+
+    /// Makes no more guesses than fit in `positions` (the target's context): a
+    /// round evaluates the carry and its guesses.
+    pub fn limit(mut self, positions: usize) -> Self {
+        self.limit = positions;
+        self
     }
 
     /// Runs one round and returns the tokens it settled: the accepted guesses
@@ -379,7 +417,8 @@ impl<'a> Speculator<'a> {
             self.stats.plain += 1;
             return Ok(settled);
         }
-        let guesses = self.drafter.draft(&*self.target, self.draft_tokens)?;
+        let room = self.limit.saturating_sub(self.target.position() + 1);
+        let guesses = self.drafter.draft(&*self.target, self.draft_tokens.min(room))?;
         let base = self.target.position(); // the carry token goes here
 
         self.batch.clear();
@@ -549,6 +588,10 @@ mod tests {
     impl Drafter for Guesser {
         fn observe(&mut self, _target: &dyn Engine, tokens: &[Token]) -> Result<()> {
             self.history.extend_from_slice(tokens);
+            Ok(())
+        }
+        fn truncate(&mut self, _target: &dyn Engine, len: usize) -> Result<()> {
+            self.history.truncate(len);
             Ok(())
         }
         fn draft(&mut self, _target: &dyn Engine, count: usize) -> Result<Vec<Token>> {
@@ -746,5 +789,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_truncated_lookup_drafter_forgets_what_was_dropped() {
+        let target = Fixed {
+            tokens: Vec::new(),
+            peaked: false,
+            logits: Vec::new(),
+        };
+        // "4 5 6 | 4 5 9" with the second "9" taken back and "6" observed instead.
+        let mut d = LookupDrafter::new();
+        d.observe(&target, &[4, 5, 6, 4, 5, 9]).unwrap();
+        d.truncate(&target, 5).unwrap();
+        d.observe(&target, &[6, 4, 5]).unwrap();
+        let mut fresh = LookupDrafter::new();
+        fresh.observe(&target, &[4, 5, 6, 4, 5, 6, 4, 5]).unwrap();
+        assert_eq!(d.history, fresh.history);
+        assert_eq!(d.draft(&target, 2).unwrap(), [6, 4]);
     }
 }
