@@ -155,9 +155,11 @@ def main():
         import signal
         got = []
         def stream():  # appends each event as it arrives, so the signal can wait for the first
-            body = {"messages": [{"role": "user", "content": "Count slowly from one to two hundred in words."}],
-                    "temperature": 0, "enable_thinking": False, "max_tokens": 600, "stream": True}
-            req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(),
+            # A continuation that counts on to max_tokens on every kernel set: a chat answer to
+            # "count to two hundred" ended after 21 tokens with the dotprod and generic kernels
+            # (CI's M1), before a slow runner's client had seen 4 events, and finished "stop".
+            body = {"prompt": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10,", "temperature": 0, "max_tokens": 600, "stream": True}
+            req = urllib.request.Request(URL + "/v1/completions", data=json.dumps(body).encode(),
                                          headers={"Content-Type": "application/json"})
             for line in urllib.request.urlopen(req, timeout=120):
                 line = line.decode().strip()
