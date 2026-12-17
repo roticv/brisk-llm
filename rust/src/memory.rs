@@ -181,11 +181,11 @@ pub fn estimate_memory_kv(
         }
         if c.architecture == Architecture::Qwen4 {
             // The streams, the mixers' and the n-gram embedding's rows (float and half), and per
-            // assignment the expert inputs (float and half), the gated rows and the outputs.
+            // assignment the expert inputs (float: the per-row gemv's), the gated rows and the outputs.
             let assignments = batch * c.expert_used as usize;
             e.scratch += batch
                 * (26 * c.residual_dim() as usize + 6 * c.hc_rank as usize + 10 * embd + 4 * c.expert_count as usize);
-            e.scratch += assignments * (10 * embd + 6 * c.expert_ff as usize);
+            e.scratch += assignments * (8 * embd + 6 * c.expert_ff as usize);
         }
     }
     e

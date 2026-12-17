@@ -172,6 +172,7 @@ impl StandaloneMatmul {
                 write_half: 0,
                 expert_bytes: 0,
                 split: 0,
+                gather: 0,
             };
             bytes(enc, &p, 3);
             set(enc, out, 4);

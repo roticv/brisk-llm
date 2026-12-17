@@ -20,6 +20,8 @@ pub struct MatmulParams {
     /// Tiled, storing, without a half copy: rows from `split` on go to the half
     /// output's buffer as floats (0: none).
     pub split: u32,
+    /// Grouped: activation row t is row `rows_of[t]` of the input (buffer 8), not row t.
+    pub gather: u32,
 }
 
 #[repr(C)]

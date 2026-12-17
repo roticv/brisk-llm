@@ -34,6 +34,7 @@ struct MatmulParams {
     uint expert_bytes;  // grouped tile (kGrouped): bytes of one expert's matrix in the stacked tensor
     uint split;         // tiled, with kStore and no half copy: rows from `split` on go to out_half's buffer as floats,
                         // (rows - split) a token (Qwen4's mixer: its down projection, then its inject rows); 0: none
+    uint gather;        // grouped: activation row t is row rows_of[t] of x (the assignment's token), not row t
 };
 
 // Up to three matrices sharing the same input, multiplied in one dispatch so
@@ -1607,8 +1608,8 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
                            device float* out [[buffer(2)]], constant MatmulParams& p [[buffer(3)]],
                            device const float* aux [[buffer(4)]], device half* out_half [[buffer(5)]],
                            device const uint4* tiles [[buffer(6)]], device const uint* tile_count [[buffer(7)]],
-                           uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                           uint sg [[simdgroup_index_in_threadgroup]]) {
+                           device const uint* rows_of [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half4 shared4[2 * 64 * 32 / 4];  // declared as half4 for the alignment of the vector stores
     threadgroup half* sa =
             (threadgroup half*)shared4;   // weights: block (kb, rb) at 64 * (kb * 8 + rb), [k % 8][row % 8]
@@ -1657,7 +1658,9 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
                                                : subblock_row_bytes(kTileFormat, p.cols);
     // (a last partial tile reads the last row again for the rows past the matrix)
     device const uchar* wrow = w + expert + (ulong)min(row0 + r, p.rows - 1) * row_bytes;
-    device const half4* xsrc = (device const half4*)(x + (t0 + (valid ? t : 0)) * p.cols + k0);
+    const uint xrow = t0 + (valid ? t : 0);
+    const uint xsource = kIsGrouped && p.gather != 0 ? rows_of[xrow] : xrow;
+    device const half4* xsrc = (device const half4*)(x + (ulong)xsource * p.cols + k0);
     threadgroup half* wdst = sa + 64 * ((high * 2) * 8 + r / 8) + r % 8;  // k = high * 16, then + 8 per block
     threadgroup half4* xdst = (threadgroup half4*)(sb + 64 * ((t / 8) * 4 + k0 / 8) + 8 * (t % 8) + k0 % 8);
     const uint shift = high * 4;
@@ -2404,17 +2407,17 @@ kernel void hc_combine(device float* h [[buffer(0)]], device const float* inject
 
 // The mixture of experts. moe_route: per token, softmax over the router's
 // logits, the top `used` renormalised (the sum clamped as llama.cpp does), and
-// the shared expert's scale sigmoid(shared_w . x). moe_group: the assignments
+// the shared expert's scale sigmoid(shared_w . x). moe_count, moe_place: the assignments
 // (token, k) sorted by expert (stable), each one's position in that order
 // (slot), and the tiles of at most 32 rows of one expert for the grouped tile
-// multiply. moe_gather copies each assignment's input row; moe_combine sums
+// multiply (which reads each assignment's token row in place); moe_combine sums
 // the weighted expert outputs and the scaled shared expert into o.
 struct MoeParams {
     uint n, experts, used, dim;
-    uint tile;    // moe_group: rows per tile (the grouped tile's tokens)
+    uint tile;    // moe_place: rows per tile (the grouped tile's tokens)
     uint direct;  // moe_route: also lay the assignments out in their own order (token t's k-th
                   // at t * used + k: expert, weight, slot, input row), for the per-row gemv
-                  // of a few tokens, which needs neither moe_group's sort nor moe_gather
+                  // of a few tokens, which needs no grouping
 };
 
 // NaN by its bits: the library is compiled with fast math, under which isnan() and
@@ -2531,61 +2534,79 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device const flo
     }
 }
 
-// One threadgroup of 256 threads.
-kernel void moe_group(device const uint* choice [[buffer(0)]], device const float* weight [[buffer(1)]],
-                      device uint* assign_token [[buffer(2)]], device float* assign_weight [[buffer(3)]],
-                      device uint* slot [[buffer(4)]], device uint* assign_expert [[buffer(5)]],
-                      device uint4* tiles [[buffer(6)]], device uint* tile_count [[buffer(7)]],
-                      constant MoeParams& p [[buffer(8)]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup uint count[1024], first[1024];
+// The assignments grouped by expert, in two passes of a threadgroup (256) per
+// expert: moe_count counts each expert's, moe_place lays them out (by expert, then
+// by assignment) with that expert's tiles of at most `tile` rows.
+kernel void moe_count(device const uint* choice [[buffer(0)]], device uint* count [[buffer(1)]],
+                      constant MoeParams& p [[buffer(2)]], uint e [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
     const uint total = p.n * p.used;
-    for (uint e = tid; e < p.experts; e += 256) {
-        uint c = 0;
-        for (uint a = 0; a < total; ++a) {
-            c += choice[a] == e ? 1 : 0;
-        }
-        count[e] = c;
+    uint c = 0;
+    for (uint a = tid; a < total; a += 256) {
+        c += choice[a] == e ? 1 : 0;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sum = group_sum(float(c), scratch, lane, sg);  // exact: below 2^24
     if (tid == 0) {
-        uint running = 0, nt = 0;
-        for (uint e = 0; e < p.experts; ++e) {
-            first[e] = running;
-            for (uint s = 0; s < count[e]; s += p.tile) {  // the grouped tile's tokens
-                tiles[nt++] = uint4(e, running + s, min(p.tile, count[e] - s), 0);
-            }
-            running += count[e];
-        }
-        *tile_count = nt;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < p.experts; e += 256) {
-        if (count[e] == 0) {
-            continue;
-        }
-        uint pos = first[e];
-        for (uint a = 0; a < total; ++a) {
-            if (choice[a] == e) {
-                assign_token[pos] = a / p.used;
-                assign_weight[pos] = weight[a];
-                assign_expert[pos] = e;
-                slot[a] = pos;
-                ++pos;
-            }
-        }
+        count[e] = uint(sum);
     }
 }
 
-kernel void moe_gather(device const float* x [[buffer(0)]], device const uint* assign_token [[buffer(1)]],
-                       device float* out [[buffer(2)]], device half* out_h [[buffer(3)]],
-                       constant MoeParams& p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
-    if (i >= p.n * p.used * p.dim) {
-        return;
+kernel void moe_place(device const uint* choice [[buffer(0)]], device const float* weight [[buffer(1)]],
+                      device uint* assign_token [[buffer(2)]], device float* assign_weight [[buffer(3)]],
+                      device uint* slot [[buffer(4)]], device uint* assign_expert [[buffer(5)]],
+                      device uint4* tiles [[buffer(6)]], device uint* tile_count [[buffer(7)]],
+                      constant MoeParams& p [[buffer(8)]], device const uint* count [[buffer(9)]],
+                      uint e [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    threadgroup uint hits[8];
+    const uint total = p.n * p.used;
+    // The assignments and tiles of the experts before this one.
+    uint before = 0, tiles_before = 0;
+    for (uint f = tid; f < e; f += 256) {
+        before += count[f];
+        tiles_before += (count[f] + p.tile - 1) / p.tile;
     }
-    const uint pos = i / p.dim, d = i % p.dim;
-    const float v = x[(ulong)assign_token[pos] * p.dim + d];
-    out[i] = v;
-    out_h[i] = half(v);
+    const uint first = uint(group_sum(float(before), scratch, lane, sg));
+    const uint first_tile = uint(group_sum(float(tiles_before), scratch, lane, sg));
+    const uint c = count[e];
+    if (e == p.experts - 1 && tid == 0) {
+        *tile_count = first_tile + (c + p.tile - 1) / p.tile;
+    }
+    for (uint k = tid; k * p.tile < c; k += 256) {
+        tiles[first_tile + k] = uint4(e, first + k * p.tile, min(p.tile, c - k * p.tile), 0);
+    }
+    if (c == 0) {
+        return;  // the whole threadgroup
+    }
+    // In assignment order: 256 at a time, each hit placed after the earlier ones.
+    uint base = first;
+    for (uint a0 = 0; a0 < total; a0 += 256) {
+        const uint a = a0 + tid;
+        const uint hit = a < total && choice[a] == e ? 1 : 0;
+        const uint in_sg = simd_prefix_exclusive_sum(hit);
+        const uint sg_hits = simd_sum(hit);
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // the previous round's readers are done
+        if (lane == 0) {
+            hits[sg] = sg_hits;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint earlier = 0, all = 0;
+        for (uint i = 0; i < 8; ++i) {
+            earlier += i < sg ? hits[i] : 0;
+            all += hits[i];
+        }
+        if (hit) {
+            const uint pos = base + earlier + in_sg;
+            assign_token[pos] = a / p.used;
+            assign_weight[pos] = weight[a];
+            assign_expert[pos] = e;
+            slot[a] = pos;
+        }
+        base += all;
+    }
 }
 
 kernel void moe_combine(device float* o [[buffer(0)]], device const float* shared_scale [[buffer(1)]],

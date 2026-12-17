@@ -331,8 +331,8 @@ struct Qwen4Kernels {
     hc_spread: Retained<Pipeline>,
     head_concat: Retained<Pipeline>,
     moe_route: Retained<Pipeline>,
-    moe_group: Retained<Pipeline>,
-    moe_gather: Retained<Pipeline>,
+    moe_count: Retained<Pipeline>,
+    moe_place: Retained<Pipeline>,
     moe_combine: Retained<Pipeline>,
     ngram_gate: Retained<Pipeline>,
     ngram_conv: Retained<Pipeline>,
@@ -373,8 +373,9 @@ struct Scratch {
     moe_expert: Option<Retained<Buffer>>,
     moe_tiles: Option<Retained<Buffer>>,
     moe_tile_count: Option<Retained<Buffer>>,
+    /// moe_count: assignments per expert.
+    moe_counts: Option<Retained<Buffer>>,
     moe_x: Option<Retained<Buffer>>,
-    moe_x_h: Option<Retained<Buffer>>,
     moe_gate: Option<Retained<Buffer>>,
     moe_gate_h: Option<Retained<Buffer>>,
     moe_out: Option<Retained<Buffer>>,
@@ -1510,8 +1511,9 @@ impl Session {
             s.moe_expert = self.make(assignments * 4)?;
             s.moe_tiles = self.make((assignments / EXPERT_TILE as usize + c.expert_count as usize + 1) * 16)?;
             s.moe_tile_count = self.make(4)?;
+            s.moe_counts = self.make(c.expert_count as usize * 4)?;
+            // (the per-row gemv's input rows; a batch's tile reads its tokens' rows in place)
             s.moe_x = self.make(assignments * embd * 4)?;
-            s.moe_x_h = self.make(assignments * embd * 2)?;
             s.moe_gate = self.make(assignments * c.expert_ff as usize * 4)?;
             s.moe_gate_h = self.make(assignments * c.expert_ff as usize * 2)?;
             s.moe_out = self.make(assignments * embd * 4)?;
@@ -1979,6 +1981,7 @@ impl Session {
                     write_half: t.out.h.is_some() as u32,
                     expert_bytes: 0,
                     split: 0,
+                    gather: 0,
                 };
                 p.bytes(&mp, 3);
                 p.set_at(aux.or(t.out.f), aux_offset, 4);
@@ -2754,6 +2757,7 @@ impl Session {
                 write_half: 0,
                 expert_bytes: 0,
                 split: rank as u32,
+                gather: 0,
             };
             p.bytes(&mp, 3);
             p.set_b(s.hc_low.as_deref(), 4);
@@ -2806,10 +2810,12 @@ impl Session {
     }
 
     /// A multiply by one matrix of each assignment's expert (a stack `stride`
-    /// bytes apart), the n_assign rows of `in` sorted by expert (moe_group's
+    /// bytes apart), the n_assign rows of `in` sorted by expert (moe_place's
     /// order). With `up`, w is the gate stack and the result is silu(gate) *
     /// up. Few rows: the gemv, each row picking its expert; a batch: the
-    /// grouped tile over moe_group's tiles.
+    /// grouped tile over moe_place's tiles. With `rows_of` (a batch only), the
+    /// tile reads assignment t's input as row rows_of[t] of `input` (its token's).
+    #[allow(clippy::too_many_arguments)]
     fn encode_experts(
         &self,
         p: &Pass,
@@ -2819,6 +2825,7 @@ impl Session {
         rows: usize,
         cols: usize,
         input: Act,
+        rows_of: Option<&Buffer>,
         n_tokens: usize,
         out: Act,
     ) {
@@ -2826,7 +2833,7 @@ impl Session {
         let s = &self.s;
         let n_assign = n_tokens * c.expert_used as usize;
         if self.tiled(n_tokens) {
-            // moe_group's tiles: at most EXPERT_TILE rows of one expert each.
+            // moe_place's tiles: at most EXPERT_TILE rows of one expert each.
             let max_tiles = n_assign.div_ceil(EXPERT_TILE as usize) + (c.expert_count as usize).min(n_assign);
             let tile = |m: &Buf, m_stride: u32, mode: u32, o: Act| {
                 let pipeline = self.grouped_tiles[kquant_format_id(m.format) as usize]
@@ -2844,12 +2851,14 @@ impl Session {
                     write_half: o.h.is_some() as u32,
                     expert_bytes: m_stride,
                     split: 0,
+                    gather: rows_of.is_some() as u32,
                 };
                 p.bytes(&mp, 3);
                 p.set_b(out.f, 4); // the epilogue's operand: the gate's result
                 p.set_b(o.h.or(input.h), 5);
                 p.set_b(s.moe_tiles.as_deref(), 6);
                 p.set_b(s.moe_tile_count.as_deref(), 7);
+                p.set_b(rows_of.or(s.moe_tiles.as_deref()), 8);
                 p.groups_2d(rows / 64, max_tiles, 128);
             };
             match up {
@@ -2915,7 +2924,6 @@ impl Session {
         let s = &self.s;
         let k4 = self.k4();
         let embd = c.embedding_dim as usize;
-        let n_assign = n * c.expert_used as usize;
         let normed_a = act(&s.normed, &s.normed_h);
         let gate_a = act(&s.gate, &s.gate_h);
         // A few tokens take the per-row gemv, which reads the assignments in their own order:
@@ -2954,7 +2962,13 @@ impl Session {
         p.set_b(s.moe_x.as_deref(), 10);
         p.groups(n, 256);
         if !direct {
-            p.pipeline(&k4.moe_group);
+            // Grouped by expert: a threadgroup per expert counts, then places.
+            p.pipeline(&k4.moe_count);
+            p.set_b(s.moe_choice.as_deref(), 0);
+            p.set_b(s.moe_counts.as_deref(), 1);
+            p.bytes(&mp, 2);
+            p.groups(c.expert_count as usize, 256);
+            p.pipeline(&k4.moe_place);
             p.set_b(s.moe_choice.as_deref(), 0);
             p.set_b(s.moe_weight.as_deref(), 1);
             p.set_b(s.moe_token.as_deref(), 2);
@@ -2964,14 +2978,8 @@ impl Session {
             p.set_b(s.moe_tiles.as_deref(), 6);
             p.set_b(s.moe_tile_count.as_deref(), 7);
             p.bytes(&mp, 8);
-            p.groups(1, 256);
-            p.pipeline(&k4.moe_gather);
-            p.set_b(s.normed.as_deref(), 0);
-            p.set_b(s.moe_token.as_deref(), 1);
-            p.set_b(s.moe_x.as_deref(), 2);
-            p.set_b(s.moe_x_h.as_deref(), 3);
-            p.bytes(&mp, 4);
-            p.dispatch(n_assign * embd);
+            p.set_b(s.moe_counts.as_deref(), 9);
+            p.groups(c.expert_count as usize, 256);
         }
         p.checkpoint("moe_route");
         self.encode_experts(
@@ -2981,7 +2989,9 @@ impl Session {
             Some((&g.up_exps, g.up_stride)),
             c.expert_ff as usize,
             embd,
-            act(&s.moe_x, &s.moe_x_h),
+            // A batch's tile reads each assignment's token row in place (no gather).
+            if direct { act_f(&s.moe_x) } else { normed_a },
+            if direct { None } else { s.moe_token.as_deref() },
             n,
             act(&s.moe_gate, &s.moe_gate_h),
         );
@@ -2993,6 +3003,7 @@ impl Session {
             embd,
             c.expert_ff as usize,
             act(&s.moe_gate, &s.moe_gate_h),
+            None,
             n,
             act_f(&s.moe_out),
         );
@@ -3990,8 +4001,8 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
             hc_spread: pipeline("hc_spread")?,
             head_concat: pipeline("head_concat")?,
             moe_route: pipeline("moe_route")?,
-            moe_group: pipeline("moe_group")?,
-            moe_gather: pipeline("moe_gather")?,
+            moe_count: pipeline("moe_count")?,
+            moe_place: pipeline("moe_place")?,
             moe_combine: pipeline("moe_combine")?,
             ngram_gate: pipeline("ngram_gate")?,
             qsa_store: pipeline("qsa_store")?,

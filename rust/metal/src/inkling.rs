@@ -90,8 +90,8 @@ pub(super) struct InkKernels {
     pub(super) route: Retained<Pipeline>,
     pub(super) situ: Retained<Pipeline>,
     pub(super) combine: Retained<Pipeline>,
-    pub(super) moe_group: Retained<Pipeline>,
-    pub(super) moe_gather: Retained<Pipeline>,
+    pub(super) moe_count: Retained<Pipeline>,
+    pub(super) moe_place: Retained<Pipeline>,
     pub(super) tile_nvfp4: Retained<Pipeline>,
     pub(super) tile_f32: Retained<Pipeline>,
     pub(super) gemv_nvfp4: Retained<Pipeline>,
@@ -121,8 +121,8 @@ impl InkKernels {
             route: pipeline("ink_route")?,
             situ: pipeline("ink_situ")?,
             combine: pipeline("ink_moe_combine")?,
-            moe_group: pipeline("moe_group")?,
-            moe_gather: pipeline("moe_gather")?,
+            moe_count: pipeline("moe_count")?,
+            moe_place: pipeline("moe_place")?,
             tile_nvfp4: tile(8)?,
             tile_f32: tile(9)?,
             gemv_nvfp4: pipeline("ink_gemv_nvfp4")?,
@@ -186,8 +186,9 @@ pub(super) struct Ink {
     expert: B,
     tiles: B,
     tile_count: B,
+    /// moe_count: assignments per expert.
+    counts: B,
     moe_x: B,
-    moe_x_h: B,
     gate_up: B,
     act: B,
     act_h: B,
@@ -477,8 +478,9 @@ impl Session {
         ink.expert = self.make(assignments * 4)?;
         ink.tiles = self.make((assignments / EXPERT_TILE as usize + c.expert_count as usize + 1) * 16)?;
         ink.tile_count = self.make(4)?;
+        ink.counts = self.make(c.expert_count as usize * 4)?;
+        // (the per-row gemv's input rows; a batch's tile reads its tokens' rows in place)
         ink.moe_x = self.make(assignments * embd * f)?;
-        ink.moe_x_h = self.make(assignments * embd * 2)?;
         ink.gate_up = self.make(assignments * 2 * ff * f)?;
         ink.act = self.make(assignments * ff * f)?;
         ink.act_h = self.make(assignments * ff * 2)?;
@@ -809,6 +811,7 @@ impl Session {
     }
 
     /// A multiply by each assignment's expert of a stack (rows sorted by expert for the tile).
+    #[allow(clippy::too_many_arguments)]
     fn ink_experts_mm(
         &self,
         p: &Pass,
@@ -817,6 +820,7 @@ impl Session {
         rows: usize,
         cols: usize,
         input: Act,
+        rows_of: Option<&Buffer>,
         n: usize,
         out: Option<&Buffer>,
     ) {
@@ -841,12 +845,14 @@ impl Session {
                 write_half: 0,
                 expert_bytes: stride,
                 split: 0,
+                gather: rows_of.is_some() as u32,
             };
             p.bytes(&mp, 3);
             p.set_b(out, 4);
             p.set_b(input.h, 5);
             p.set_b(b(&ink.tiles), 6);
             p.set_b(b(&ink.tile_count), 7);
+            p.set_b(rows_of.or(b(&ink.tiles)), 8);
             p.groups_2d(rows / 64, max_tiles, 128);
             return;
         }
@@ -955,7 +961,12 @@ impl Session {
                 tile: EXPERT_TILE,
                 direct: 0,
             };
-            p.pipeline(&ik.moe_group);
+            p.pipeline(&ik.moe_count);
+            p.set_b(b(&ink.choice), 0);
+            p.set_b(b(&ink.counts), 1);
+            p.bytes(&mp, 2);
+            p.groups(c.expert_count as usize, 256);
+            p.pipeline(&ik.moe_place);
             p.set_b(b(&ink.choice), 0);
             p.set_b(b(&ink.weight), 1);
             p.set_b(b(&ink.token), 2);
@@ -965,21 +976,33 @@ impl Session {
             p.set_b(b(&ink.tiles), 6);
             p.set_b(b(&ink.tile_count), 7);
             p.bytes(&mp, 8);
-            p.groups(1, 256);
-            p.pipeline(&ik.moe_gather);
-            p.set_b(normed.f, 0);
-            p.set_b(b(&ink.token), 1);
-            p.set_b(b(&ink.moe_x), 2);
-            p.set_b(b(&ink.moe_x_h), 3);
-            p.bytes(&mp, 4);
-            p.dispatch(n_assign * embd);
+            p.set_b(b(&ink.counts), 9);
+            p.groups(c.expert_count as usize, 256);
         }
         p.checkpoint("moe_route");
-        let moe_x = Act {
-            f: b(&ink.moe_x),
-            h: b(&ink.moe_x_h),
+        // A batch's tile reads each assignment's token row in place (no gather).
+        let (moe_x, rows_of) = if tiled {
+            (normed, b(&ink.token))
+        } else {
+            (
+                Act {
+                    f: b(&ink.moe_x),
+                    h: None,
+                },
+                None,
+            )
         };
-        self.ink_experts_mm(p, &g.gate_up, g.gate_up_stride, 2 * ff, embd, moe_x, n, b(&ink.gate_up));
+        self.ink_experts_mm(
+            p,
+            &g.gate_up,
+            g.gate_up_stride,
+            2 * ff,
+            embd,
+            moe_x,
+            rows_of,
+            n,
+            b(&ink.gate_up),
+        );
         let sp = InkSituParams {
             count: (n_assign * ff) as u32,
             ff: ff as u32,
@@ -999,7 +1022,7 @@ impl Session {
             f: b(&ink.act),
             h: b(&ink.act_h),
         };
-        self.ink_experts_mm(p, &g.down, g.down_stride, embd, ff, act, n, b(&ink.moe_out));
+        self.ink_experts_mm(p, &g.down, g.down_stride, embd, ff, act, None, n, b(&ink.moe_out));
         let cp = InkCombineParams {
             n: n as u32,
             used: used as u32,
