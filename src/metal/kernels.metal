@@ -1640,6 +1640,9 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
     const uint row_blocks = narrow ? 2 : 4;             // 8-row blocks per simdgroup
     const uint st = narrow ? 0 : (sg / 2) * 32;         // this simdgroup's part of the tile: tokens
     const uint sr = narrow ? sg * 16 : (sg % 2) * 32;   // and rows
+    // A grouped tile whose tokens fit in its first half multiplies only that half
+    // (as ggml's mul_mm_id): an expert sees about 16 of a batch's tokens.
+    const bool half_only = narrow && t_end - t0 <= tokens / 2;
     // This thread's weights (row r, the low or high nibbles of the step's
     // block, i.e. k = 0-15 or 16-31) and activation span (token t, columns
     // k0 .. k0 + 15) in each step.
@@ -1723,12 +1726,23 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
             for (uint i = 0; i < row_blocks; ++i) {
                 simdgroup_load(ma[i], sa + 64 * (kb * 8 + sr / 8 + i), 8);
             }
-            for (uint j = 0; j < token_blocks; ++j) {
-                simdgroup_load(mb[j], sb + 64 * ((st / 8 + j) * 4 + kb), 8);
-            }
-            for (uint j = 0; j < token_blocks; ++j) {
-                for (uint i = 0; i < row_blocks; ++i) {
-                    simdgroup_multiply_accumulate(acc[j][i], mb[j], ma[i], acc[j][i]);
+            if (half_only) {
+                for (uint j = 0; j < token_blocks / 2; ++j) {
+                    simdgroup_load(mb[j], sb + 64 * ((st / 8 + j) * 4 + kb), 8);
+                }
+                for (uint j = 0; j < token_blocks / 2; ++j) {
+                    for (uint i = 0; i < row_blocks; ++i) {
+                        simdgroup_multiply_accumulate(acc[j][i], mb[j], ma[i], acc[j][i]);
+                    }
+                }
+            } else {
+                for (uint j = 0; j < token_blocks; ++j) {
+                    simdgroup_load(mb[j], sb + 64 * ((st / 8 + j) * 4 + kb), 8);
+                }
+                for (uint j = 0; j < token_blocks; ++j) {
+                    for (uint i = 0; i < row_blocks; ++i) {
+                        simdgroup_multiply_accumulate(acc[j][i], mb[j], ma[i], acc[j][i]);
+                    }
                 }
             }
         }
