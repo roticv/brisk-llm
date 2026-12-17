@@ -723,15 +723,15 @@ impl<'a> Agent<'a> {
     fn generate(&mut self, mut logits: Vec<f32>) -> Result<Turn> {
         let start = Instant::now();
         let tokenizer = self.tokenizer;
-        let thinking_open = self
-            .kv
-            .cached
-            .last()
-            .and_then(|&t| tokenizer.piece(t))
-            .is_some_and(|p| p == b"<think>" || p == b"<think>\n");
+        // The prompt's end, as text: whether the turn starts inside a reasoning block.
+        let mut tail = Vec::new();
+        for &t in &self.kv.cached[self.kv.cached.len().saturating_sub(4)..] {
+            tail.extend_from_slice(tokenizer.piece(t).unwrap_or(b""));
+        }
+        let reasoning_open = crate::server::generate::open_reasoning(&tail);
         let stop_strings: Vec<Vec<u8>> = Vec::new();
         let hold = self.renderer.format == Format::Llama3;
-        let mut split = Splitter::new(true, thinking_open, true, hold, &stop_strings);
+        let mut split = Splitter::new(true, reasoning_open, true, hold, &stop_strings);
         let mut g = Generated {
             text: Vec::new(),
             reasoning: Vec::new(),

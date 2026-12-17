@@ -442,8 +442,9 @@ pub struct Request {
     pub stream: bool,
     /// A <think> block goes to reasoning_content rather than inline in content.
     pub separate_reasoning: bool,
-    /// The prompt ends inside a <think> block the model continues (Qwen3.5).
-    pub thinking_open: bool,
+    /// The prompt ends inside a reasoning block the model continues: the tag that ends it
+    /// (Qwen3.5 and Qwen4's <think>; Gemma 4's thought channel after tool results).
+    pub reasoning_open: Option<&'static [u8]>,
     /// The request offered tools: <tool_call> blocks (Qwen) are parsed into tool_calls.
     pub tools: bool,
     /// A call is only a call when it names one of these.
@@ -482,7 +483,7 @@ pub fn parse_request(model: &Model, body: &Json, chat: bool) -> Result<Request, 
         let rendered = render_chat_request_with(&model.chat, body, model.projector.map(|_| marker.as_slice()))?;
         image_files = rendered.images;
         let text = rendered.text;
-        r.thinking_open = text.ends_with(b"<think>\n") || text.ends_with(b"<think>"); // Qwen3.5, Qwen4
+        r.reasoning_open = super::generate::open_reasoning(&text);
         r.tools = !rendered.tools.is_empty();
         for t in &rendered.tools {
             // The normalised definition's function name, when it is a string.

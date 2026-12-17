@@ -275,7 +275,7 @@ impl Session {
             accepted: 0,
         };
         let mut sampler = self.engine.sampler(&r.sampler)?;
-        let mut split = Splitter::new(r.separate_reasoning, r.thinking_open, r.tools, r.hold_content, &r.stop);
+        let mut split = Splitter::new(r.separate_reasoning, r.reasoning_open, r.tools, r.hold_content, &r.stop);
         if self.engine.drafting() {
             self.engine.observe_prompt(&r.prompt)?;
             // Feeds a token: false when the answer is over (an end token is not kept).
@@ -365,6 +365,19 @@ impl Session {
     }
 }
 
+/// The tag that ends the reasoning block a prompt ends inside, if it does: Qwen3.5's
+/// and Qwen4's generation prompts open <think>; Gemma 4's, after tool results with
+/// thinking on, open its thought channel (`<|channel>thought\n`).
+pub fn open_reasoning(prompt: &[u8]) -> Option<&'static [u8]> {
+    if prompt.ends_with(b"<think>\n") || prompt.ends_with(b"<think>") {
+        Some(b"</think>")
+    } else if prompt.ends_with(b"<|channel>thought\n") {
+        Some(b"<channel|>")
+    } else {
+        None
+    }
+}
+
 /// What feeding a token to a `Splitter` asks of the generation loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fed {
@@ -408,10 +421,11 @@ pub struct Splitter<'r> {
 }
 
 impl<'r> Splitter<'r> {
-    /// `thinking_open`: the prompt ends inside a reasoning block the model continues.
+    /// `open`: the prompt ends inside a reasoning block the model continues, which
+    /// this tag ends (`open_reasoning`).
     pub fn new(
         separate_reasoning: bool,
-        thinking_open: bool,
+        open: Option<&'static [u8]>,
         tools: bool,
         hold_content: bool,
         stop: &'r [Vec<u8>],
@@ -424,8 +438,8 @@ impl<'r> Splitter<'r> {
             longest_stop: stop.iter().map(Vec::len).max().unwrap_or(0),
             pending: Vec::new(),
             stopped_by_string: false,
-            reasoning: separate_reasoning && thinking_open,
-            reasoning_end: b"</think>",
+            reasoning: separate_reasoning && open.is_some(),
+            reasoning_end: open.unwrap_or(b"</think>"),
             call: false,
             header: false,
             header_text: Vec::new(),
@@ -727,6 +741,25 @@ pub fn tool_calls_of(g: &mut Generated, r: &Request, id: &str) -> Result<Vec<Jso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_may_end_inside_a_reasoning_block() {
+        assert_eq!(
+            open_reasoning(b"<|im_start|>assistant\n<think>\n"),
+            Some(&b"</think>"[..])
+        );
+        assert_eq!(
+            open_reasoning(b"<|im_start|>assistant\n<think>"),
+            Some(&b"</think>"[..])
+        );
+        // Gemma 4 with thinking on, after tool results: its thought channel, already named
+        assert_eq!(
+            open_reasoning(b"<tool_response|><|channel>thought\n"),
+            Some(&b"<channel|>"[..])
+        );
+        assert_eq!(open_reasoning(b"<|turn>model\n"), None);
+        assert_eq!(open_reasoning(b"<think>\n\n</think>\n\n"), None);
+    }
 
     fn image(bytes: &[u8], width: usize, height: usize) -> Arc<RequestImage> {
         Arc::new(RequestImage {
