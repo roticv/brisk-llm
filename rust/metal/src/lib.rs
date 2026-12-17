@@ -19,7 +19,9 @@ mod vision;
 
 pub use audio::AudioEncoder;
 pub use session::Session;
-pub use standalone::{gemv_cold_seconds, gemv_tq2_0_seconds, matmul, matmul_q4_0_seconds, matmul_seconds};
+pub use standalone::{
+    gemv_cold_seconds, gemv_tq2_0_seconds, grouped_seconds, matmul, matmul_q4_0_seconds, matmul_seconds,
+};
 pub use vision::VisionEncoder;
 
 use std::ffi::c_void;
@@ -59,8 +61,8 @@ pub fn available() -> bool {
     MTLCreateSystemDefaultDevice().is_some()
 }
 
-/// Tokens per tile of the grouped expert multiply (the kernel takes 16 or 32;
-/// on Qwen4's 497-token prompt the two were within 1%).
+/// Tokens per tile of the grouped expert multiply (the kernel's thread layout
+/// takes 32: four threads per token row of 128).
 const EXPERT_TILE: u32 = 32;
 
 /// matmul_k splits a row pair's columns over a threadgroup's four simdgroups when the

@@ -339,6 +339,102 @@ pub fn matmul_seconds(
     })
 }
 
+/// For benchmarks: GPU seconds per grouped (mixture-of-experts) tile multiply of
+/// `n` tokens, each routed to `used` distinct experts of `experts` (uniform
+/// random, from `seed`), by rows x cols matrices of `format` (as the session's
+/// expert matmuls on a batch: tiles of at most EXPERT_TILE rows of one expert).
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_seconds(
+    format: WeightFormat,
+    experts: usize,
+    used: usize,
+    rows: usize,
+    cols: usize,
+    n: usize,
+    iterations: usize,
+    seed: u64,
+) -> Result<f64> {
+    autoreleasepool(|_| {
+        let m = StandaloneMatmul::new()?;
+        let id = crate::kquant_format_id(format);
+        let grouped = tile_pipeline(&m.device, &m.library, id, true)?;
+        // The routing: per token `used` distinct experts.
+        let mut state = seed | 1;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut count = vec![0usize; experts];
+        for _ in 0..n {
+            let mut chosen: Vec<usize> = Vec::with_capacity(used);
+            while chosen.len() < used {
+                let e = (next() % experts as u64) as usize;
+                if !chosen.contains(&e) {
+                    chosen.push(e);
+                }
+            }
+            for e in chosen {
+                count[e] += 1;
+            }
+        }
+        let mut tiles: Vec<[u32; 4]> = Vec::new();
+        let mut first = 0usize;
+        for (e, &c) in count.iter().enumerate() {
+            let mut s = 0;
+            while s < c {
+                let k = (c - s).min(crate::EXPERT_TILE as usize);
+                tiles.push([e as u32, (first + s) as u32, k as u32, 0]);
+                s += k;
+            }
+            first += c;
+        }
+        let n_assign = n * used;
+        let stride = matrix_bytes(format, rows, cols);
+        let w = buffer(&m.device, experts * stride)?;
+        fill(&w, 0x37);
+        let half_in = buffer(&m.device, n_assign * cols * 2)?;
+        fill(&half_in, 0);
+        let out = buffer(&m.device, n_assign * rows * 4)?;
+        let tile_buf = buffer_of(&m.device, &tiles)?;
+        let tile_count = buffer_of(&m.device, &[tiles.len() as u32])?;
+        let p = MatmulParams {
+            rows: rows as u32,
+            cols: cols as u32,
+            n: n_assign as u32,
+            mode: STORE,
+            write_half: 0,
+            expert_bytes: stride as u32,
+            split: 0,
+            gather: 0,
+        };
+        let secs = m.run(|enc| {
+            for _ in 0..iterations {
+                enc.setComputePipelineState(&grouped);
+                set(enc, &w, 0);
+                set(enc, &half_in, 1);
+                set(enc, &out, 2);
+                bytes(enc, &p, 3);
+                set(enc, &out, 4);
+                set(enc, &half_in, 5);
+                set(enc, &tile_buf, 6);
+                set(enc, &tile_count, 7);
+                set(enc, &tile_buf, 8);
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: rows / 64,
+                        height: tiles.len(),
+                        depth: 1,
+                    },
+                    size(128),
+                );
+            }
+        })?;
+        Ok(secs / iterations as f64)
+    })
+}
+
 /// The gemv's GPU seconds per multiply with its weights cold: `iterations` multiplies, each by
 /// another copy of the matrix (copies over 1 GB), as a token's many distinct matrices are read.
 pub fn gemv_cold_seconds(format: WeightFormat, rows: usize, cols: usize, n: usize, iterations: usize) -> Result<f64> {
