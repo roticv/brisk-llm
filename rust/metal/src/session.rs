@@ -1642,7 +1642,8 @@ impl Session {
             s.moe_tiles = self.make((assignments / EXPERT_TILE as usize + c.expert_count as usize + 1) * 16)?;
             s.moe_tile_count = self.make(4)?;
             s.moe_counts = self.make(c.expert_count as usize * 4)?;
-            s.moe_x = self.make(16)?; // moe_route's direct layout, unused here
+            // moe_route's direct layout of a few tokens' assignments, for the per-row gemv
+            s.moe_x = self.make(SMALL_BATCH * c.expert_used as usize * embd * 4)?;
             s.moe_gate = self.make(assignments * eff * 4)?; // up, then gelu(gate) * up
             s.moe_gate_h = self.make(assignments * eff * 2)?;
             s.moe_out = self.make(assignments * embd * 4)?;
@@ -3045,13 +3046,16 @@ impl Session {
             format: WeightFormat::Q4_0,
         };
         let xn = act(&s.moe_xn, &s.moe_xn_h);
+        // A few tokens take the per-row gemv (matmul_q4_0 or matmul_k), reading the
+        // assignments in their own order: moe_route lays them out directly.
+        let direct = !self.tiled(n);
         let mp = MoeParams {
             n: n as u32,
             experts: c.expert_count,
             used: c.expert_used,
             dim: c.embedding_dim,
             tile: EXPERT_TILE,
-            direct: 0,
+            direct: direct as u32,
         };
         self.norm(p, x, &ones, xn, n, embd);
         self.matmul(
@@ -3065,6 +3069,10 @@ impl Session {
             xn,
             n,
         );
+        if direct {
+            // The experts' input, which moe_route copies into each assignment's row.
+            self.norm(p, x, &g.moe_pre_norm, act_f(&s.moe_xn), n, embd);
+        }
         p.pipeline(&k4.moe_route);
         p.set_b(s.router_out.as_deref(), 0);
         p.set_b(s.moe_xn.as_deref(), 1);
@@ -3078,6 +3086,11 @@ impl Session {
         p.set_b(s.moe_slot.as_deref(), 9);
         p.set_b(s.moe_x.as_deref(), 10);
         p.groups(n, 256);
+        if direct {
+            self.encode_gemma_experts_gemv(p, g, n);
+            self.encode_gemma_combine(p, g, &mp, n);
+            return;
+        }
         p.pipeline(&k4.moe_count);
         p.set_b(s.moe_choice.as_deref(), 0);
         p.set_b(s.moe_counts.as_deref(), 1);
@@ -3164,7 +3177,92 @@ impl Session {
             act_f(&s.moe_out),
             None,
         );
-        p.pipeline(&k4.gemma_moe_combine);
+        self.encode_gemma_combine(p, g, &mp, n);
+    }
+
+    /// A few tokens' Gemma 4 experts on the per-row gemv (matmul_q4_0 for Q4_0, else
+    /// matmul_k; each assignment row picking its expert): gelu(gate) * up from the fused rows in one
+    /// paired dispatch, then down, from moe_route's direct layout (moe_x, moe_expert).
+    fn encode_gemma_experts_gemv(&self, p: &Pass, g: &Layer, n: usize) {
+        let c = &self.model.config;
+        let s = &self.s;
+        let embd = c.embedding_dim as usize;
+        let eff = c.expert_ff as usize;
+        let n_assign = n * c.expert_used as usize;
+        let fid = kquant_format_id(g.gate_up_exps.format);
+        let up_rows = Buf {
+            offset: g.gate_up_exps.offset + eff * w_row_bytes(g.gate_up_exps.format, embd),
+            ..g.gate_up_exps.clone()
+        };
+        #[allow(clippy::too_many_arguments)]
+        let gemv = |w0: &Buf,
+                    w1: &Buf,
+                    stride: u32,
+                    rows: usize,
+                    cols: usize,
+                    input: Option<&Buffer>,
+                    out: Option<&Buffer>,
+                    paired: bool| {
+            // Q4_0: matmul_q4_0 (4 rows a simdgroup, 2 of each when paired); else matmul_k.
+            let q4 = w0.format == WeightFormat::Q4_0;
+            p.pipeline(if q4 { &self.k.matmul } else { &self.k.matmul_kq });
+            p.set(w0, 0);
+            p.set(w1, 1);
+            p.set(w0, 2);
+            p.set_b(input, 3);
+            for i in 4..7 {
+                p.set_b(out, i);
+            }
+            let gp = GemvParams {
+                rows: [rows as u32, 0, 0],
+                cols: cols as u32,
+                n: n_assign as u32,
+                mode: if paired { GELU_MUL } else { STORE },
+                paired: paired as u32,
+                formats: [fid; 3],
+                interleave: 0,
+                expert_bytes: stride,
+                token_block: 0,
+                split: 0,
+            };
+            p.bytes(&gp, 7);
+            p.set_b(input, 8);
+            p.set_b(s.moe_expert.as_deref(), 9);
+            if q4 {
+                let groups = if paired { rows.div_ceil(2) } else { rows.div_ceil(4) };
+                p.groups((groups * n_assign).div_ceil(2), 64);
+            } else {
+                let pairs = if paired { rows } else { rows.div_ceil(2) };
+                p.groups((pairs * n_assign).div_ceil(4), 128);
+            }
+        };
+        gemv(
+            &g.gate_up_exps,
+            &up_rows,
+            g.gate_up_stride,
+            eff,
+            embd,
+            s.moe_x.as_deref(),
+            s.moe_gate.as_deref(),
+            true,
+        );
+        gemv(
+            &g.down_exps,
+            &g.down_exps,
+            g.down_stride,
+            embd,
+            eff,
+            s.moe_gate.as_deref(),
+            s.moe_out.as_deref(),
+            false,
+        );
+    }
+
+    /// Gemma 4's routed experts' weighted sum, post-normed, added to the MLP's in proj.
+    fn encode_gemma_combine(&self, p: &Pass, g: &Layer, mp: &MoeParams, n: usize) {
+        let c = &self.model.config;
+        let s = &self.s;
+        p.pipeline(&self.k4().gemma_moe_combine);
         p.set_b(s.proj.as_deref(), 0);
         p.set_b(s.moe_out.as_deref(), 1);
         p.set_b(s.moe_slot.as_deref(), 2);
@@ -3173,7 +3271,7 @@ impl Session {
         p.set(&g.expert_scale, 5);
         p.set(&g.mlp_post_norm, 6);
         p.set(&g.moe_post_norm, 7);
-        p.bytes(&mp, 8);
+        p.bytes(mp, 8);
         p.bytes(&c.rms_epsilon, 9);
         p.groups(n, 256);
     }

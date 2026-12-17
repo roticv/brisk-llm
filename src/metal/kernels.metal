@@ -717,12 +717,15 @@ inline void q4_block_dequant(device const Q4Block* blk, thread float4 (&v)[8]) {
 // past the end are clamped (read, not written).
 constant uint kQ4Rows = 4;
 
+// With p.expert_bytes, activation row t takes expert ids[t]'s matrix of the stack
+// (Gemma 4's Q4_0 experts, a few tokens' assignments).
 kernel void matmul_q4_0(device const uchar* w0 [[buffer(0)]], device const uchar* w1 [[buffer(1)]],
                         device const uchar* w2 [[buffer(2)]], device const float* x [[buffer(3)]],
                         device float* out0 [[buffer(4)]], device float* out1 [[buffer(5)]],
                         device float* out2 [[buffer(6)]], constant GemvParams& p [[buffer(7)]],
-                        device const float* aux [[buffer(8)]], uint tg [[threadgroup_position_in_grid]],
-                        uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+                        device const float* aux [[buffer(8)]], device const uint* ids [[buffer(9)]],
+                        uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
     const bool paired = p.paired != 0;
     constexpr uint R = kQ4Rows, RM = kQ4Rows / 2;
     const uint groups0 = paired ? (p.rows[0] + RM - 1) / RM : (p.rows[0] + R - 1) / R;
@@ -754,11 +757,12 @@ kernel void matmul_q4_0(device const uchar* w0 [[buffer(0)]], device const uchar
     const uint blocks = p.cols / 32;
     const ulong row_bytes = (ulong)blocks * 18;
     const uint row0 = paired ? group * RM : group * R;
+    const ulong expert = p.expert_bytes != 0 ? (ulong)ids[t] * p.expert_bytes : 0;
     device const uchar* stream[R];
     for (uint s = 0; s < R; ++s) {
         const uint r = paired ? row0 + s / 2 : row0 + s;
         device const uchar* base = (paired && (s % 2 == 1)) ? w1 : w;
-        stream[s] = base + min(r, rows - 1) * row_bytes;
+        stream[s] = base + expert + min(r, rows - 1) * row_bytes;
     }
     const uint ix = lane / 2, il = (lane % 2) * 8;  // block in flight, half of it
     device const float* yb = x + t * p.cols + ix * 32 + il;
