@@ -23,6 +23,9 @@ pub struct MemoryEstimate {
     pub cache: usize,
     /// Activation buffers, scores, logits.
     pub scratch: usize,
+    /// A drafter named with --draft: a prediction head's file and cache, or a
+    /// draft model's session.
+    pub drafter: usize,
 }
 
 /// "%.2f GB" of a byte count.
@@ -32,13 +35,18 @@ pub fn gb(bytes: usize) -> String {
 
 impl MemoryEstimate {
     pub fn total(&self) -> usize {
-        self.weights + self.repacked + self.cache + self.scratch
+        self.weights + self.repacked + self.cache + self.scratch + self.drafter
     }
 
     /// "3.4 GB: 2.8 weights, ..."
     pub fn describe(&self) -> String {
+        let drafter = if self.drafter > 0 {
+            format!(", {} drafter", gb(self.drafter))
+        } else {
+            String::new()
+        };
         format!(
-            "{} ({} weights, {} repacked copies, {} cache, {} scratch)",
+            "{} ({} weights, {} repacked copies, {} cache, {} scratch{drafter})",
             gb(self.total()),
             gb(self.weights),
             gb(self.repacked),
@@ -431,14 +439,16 @@ pub fn auto_kv(needed_f16: usize, needed_q8: usize, m: Memory) -> KvType {
 
 /// The cache type a session takes (`choice` resolved: auto as `auto_kv`, which
 /// only picks q8_0 on the GPU for a model that supports it, saying so on
-/// stderr), checked against the free memory as `check_memory` does. An
-/// explicit q8 elsewhere is an error.
+/// stderr), checked against the free memory as `check_memory` does, with
+/// `drafter` bytes beside the model (`crate::draft::bytes`). An explicit q8
+/// elsewhere is an error.
 pub fn resolve_kv(
     file: &Gguf,
     c: &ModelConfig,
     gpu: bool,
     max_context: usize,
     choice: KvChoice,
+    drafter: usize,
     what: &str,
 ) -> Result<KvType, String> {
     let supported = gpu && c.kv_q8_supported();
@@ -454,8 +464,8 @@ pub fn resolve_kv(
         KvChoice::Q8 => KvType::Q8,
         KvChoice::Auto if !supported || std::env::var_os("BRISK_NO_MEMORY_CHECK").is_some() => KvType::F16,
         KvChoice::Auto => {
-            let f16 = estimate_memory_kv(file, c, false, max_context, KvType::F16).total();
-            let q8 = estimate_memory_kv(file, c, false, max_context, KvType::Q8).total();
+            let f16 = estimate_memory_kv(file, c, false, max_context, KvType::F16).total() + drafter;
+            let q8 = estimate_memory_kv(file, c, false, max_context, KvType::Q8).total() + drafter;
             let m = memory();
             let kv = auto_kv(f16, q8, m);
             if kv == KvType::Q8 {
@@ -471,7 +481,11 @@ pub fn resolve_kv(
             kv
         }
     };
-    check_memory(&estimate_memory_kv(file, c, !gpu, max_context, kv), max_context, what)?;
+    let e = MemoryEstimate {
+        drafter,
+        ..estimate_memory_kv(file, c, !gpu, max_context, kv)
+    };
+    check_memory(&e, max_context, what)?;
     Ok(kv)
 }
 
@@ -480,6 +494,20 @@ mod tests {
     use super::*;
 
     const GB: usize = 1 << 30;
+
+    #[test]
+    fn a_drafter_is_part_of_the_total() {
+        let e = MemoryEstimate {
+            weights: 20 * GB,
+            cache: GB,
+            drafter: 2 * GB,
+            ..MemoryEstimate::default()
+        };
+        assert_eq!(e.total(), 23 * GB);
+        assert!(e.describe().ends_with(", 2.00 GB drafter)"), "{}", e.describe());
+        let plain = MemoryEstimate { drafter: 0, ..e };
+        assert!(!plain.describe().contains("drafter"));
+    }
 
     fn mem(available: usize, limit: usize) -> Memory {
         Memory { available, limit }

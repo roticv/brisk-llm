@@ -118,7 +118,8 @@ impl Engine {
         let (kv, draft) = {
             let c = model::parse_config(file).map_err(fail)?;
             let n = context_for(&c);
-            let kv = resolve_kv(file, &c, gpu, n, kv, "serve").map_err(fail)?;
+            let drafter = crate::draft::bytes(draft, n);
+            let kv = resolve_kv(file, &c, gpu, n, kv, drafter, "serve").map_err(fail)?;
             (kv, crate::draft::resolve(draft, &self.path, file, &c, gpu, n, kv))
         };
         let model = Arc::new(model::load(&self.files, !gpu).map_err(fail)?);

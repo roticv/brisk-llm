@@ -142,6 +142,28 @@ pub fn resolve(
     choice.spec().map(str::to_string)
 }
 
+/// The memory a drafter `spec` names takes beside the model, for the memory
+/// check: a prediction head's file and its cache (HEAD_EXTRA), a draft model's
+/// CPU session of `context` tokens; nothing for none, lookup or the default
+/// (whose head `decide` weighs), or for a file that does not open (its load says why).
+pub fn bytes(spec: &str, context: usize) -> usize {
+    if matches!(spec, "" | "none" | "lookup") {
+        return 0;
+    }
+    let Ok(files) = open_files(spec) else {
+        return 0;
+    };
+    let Ok(c) = model::parse_config(files.gguf()) else {
+        return 0;
+    };
+    if c.mtp {
+        files.shards().iter().map(|s| s.len()).sum::<usize>() + HEAD_EXTRA
+    } else {
+        // (the draft model runs on the CPU: ModelDrafter)
+        estimate_memory_kv(files.gguf(), &c, true, context, KvType::F16).total()
+    }
+}
+
 /// A prediction head for the model at `model_path` in its directory: the first
 /// mtp-*.gguf, by name, that `head_matches`.
 fn find_head(model_path: &str, c: &ModelConfig) -> Option<Head> {
@@ -245,6 +267,18 @@ mod tests {
     use super::*;
 
     const GB: usize = 1 << 30;
+
+    #[test]
+    fn a_named_head_counts_its_file_and_cache_and_the_rest_nothing() {
+        assert_eq!(bytes("", 4096), 0); // the default: decide weighs its head
+        assert_eq!(bytes("none", 4096), 0);
+        assert_eq!(bytes("lookup", 4096), 0);
+        assert_eq!(bytes("no/such/file.gguf", 4096), 0); // its load says why
+        let head = format!("{}/../models/mtp-Qwen4-35B-A3B-Q8_0.gguf", env!("CARGO_MANIFEST_DIR"));
+        if let Ok(meta) = std::fs::metadata(&head) {
+            assert_eq!(bytes(&head, 4096), meta.len() as usize + HEAD_EXTRA);
+        }
+    }
 
     fn head() -> Option<Head> {
         Some(Head {

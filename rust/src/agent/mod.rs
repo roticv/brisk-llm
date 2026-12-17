@@ -1287,7 +1287,8 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0)
     });
-    let kv = resolve_kv(file, &config, o.gpu, context, o.kv, "agent").or_else(fail)?;
+    let drafter = crate::draft::bytes(&o.draft, context);
+    let kv = resolve_kv(file, &config, o.gpu, context, o.kv, drafter, "agent").or_else(fail)?;
     let draft_spec = crate::draft::resolve(&o.draft, &o.model, file, &config, o.gpu, context, kv);
     let model = Arc::new(model::load(&files, !o.gpu).or_else(fail)?);
     let mut session = session_for(metal, o.gpu, &files, &model, o.threads, context, kv)?;
