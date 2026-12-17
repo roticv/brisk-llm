@@ -106,6 +106,21 @@ The experts by matrix (497 tokens): gate 0.200 s, up 0.202, down 0.207, each 13-
 
 The dense projections by matrix: the DeltaNet q|k|v|z projection 0.267 s (llama.cpp's `linear_attn_qkvz` 0.2785), the attention projections 0.069 (0.062), and the DeltaNet alpha and beta rows 0.026 against llama.cpp's 0.003: 32 rows each, they took the one-token gemv over the batch, each token's 2,048-wide input read again (as the mixers' inject did). The file stores them as one tensor (`ssm_beta_alpha`, 64 rows): a batch now multiplies them in one tile dispatch, alpha's rows stored to their own buffer (`split`), the BF16 rows quantised into one buffer at load. They now take the tile's half-precision input: the prompt logits move (cosine 0.9954, the same top token) and perplexity on prompt512 1.4877 to 1.4889 but on the 4,872-token text 4.4041 to 4.3876 (llama.cpp 4.3983): rounding, not a loss. Qwen3.5 (separate alpha and beta) bit-identical, generation unchanged. Prompt, alternating, medians of 3: 315.9 to 319.7 tokens/s. The mixers' norm (0.062 s in the profile, 0.031 in llama.cpp's) turned out to be mostly the profiler's own per-section wait: dispatching it twice costs 0.02 s a prompt (320.9 to 317.0 tokens/s), and float4 loads or a simdgroup per row changed nothing. The profiles' small sections are inflated on both sides, so their differences overstate the gaps; what is left against llama.cpp master is about 0.1 s of a 1.55 s prompt (320 against 343 tokens/s).
 
+### Gemma 4 26B-A4B Q4_0 on the M4 (2026-12-17)
+
+ggml-org's `gemma-4-26B-A4B-it-Q4_0.gguf` (14.6 GB: 30 layers, each the dense MLP beside 8 of 128 Q4_0 experts) against llama.cpp `e31e6819`, alternating, 15 s pauses, `caffeinate -dims`, two runs each; brisk's prompt `bench/prompt512.txt` (492 tokens), generation 128 tokens from "Once"; llama-bench pp512 / tg128 (`-nopo 1` on the CPU).
+
+| tokens/s | brisk | llama.cpp |
+|---|---:|---:|
+| CPU (10 threads), prompt | 154.2, 162.7 | 129.6, 128.1 |
+| CPU (10 threads), generation | 31.2, 32.1 | 26.1, 27.7 |
+| GPU, prompt | 357.4, 354.7 | 395.9, 391.0 |
+| GPU, generation | 20.0, 20.1 | 33.9, 33.9 |
+
+Checks: the prompt logits' top token matches llama.cpp's on all 8 prompts of `tests/compare_logits.py` (mean differences 0.15-0.72, as on Qwen4: 128 experts tip on rounding); perplexity on prompt512 brisk CPU 4.2407, GPU 4.2530, llama.cpp 4.3090 (`tests/compare_perplexity.py`: 1.6%); greedy text the same on brisk's CPU and GPU. The model is chaotic at a long prompt's last position even within llama.cpp: its CPU and Metal logits there agree to a cosine of 0.955 (brisk GPU against llama.cpp Metal 0.909). On the 5,081-token README text this instruction-tuned model's perplexity is about 200 (brisk CPU 200.1, GPU 184.9, llama.cpp 221.9 in 2,048-token chunks): the text, not a fault. A bug found on the way: for a batch of 8 tokens or fewer the experts read the half copy of their input, which the norm wrote only for a tiled batch, so they contributed nothing; that norm now always writes it.
+
+Reading: the CPU is ahead, 22% on the prompt and 18% on generation. On the GPU the prompt is 10% behind; generation, 41% behind, takes each token's 8 experts through the grouped tile meant for batches (the one-token expert gemv takes K-quants with 256-column rows, these are Q4_0 with 704-column down rows), which is the next item.
+
 ### Inkling 2 Mini NVFP4 on the M4's CPU (2026-12-09)
 
 brisk (working tree after `271849e`) against llama.cpp `230c2d5d` (llama-bench `-ngl 0 -nopo 1`, so its prompt stays on the CPU), alternating in each round, medians of 3, 20 s pauses, `caffeinate -dims`, plugged in. brisk's prompt is `bench/prompt512.txt` (532 tokens), its generation 128 tokens from "Once"; llama-bench pp512 / tg128. The file is ggml-org's `Inkling-2-Mini-NVFP4.gguf` (17.6 GB: NVFP4 experts in layers 0-19, Q8_0 elsewhere); layers 6-17 run three times per token. (The GPU section below came later.)

@@ -43,7 +43,7 @@ const fn entry(name: &'static str, file: &'static str, url: &'static str, bytes:
 /// Verified files: each tokenizes identically to llama.cpp on the test corpus,
 /// matches its perplexity, renders the chat template it does, and is pinned in
 /// tests/perplexity_pins.json. Sizes are the published files' (2026-10-24).
-pub static CATALOG: [Entry; 19] = [
+pub static CATALOG: [Entry; 20] = [
     entry(
         "qwen3-0.6b",
         "Qwen3-0.6B-Q4_0.gguf",
@@ -134,6 +134,13 @@ pub static CATALOG: [Entry; 19] = [
         "ggml-org/gemma-4-12B-it-GGUF/resolve/main/gemma-4-12B-it-Q4_0.gguf",
         7219673216,
         "Gemma 4 12B instruction-tuned, Q4_0 (7.2 GB; the Mac's GPU)",
+    ),
+    entry(
+        "gemma-4-26b-a4b",
+        "gemma-4-26B-A4B-it-Q4_0.gguf",
+        "ggml-org/gemma-4-26B-A4B-it-GGUF/resolve/main/gemma-4-26B-A4B-it-Q4_0.gguf",
+        14618145824,
+        "Gemma 4 26B-A4B instruction-tuned (MoE: 8 of 128 experts), Q4_0 (14.6 GB; the Mac)",
     ),
     entry(
         "phi-4-mini",
