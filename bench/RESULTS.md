@@ -82,6 +82,20 @@ brisk `a74877c` (before) and the working tree after it (after) against llama.cpp
 
 Reading: the CPU's prompt processing gained 19-24% from an i8mm kernel for the experts' Q4_K rows as stored (bit-identical to the dot-product kernel it replaces): 15% behind llama.cpp at 4 threads (was 26-38%), 22% ahead at 10; its generation 8-9% from reading the BF16 mixers as BF16 instead of a widened float copy (also bit-identical; 0.35 GB less memory). On the GPU, generation at depth gained 7% from scoring the sparse-attention blocks in many threadgroups and skipping the hidden positions' keys and values (bit-identical); the prediction head 3-6% from scoring only the first 131,072 token ids while the generated text stays among them, and from taking the first token from the prompt's logits. One-token generation and the prompt did not move: llama.cpp leads by 5% and 9%. The CPU generation numbers are taken without llama.cpp runs in between: its CPU path copies the experts into 18 GB of repacked memory, which evicts brisk's mapped experts, and a brisk run right after one measured 8.3 tokens/s, paging them back from disk. llama.cpp's own CPU figures varied by 20-40% with the machine's temperature (83 at 4 threads in a cool morning run with op offload, 58-62 later).
 
+### Qwen4-35B-A3B Q4_K_M on the M4's GPU, re-measured (2026-12-16)
+
+brisk `517cd72` against llama.cpp `230c2d5d` (the 2026-12-08 baseline) and `e31e6819` (master, 2026-12-16), all three alternating in each round, medians of 3, 20 s pauses, `caffeinate -dims`; the items and prompts as on 2026-12-08 (brisk's plain runs with `--draft none`, as the head is now the default). Raw: `bench/results/MacBook-Air-qwen4-2026-12-16.md`.
+
+| | brisk | llama.cpp `230c2d5d` | llama.cpp `e31e6819` | brisk on 2026-12-08 |
+|---|---:|---:|---:|---:|
+| GPU prompt, 497 / 512 tokens | 295.6 | 320.3 | 343.3 | 288.6 |
+| GPU generation, 128 tokens | 25.1 | 24.8 | 24.5 | 22.5 |
+| GPU generation at depth 4,096, 64 tokens | 23.1 | 24.1 | 24.0 | 20.9 |
+| GPU code answer, prediction head | 31.0 (1 guess a round, 93% accepted) | 31.2 | 31.1 (3 a round, 57%) | 29.8 |
+| GPU "Once", prediction head | 27.2 | 22.1 | 22.2 (3 a round, 31%) | 26.3 |
+
+Reading: one-token generation, 5% behind on 2026-12-08, is now level or slightly ahead (the single-token Q8_0 gemv, 2026-12-16), and the depth gap is 4% from 10-13% (llama-bench fills its cache with random tokens, so its sparse attention selects other blocks than brisk's on real text). With the prediction head brisk is level on code and 23% ahead on prose. Prompt processing is now the gap: 8% behind the old build, 14% behind master, which gained 7% this month (its Metal changes include a direct matrix-multiply path for F16/BF16 weights and fusion fixes); llama.cpp master's qwen4exp gathers the sparse-attention selection as K/V row lists only on CPU and CUDA, Metal keeps the mask.
+
 ### Inkling 2 Mini NVFP4 on the M4's CPU (2026-12-09)
 
 brisk (working tree after `271849e`) against llama.cpp `230c2d5d` (llama-bench `-ngl 0 -nopo 1`, so its prompt stays on the CPU), alternating in each round, medians of 3, 20 s pauses, `caffeinate -dims`, plugged in. brisk's prompt is `bench/prompt512.txt` (532 tokens), its generation 128 tokens from "Once"; llama-bench pp512 / tg128. The file is ggml-org's `Inkling-2-Mini-NVFP4.gguf` (17.6 GB: NVFP4 experts in layers 0-19, Q8_0 elsewhere); layers 6-17 run three times per token. (The GPU section below came later.)
