@@ -17,6 +17,9 @@ pub struct MatmulParams {
     pub mode: u32,
     pub write_half: u32,
     pub expert_bytes: u32,
+    /// Tiled, storing, without a half copy: rows from `split` on go to the half
+    /// output's buffer as floats (0: none).
+    pub split: u32,
 }
 
 #[repr(C)]

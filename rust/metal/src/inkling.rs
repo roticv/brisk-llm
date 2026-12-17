@@ -840,6 +840,7 @@ impl Session {
                 mode: STORE,
                 write_half: 0,
                 expert_bytes: stride,
+                split: 0,
             };
             p.bytes(&mp, 3);
             p.set_b(out, 4);

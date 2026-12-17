@@ -32,6 +32,8 @@ struct MatmulParams {
     uint mode;
     uint write_half;    // also write the result as half, for the next tiled multiply
     uint expert_bytes;  // grouped tile (kGrouped): bytes of one expert's matrix in the stacked tensor
+    uint split;         // tiled, with kStore and no half copy: rows from `split` on go to out_half's buffer as floats,
+                        // (rows - split) a token (Qwen4's mixer: its down projection, then its inject rows); 0: none
 };
 
 // Up to three matrices sharing the same input, multiplied in one dispatch so
@@ -1653,7 +1655,8 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
     const ulong row_bytes = kTileFormat == 0   ? (ulong)blocks * 18
                             : kTileFormat == 1 ? (ulong)(p.cols / 256) * 66
                                                : subblock_row_bytes(kTileFormat, p.cols);
-    device const uchar* wrow = w + expert + (ulong)(row0 + r) * row_bytes;
+    // (a last partial tile reads the last row again for the rows past the matrix)
+    device const uchar* wrow = w + expert + (ulong)min(row0 + r, p.rows - 1) * row_bytes;
     device const half4* xsrc = (device const half4*)(x + (t0 + (valid ? t : 0)) * p.cols + k0);
     threadgroup half* wdst = sa + 64 * ((high * 2) * 8 + r / 8) + r % 8;  // k = high * 16, then + 8 per block
     threadgroup half4* xdst = (threadgroup half4*)(sb + 64 * ((t / 8) * 4 + k0 / 8) + 8 * (t % 8) + k0 % 8);
@@ -1763,8 +1766,13 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = tid; i < (narrow ? tokens : 32u) * 64; i += 128) {
             const uint tt = pass * 32 + i / 64, rr = i % 64;
-            if (t0 + tt < t_end) {
-                const ulong o = (ulong)(t0 + tt) * p.rows + row0 + rr;
+            if (t0 + tt < t_end && row0 + rr < p.rows) {
+                if (p.split != 0 && row0 + rr >= p.split) {
+                    device float* rest = (device float*)out_half;
+                    rest[(ulong)(t0 + tt) * (p.rows - p.split) + row0 + rr - p.split] = tile[(i / 64) * 64 + rr];
+                    continue;
+                }
+                const ulong o = (ulong)(t0 + tt) * (p.split != 0 ? p.split : p.rows) + row0 + rr;
                 const float v = epilogue(p.mode, tile[(i / 64) * 64 + rr], p.mode == kStore ? 0.0f : aux[o]);
                 out[o] = v;
                 if (p.write_half) {

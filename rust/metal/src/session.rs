@@ -120,6 +120,9 @@ struct Mixer {
     down: Buf,
     inject: Buf,
     up: Buf,
+    /// The inject rows follow the down rows in one Q8_0 buffer (the file's fused
+    /// tensor): a batch's tiled multiply takes them together.
+    fused: bool,
 }
 
 #[derive(Clone)]
@@ -1307,14 +1310,73 @@ impl Session {
     fn mixer(&mut self, m: &HcMixer, name: &str) -> Result<Mixer> {
         let mut mx = Mixer {
             norm: self.floats(&m.norm)?,
-            down: self.readable(&m.down, &format!("{name}down"))?,
             ..Mixer::default()
         };
-        if m.inject.rows != 0 {
-            mx.inject = self.readable(&m.inject, &format!("{name}inject"))?;
+        if m.inject.rows != 0 && m.down.format == WeightFormat::F32 && m.inject.format == WeightFormat::F32 {
+            // Quantised into one buffer, the inject rows after the down rows.
+            let [down, inject] = self.readable_stacked([&m.down, &m.inject], &format!("{name}down_inject"))?;
+            (mx.down, mx.inject) = (down, inject);
+        } else {
+            mx.down = self.readable(&m.down, &format!("{name}down"))?;
+            if m.inject.rows != 0 {
+                mx.inject = self.readable(&m.inject, &format!("{name}inject"))?;
+            }
         }
+        let same = |a: &Buf, b: &Buf| match (&a.buffer, &b.buffer) {
+            (Some(x), Some(y)) => Retained::as_ptr(x) == Retained::as_ptr(y),
+            _ => false,
+        };
+        mx.fused = m.inject.rows != 0
+            && mx.down.format == WeightFormat::Q8_0
+            && mx.inject.format == WeightFormat::Q8_0
+            && same(&mx.down, &mx.inject)
+            && mx.inject.offset == mx.down.offset + m.down.rows * (m.down.cols / 32) * size_of::<BlockQ8_0>();
         mx.up = self.readable(&m.up, &format!("{name}up"))?;
         Ok(mx)
+    }
+
+    /// Float matrices of the same width quantised to Q8_0 into one buffer, one
+    /// after the other (`readable` for each, sharing the buffer).
+    fn readable_stacked<const N: usize>(&mut self, ms: [&Matrix; N], name: &str) -> Result<[Buf; N]> {
+        let cols = ms[0].cols;
+        if cols % 32 != 0 || ms.iter().any(|m| m.cols != cols) {
+            return Err(fail(format!(
+                "columns not a multiple of 32, or of different widths: {name}"
+            )));
+        }
+        let blocks = cols / 32;
+        let rows: usize = ms.iter().map(|m| m.rows).sum();
+        let mut quantised = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; rows * blocks];
+        let mut at = 0;
+        for m in ms {
+            for r in 0..m.rows {
+                // SAFETY: row r has `cols` floats; its blocks are within `quantised`.
+                unsafe {
+                    quant::quantize_q8_0(
+                        m.f32_row(r).as_ptr(),
+                        quantised.as_mut_ptr().add((at + r) * blocks),
+                        cols,
+                    )
+                };
+            }
+            at += m.rows;
+        }
+        let b = self.copy_of(
+            quantised.as_ptr().cast(),
+            quantised.len() * size_of::<BlockQ8_0>(),
+            || format!("cannot allocate a GPU buffer for {name}"),
+        )?;
+        self.owned.push(b.clone());
+        let mut at = 0;
+        Ok(ms.map(|m| {
+            let buf = Buf {
+                buffer: Some(b.clone()),
+                offset: at * blocks * size_of::<BlockQ8_0>(),
+                format: WeightFormat::Q8_0,
+            };
+            at += m.rows;
+            buf
+        }))
     }
 
     fn map_qwen4(&mut self) -> Result<()> {
@@ -1916,6 +1978,7 @@ impl Session {
                     mode,
                     write_half: t.out.h.is_some() as u32,
                     expert_bytes: 0,
+                    split: 0,
                 };
                 p.bytes(&mp, 3);
                 p.set_at(aux.or(t.out.f), aux_offset, 4);
@@ -2674,6 +2737,28 @@ impl Session {
         if m.inject.is_some() && !self.tiled(n) {
             // a few tokens: down and inject in one gemv dispatch
             self.matmul(p, &[low, inject], residual, xn, n);
+        } else if m.fused {
+            // A batch: down and inject as one tiled multiply, the inject rows (a
+            // last partial row tile, as good as free beside the down rows' few
+            // tiles) stored to hc_inject.
+            let rows = rank + streams;
+            p.pipeline(self.tile_for(WeightFormat::Q8_0));
+            p.set(&m.down, 0);
+            p.set_b(xn.h, 1);
+            p.set_b(s.hc_low.as_deref(), 2);
+            let mp = MatmulParams {
+                rows: rows as u32,
+                cols: residual as u32,
+                n: n as u32,
+                mode: STORE,
+                write_half: 0,
+                expert_bytes: 0,
+                split: rank as u32,
+            };
+            p.bytes(&mp, 3);
+            p.set_b(s.hc_low.as_deref(), 4);
+            p.set_b(s.hc_inject.as_deref(), 5);
+            p.groups_2d(rows.div_ceil(64), n.div_ceil(64), 128);
         } else {
             self.matmul(p, &[low], residual, xn, n);
             if m.inject.is_some() {
@@ -2758,6 +2843,7 @@ impl Session {
                     mode,
                     write_half: o.h.is_some() as u32,
                     expert_bytes: m_stride,
+                    split: 0,
                 };
                 p.bytes(&mp, 3);
                 p.set_b(out.f, 4); // the epilogue's operand: the gate's result
