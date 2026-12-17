@@ -393,6 +393,8 @@ pub struct Splitter<'r> {
     stopped_by_string: bool,
     /// Inside a <think> block (the tags are single tokens).
     reasoning: bool,
+    /// The tag that ends the reasoning block opened (</think>, <channel|>, <|end_message|>).
+    reasoning_end: &'static [u8],
     /// Inside a <tool_call> block (Qwen: also single tokens).
     call: bool,
     /// Inkling: after a <|message_model|> header, the text before the block's content tag
@@ -423,6 +425,7 @@ impl<'r> Splitter<'r> {
             pending: Vec::new(),
             stopped_by_string: false,
             reasoning: separate_reasoning && thinking_open,
+            reasoning_end: b"</think>",
             call: false,
             header: false,
             header_text: Vec::new(),
@@ -443,6 +446,11 @@ impl<'r> Splitter<'r> {
     /// Inside a tool-call block (its last call is incomplete if the answer stops here).
     pub fn in_call(&self) -> bool {
         self.call
+    }
+
+    /// Inside a reasoning block: the tag that ends it.
+    pub fn reasoning_end(&self) -> Option<&'static [u8]> {
+        self.reasoning.then_some(self.reasoning_end)
     }
 
     fn flush(&self, g: &mut Generated, piece: &[u8], emit: &mut dyn FnMut(&[u8], bool) -> bool) -> bool {
@@ -510,6 +518,12 @@ impl<'r> Splitter<'r> {
             }
             if think_tag {
                 self.reasoning = piece == b"<think>" || piece == b"<|channel>" || piece == b"<|content_thinking|>";
+                match piece {
+                    b"<think>" => self.reasoning_end = b"</think>",
+                    b"<|channel>" => self.reasoning_end = b"<channel|>",
+                    b"<|content_thinking|>" => self.reasoning_end = b"<|end_message|>",
+                    _ => {}
+                }
                 self.skip_channel_name = piece == b"<|channel>";
             }
             if call_tag {

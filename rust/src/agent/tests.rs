@@ -200,6 +200,81 @@ fn the_loop_runs_a_scripted_model() {
 }
 
 #[test]
+fn reasoning_past_the_budget_is_closed_and_the_model_acts() {
+    for (name, bytes) in formats() {
+        let file = Gguf::parse(&bytes).unwrap();
+        let tok = Tokenizer::new(&file).unwrap();
+        let dir = scratch(&format!("budget-{name}"));
+        std::fs::write(dir.join("calc.py"), "def add(a, b):\n    return a - b\n").unwrap();
+        // Turn 0 deliberates past the budget without ending its reasoning; once the note
+        // and the end tag are evaluated, the scripted session goes on with turn 1: a call.
+        let endless = "hmm ".repeat(REASONING_BUDGET + 100);
+        let (open, call, last) = if name == "qwen4" {
+            (
+                String::new(),
+                "<tool_call>\n<function=read_file>\n<parameter=path>\ncalc.py\n</parameter>\n</function>\n</tool_call><|im_end|>",
+                "Read.</think>It subtracts.<|im_end|>",
+            )
+        } else {
+            (
+                "<|message_model|><|content_thinking|>".to_string(),
+                "<|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"path\":\"calc.py\"}}<|end_message|><|content_model_end_sampling|>",
+                "<|message_model|><|content_thinking|>Read.<|end_message|><|message_model|><|content_text|>It subtracts.<|end_message|><|content_model_end_sampling|>",
+            )
+        };
+        let script: Vec<Vec<Token>> = [format!("{open}{endless}"), call.to_string(), last.to_string()]
+            .iter()
+            .map(|t| tok.encode(t.as_bytes(), true))
+            .collect();
+        let mut session = Scripted::new(script, tok.vocab_size());
+        let renderer = Renderer::new(&tok, ChatFile::of(&file), tools::definitions(), Vec::new()).unwrap();
+        let tools = Tools::new(&dir, true, Vec::new(), false).unwrap();
+        let sampler = SamplerConfig {
+            temperature: 0.0,
+            ..SamplerConfig::default()
+        };
+        let mut agent = Agent::new(
+            &mut session,
+            &tok,
+            renderer,
+            tools,
+            sampler,
+            None,
+            1 << 16,
+            10,
+            true,
+            None,
+        );
+        agent
+            .run(Some(b"What does add() do?"), &mut || Prompted::End, &mut |_| {
+                Approval::No
+            })
+            .unwrap();
+        let totals = agent.totals.clone();
+        assert_eq!(totals.end, "done", "{name}");
+        assert_eq!(
+            (totals.steps, totals.tool_calls, totals.tool_errors),
+            (2, 1, 0),
+            "{name}"
+        );
+        let first = &agent.msgs[2];
+        assert_eq!(first.role, "assistant", "{name}");
+        assert_eq!(first.calls.len(), 1, "{name}: the call after the budget");
+        let reasoning = String::from_utf8_lossy(&first.reasoning);
+        assert!(reasoning.starts_with("hmm hmm"), "{name}");
+        assert!(
+            reasoning
+                .trim_end()
+                .ends_with("Now I act on what I have worked out so far."),
+            "{name}"
+        );
+        assert_eq!(agent.msgs.last().unwrap().content, b"It subtracts.", "{name}");
+        drop(agent);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
 fn the_loop_stops_at_max_steps_and_a_full_context() {
     let (name, bytes) = formats().remove(0);
     let file = Gguf::parse(&bytes).unwrap();

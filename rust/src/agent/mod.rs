@@ -14,7 +14,7 @@ pub mod input;
 pub mod regex;
 pub mod tools;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{IsTerminal, Write};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -80,6 +80,13 @@ const NOT_RUN: &str = "error: not run: the user interrupted the turn (Ctrl-C) be
 
 /// The most tokens one turn of the model may take.
 const TURN_TOKENS: usize = 16384;
+/// Tokens of reasoning in a turn after which the reasoning is closed for the
+/// model (`BUDGET_NOTE` and the block's end tag in its own turn), so the turn's
+/// last TURN_TOKENS - REASONING_BUDGET tokens are left for acting: a model that
+/// deliberated through a whole turn ended the run without writing anything
+/// (Qwen's "thinking budget": close the block, let the model go on).
+const REASONING_BUDGET: usize = 12288;
+const BUDGET_NOTE: &[u8] = b"\n\nI have thought about this long enough. Now I act on what I have worked out so far.\n";
 /// A step needs at least this much room left in the context to start.
 const RESERVE: usize = 512;
 const DEFAULT_CONTEXT: usize = 32768;
@@ -748,20 +755,31 @@ impl<'a> Agent<'a> {
         let mut cut = false;
         let mut interrupted = Signal::None;
         let interrupt = Rc::clone(&self.interrupt);
-        // Feeds a token: false when the turn is over (its end token is not kept).
-        let mut take = |t: Token, g: &mut Generated, produced: &mut Vec<Token>| -> Result<bool> {
-            if tokenizer.is_end_of_generation(t) {
+        // Inside a reasoning block: its end tag (as the splitter last saw it).
+        let reasoning_end: Cell<Option<&'static [u8]>> = Cell::new(None);
+        // The reasoning closed for the model once (REASONING_BUDGET).
+        let mut budget_spent = false;
+        let budget_note = |end: &[u8]| {
+            let mut t = tokenizer.encode(BUDGET_NOTE, false);
+            t.extend(tokenizer.encode(end, true));
+            t
+        };
+        // Feeds a token: false when the turn is over (its end token is not kept). An
+        // `injected` token (the budget's note) is the agent's: never the turn's end.
+        let mut take = |t: Token, g: &mut Generated, produced: &mut Vec<Token>, injected: bool| -> Result<bool> {
+            if !injected && tokenizer.is_end_of_generation(t) {
                 return Ok(false);
             }
             let piece = tokenizer
                 .piece(t)
                 .ok_or_else(|| b"tokenizer: invalid token id".to_vec())?;
-            if split.ends_turn(g, piece) {
+            if !injected && split.ends_turn(g, piece) {
                 return Ok(false);
             }
             g.tokens += 1;
             produced.push(t);
             let _ = split.feed(g, piece, tokenizer.is_control(t), &mut emit) == Fed::Go;
+            reasoning_end.set(split.reasoning_end());
             Ok(true)
         };
         match self.draft.as_mut() {
@@ -772,19 +790,30 @@ impl<'a> Agent<'a> {
                         cut = true;
                         break;
                     }
+                    if !budget_spent && produced.len() >= REASONING_BUDGET {
+                        if let Some(end) = reasoning_end.get() {
+                            budget_spent = true;
+                            let note = budget_note(end);
+                            for &t in &note {
+                                take(t, &mut g, &mut produced, true)?;
+                            }
+                            logits = self.session.eval(&note).map_err(engine_error)?.to_vec();
+                            continue;
+                        }
+                    }
                     interrupted = interrupt.check(Point::Token);
                     if interrupted != Signal::None {
                         break;
                     }
                     let next = sampler.sample(&logits);
-                    if !take(next, &mut g, &mut produced)? {
+                    if !take(next, &mut g, &mut produced, false)? {
                         break;
                     }
                     logits = self.session.eval(&[next]).map_err(engine_error)?.to_vec();
                 }
             }
             Some(d) => {
-                let first = self.token_sampler.sample(&logits);
+                let mut first = self.token_sampler.sample(&logits);
                 interrupted = interrupt.check(Point::Token);
                 // The drafter sees what the session evaluated since its last turn (a prediction
                 // head: only the first prompt, to know it has started; it follows every batch itself).
@@ -796,50 +825,75 @@ impl<'a> Agent<'a> {
                         .observe(&*self.session, &self.kv.cached[seen..])
                         .map_err(engine_error)?;
                 }
-                if interrupted == Signal::None && take(first, &mut g, &mut produced)? {
-                    d.drafter.observe(&*self.session, &[first]).map_err(engine_error)?;
-                    let mut speculator = Speculator::new(
-                        &mut *self.session,
-                        &mut *d.drafter,
-                        &mut self.token_sampler,
-                        first,
-                        d.tokens,
-                        d.back_off,
-                    )
-                    .limit(self.context);
-                    'turn: loop {
-                        if produced.len() >= limit {
-                            cut = true;
-                            break;
-                        }
-                        interrupted = interrupt.check(Point::Token);
-                        if interrupted != Signal::None {
-                            break;
-                        }
-                        for t in speculator.step().map_err(engine_error)? {
-                            if !take(t, &mut g, &mut produced)? {
-                                break 'turn;
+                let mut go = interrupted == Signal::None && take(first, &mut g, &mut produced, false)?;
+                loop {
+                    // The reasoning end tag, when the turn stopped for the budget.
+                    let mut close: Option<&'static [u8]> = None;
+                    if go {
+                        d.drafter.observe(&*self.session, &[first]).map_err(engine_error)?;
+                        let mut speculator = Speculator::new(
+                            &mut *self.session,
+                            &mut *d.drafter,
+                            &mut self.token_sampler,
+                            first,
+                            d.tokens,
+                            d.back_off,
+                        )
+                        .limit(self.context);
+                        'turn: loop {
+                            if produced.len() >= limit {
+                                cut = true;
+                                break;
+                            }
+                            if !budget_spent && produced.len() >= REASONING_BUDGET {
+                                close = reasoning_end.get();
+                                if close.is_some() {
+                                    break;
+                                }
+                            }
+                            interrupted = interrupt.check(Point::Token);
+                            if interrupted != Signal::None {
+                                break;
+                            }
+                            for t in speculator.step().map_err(engine_error)? {
+                                if !take(t, &mut g, &mut produced, false)? {
+                                    break 'turn;
+                                }
                             }
                         }
+                        let st = *speculator.stats();
+                        self.totals.drafted += st.drafted;
+                        self.totals.accepted += st.accepted;
                     }
-                    let st = *speculator.stats();
-                    self.totals.drafted += st.drafted;
-                    self.totals.accepted += st.accepted;
+                    // The session holds the turn's tokens up to its carry, or guesses past its end
+                    // (or, interrupted, every token produced but the carry): it is brought to exactly
+                    // the tokens produced.
+                    let pos = self.session.position();
+                    let want = turn_start + produced.len();
+                    if pos > want {
+                        self.session.rollback(want).map_err(engine_error)?;
+                    } else if pos < want {
+                        self.session.eval(&produced[pos - turn_start..]).map_err(engine_error)?;
+                    }
+                    // The drafter has observed every token settled, the turn's end among them: it
+                    // keeps the turn's tokens only. (A prediction head follows the target's batches,
+                    // but learns of a rollback only when told.)
+                    d.drafter.truncate(&*self.session, want).map_err(engine_error)?;
+                    let Some(end) = close else {
+                        break;
+                    };
+                    // The budget: the note and the end tag, then drafting resumes from there.
+                    budget_spent = true;
+                    let note = budget_note(end);
+                    for &t in &note {
+                        take(t, &mut g, &mut produced, true)?;
+                    }
+                    let logits = self.session.eval(&note).map_err(engine_error)?.to_vec();
+                    d.drafter.observe(&*self.session, &note).map_err(engine_error)?;
+                    first = self.token_sampler.sample(&logits);
+                    interrupted = interrupt.check(Point::Token);
+                    go = interrupted == Signal::None && take(first, &mut g, &mut produced, false)?;
                 }
-                // The session holds the turn's tokens up to its carry, or guesses past its end
-                // (or, interrupted, every token produced but the carry): it is brought to exactly
-                // the tokens produced.
-                let pos = self.session.position();
-                let want = turn_start + produced.len();
-                if pos > want {
-                    self.session.rollback(want).map_err(engine_error)?;
-                } else if pos < want {
-                    self.session.eval(&produced[pos - turn_start..]).map_err(engine_error)?;
-                }
-                // The drafter has observed every token settled, the turn's end among them: it
-                // keeps the turn's tokens only. (A prediction head follows the target's batches,
-                // but learns of a rollback only when told.)
-                d.drafter.truncate(&*self.session, want).map_err(engine_error)?;
             }
         }
         let in_call = split.in_call();
