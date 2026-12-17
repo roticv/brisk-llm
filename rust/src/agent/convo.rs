@@ -89,6 +89,9 @@ impl<'a> Renderer<'a> {
         effort: Vec<u8>,
     ) -> Result<Renderer<'a>, Fail> {
         let format = chat::format_of(&chat)?;
+        if format == Format::Gemma4 && !matches!(effort.as_slice(), b"" | b"on" | b"off") {
+            return Err(b"Gemma 4 takes reasoning effort on or off (its thinking; off by default)".to_vec());
+        }
         if !format.has_tools() || !chat::template_has_tools(&chat)? {
             return Err(b"this model's chat template has no tool format (brisk agent needs one: Qwen3/3.5/4, Inkling, Gemma 4, Llama 3)".to_vec());
         }
@@ -135,10 +138,13 @@ impl<'a> Renderer<'a> {
                     .collect(),
             })
             .collect();
+        // Gemma 4's effort is its thinking, on or off (its template's default).
+        let gemma = self.format == Format::Gemma4;
         let options = chat::Options {
             generation_prompt,
             tools: self.tools.iter().map(Vec::as_slice).collect(),
-            reasoning_effort: self.effort.clone(),
+            reasoning_effort: if gemma { Vec::new() } else { self.effort.clone() },
+            think_requested: gemma && self.effort.as_slice() == b"on",
             ..chat::Options::default()
         };
         chat::render_file(&self.chat, &messages, options)

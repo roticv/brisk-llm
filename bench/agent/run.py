@@ -38,6 +38,8 @@ PRESETS = {
     ),
     "qwen4-lookup": ("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", ["--draft", "lookup"]),
     "inkling": ("Inkling-2-Mini-NVFP4.gguf", []),
+    "gemma-26b": ("gemma-4-26B-A4B-it-Q4_0.gguf", []),
+    "gemma-26b-think": ("gemma-4-26B-A4B-it-Q4_0.gguf", ["--effort", "on"]),
     "inkling-lookup": ("Inkling-2-Mini-NVFP4.gguf", ["--draft", "lookup"]),
     "qwen3-1.7b": ("Qwen3-1.7B-Q4_K_M.gguf", []),
 }

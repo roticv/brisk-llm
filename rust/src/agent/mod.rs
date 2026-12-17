@@ -62,7 +62,8 @@ options:
                         not commands that chain or redirect: ; & | < > ` $ ( ))
   --max-steps <n>       model turns per user message (default 50)
   --effort <level>      reasoning effort (Qwen4: xhigh, high, low, off; Inkling: none, minimal,
-                        low, medium, high, xhigh, max); default the template's (high)
+                        low, medium, high, xhigh, max; Gemma 4: on, off); default the
+                        template's (high; Gemma 4: off)
   --temp, --top-k, --top-p, --seed   sampling (defaults: the model's published ones)
   --draft <model|lookup|none> speculative decoding; output keeps its distribution (default:
                         a Qwen4 model's mtp-*.gguf beside it, if it fits in memory)
