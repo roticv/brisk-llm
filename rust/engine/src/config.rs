@@ -324,6 +324,12 @@ impl ModelConfig {
             && (self.head_dim_local == 0 || self.head_dim_local % 32 == 0)
     }
 
+    /// Gemma 4's mixture-of-experts variant: every layer's FFN is the dense MLP
+    /// beside the routed experts.
+    pub fn gemma_moe(&self) -> bool {
+        self.architecture == Architecture::Gemma4 && self.expert_count > 0
+    }
+
     pub fn has_ngram(&self) -> bool {
         self.ngram_heads != 0
     }

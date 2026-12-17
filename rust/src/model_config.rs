@@ -378,6 +378,21 @@ fn parse_general<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(
         if !c.ff_dims.is_empty() && c.ff_dims.len() != c.layer_count as usize {
             return fail("feed_forward_length array length");
         }
+        // The mixture-of-experts variant (26B-A4B): every layer's FFN is the dense MLP
+        // (a shared expert) beside `expert_used` of `expert_count` routed experts.
+        if meta.u32(&key("expert_count")).is_some() {
+            c.expert_count = meta.require_u32(&key("expert_count"))?;
+            c.expert_used = meta.require_u32(&key("expert_used_count"))?;
+            c.expert_ff = meta.require_u32(&key("expert_feed_forward_length"))?;
+            if c.expert_count == 0
+                || c.expert_used == 0
+                || c.expert_used > c.expert_count
+                || c.expert_used > MAX_EXPERTS_USED
+                || c.expert_ff == 0
+            {
+                return fail("gemma4: unsupported expert shape");
+            }
+        }
     }
     c.head_count = meta.require_u32(&key("attention.head_count"))?;
     if let Some(kv) = meta.array(&key("attention.head_count_kv")) {

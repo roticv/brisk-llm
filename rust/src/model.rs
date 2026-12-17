@@ -542,6 +542,23 @@ fn load_general(l: &mut Loader, config: &mut ModelConfig, model: &mut Model) -> 
         layer.gate = l.matrix(&name("ffn_gate.weight"), ff_l, embd)?;
         layer.up = l.matrix(&name("ffn_up.weight"), ff_l, embd)?;
         layer.down = l.matrix(&name("ffn_down.weight"), embd, ff_l)?;
+        if c.gemma_moe() {
+            // The routed experts beside the dense MLP (llama.cpp's gemma4.cpp): the router reads
+            // norm(x) / sqrt(embd) * router_scale; each expert's down rows carry a weight scale.
+            let (experts, eff) = (c.expert_count as usize, c.expert_ff as usize);
+            layer.router = l.matrix(&name("ffn_gate_inp.weight"), experts, embd)?;
+            layer.router_scale = l.load(&name("ffn_gate_inp.scale"), embd)?;
+            layer.moe_pre_norm = l.load(&name("pre_ffw_norm_2.weight"), embd)?;
+            layer.mlp_post_norm = l.load(&name("post_ffw_norm_1.weight"), embd)?;
+            layer.moe_post_norm = l.load(&name("post_ffw_norm_2.weight"), embd)?;
+            if l.file.tensor(&name("ffn_gate_up_exps.weight")).is_none() {
+                return fail(format!(
+                    "{block}: gemma4 experts without ffn_gate_up_exps are not supported"
+                ));
+            }
+            layer.gate_up_exps = l.experts(&name("ffn_gate_up_exps.weight"), experts, 2 * eff, embd)?;
+            layer.down_exps = l.experts(&name("ffn_down_exps.weight"), experts, embd, eff)?;
+        }
     }
     Ok(())
 }

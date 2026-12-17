@@ -22,6 +22,7 @@ pub mod audio;
 pub mod config;
 mod cxx;
 pub mod engine;
+mod gemma4;
 mod inkling2;
 pub mod model;
 pub mod mrope;

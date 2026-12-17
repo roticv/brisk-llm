@@ -2610,6 +2610,38 @@ kernel void moe_place(device const uint* choice [[buffer(0)]], device const floa
     }
 }
 
+// Gemma 4's MoE (the 26B-A4B), per token (256 threads): the routed experts' sum,
+// each weighted by its routing weight and its expert's weight scale, post-normed
+// (moe_post), added to the dense MLP's output post-normed (mlp_post), in proj.
+kernel void gemma_moe_combine(device float* proj [[buffer(0)]], device const float* expert_out [[buffer(1)]],
+                              device const uint* slot [[buffer(2)]], device const float* assign_weight [[buffer(3)]],
+                              device const uint* assign_expert [[buffer(4)]],
+                              device const float* expert_scale [[buffer(5)]],
+                              device const float* mlp_post [[buffer(6)]], device const float* moe_post [[buffer(7)]],
+                              constant MoeParams& p [[buffer(8)]], constant float& eps [[buffer(9)]],
+                              uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    float moe[16];  // dim <= 4096
+    float moe_ss = 0.0f, mlp_ss = 0.0f;
+    device float* pr = proj + (ulong)t * p.dim;
+    for (uint k = 0, i = tid; i < p.dim; i += 256, ++k) {
+        float acc = 0.0f;
+        for (uint u = 0; u < p.used; ++u) {
+            const uint pos = slot[t * p.used + u];
+            acc += assign_weight[pos] * expert_scale[assign_expert[pos]] * expert_out[(ulong)pos * p.dim + i];
+        }
+        moe[k] = acc;
+        moe_ss += acc * acc;
+        mlp_ss += pr[i] * pr[i];
+    }
+    const float moe_scale = rsqrt(group_sum(moe_ss, scratch, lane, sg) / float(p.dim) + eps);
+    const float mlp_scale = rsqrt(group_sum(mlp_ss, scratch, lane, sg) / float(p.dim) + eps);
+    for (uint k = 0, i = tid; i < p.dim; i += 256, ++k) {
+        pr[i] = pr[i] * mlp_scale * mlp_post[i] + moe[k] * moe_scale * moe_post[i];
+    }
+}
+
 kernel void moe_combine(device float* o [[buffer(0)]], device const float* shared_scale [[buffer(1)]],
                         device const uint* slot [[buffer(2)]], device const float* assign_weight [[buffer(3)]],
                         device const float* expert_out [[buffer(4)]], constant MoeParams& p [[buffer(5)]],

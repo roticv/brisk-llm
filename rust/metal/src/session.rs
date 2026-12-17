@@ -112,6 +112,11 @@ struct Target<'a> {
     out: Act<'a>,
 }
 
+/// Bytes of a `cols`-wide row of a weight format.
+fn w_row_bytes(f: WeightFormat, cols: usize) -> usize {
+    cols / f.block_elements() * f.block_bytes()
+}
+
 /// Whether Q8_0 matrix `b` follows matrix `a` (of `a_m`'s shape) in the same
 /// buffer, so one multiply of a's rows and b's covers both.
 fn follows(a: &Buf, a_m: &Matrix, b: &Buf) -> bool {
@@ -199,6 +204,16 @@ struct Layer {
     gate_stride: u32,
     up_stride: u32,
     down_stride: u32,
+    /// Gemma 4's MoE (`ModelConfig::gemma_moe`): the experts' fused gate|up stack
+    /// (down_exps, down_stride and router as Qwen4's; the router's rows carry its input
+    /// scale and 1 / sqrt(embd)), the experts' weight scales, the routed branch's
+    /// pre-norm and the two branches' post-norms.
+    gate_up_exps: Buf,
+    gate_up_stride: u32,
+    expert_scale: Buf,
+    moe_pre_norm: Buf,
+    mlp_post_norm: Buf,
+    moe_post_norm: Buf,
     ngram_key: Buf,
     ngram_value: Buf,
     ngram_norm_key: Buf,
@@ -269,6 +284,12 @@ impl Default for Layer {
             gate_exps: Buf::default(),
             up_exps: Buf::default(),
             down_exps: Buf::default(),
+            gate_up_exps: Buf::default(),
+            gate_up_stride: 0,
+            expert_scale: Buf::default(),
+            moe_pre_norm: Buf::default(),
+            mlp_post_norm: Buf::default(),
+            moe_post_norm: Buf::default(),
             gate_stride: 0,
             up_stride: 0,
             down_stride: 0,
@@ -350,6 +371,7 @@ struct Qwen4Kernels {
     moe_count: Retained<Pipeline>,
     moe_place: Retained<Pipeline>,
     moe_combine: Retained<Pipeline>,
+    gemma_moe_combine: Retained<Pipeline>,
     ngram_gate: Retained<Pipeline>,
     ngram_conv: Retained<Pipeline>,
     qsa_store: Retained<Pipeline>,
@@ -395,6 +417,11 @@ struct Scratch {
     moe_gate: Option<Retained<Buffer>>,
     moe_gate_h: Option<Retained<Buffer>>,
     moe_out: Option<Retained<Buffer>>,
+    /// Gemma 4's MoE: the router's input, then the experts' (float and half); ones (embd),
+    /// the router input norm's weight.
+    moe_xn: Option<Retained<Buffer>>,
+    moe_xn_h: Option<Retained<Buffer>>,
+    ones: Option<Retained<Buffer>>,
     /// Sparse attention: the indexer's keys and queries for the batch, each token's block
     /// scores and its mask row (a byte per block: kept or not).
     idx_k: Option<Retained<Buffer>>,
@@ -958,15 +985,22 @@ impl Session {
         if self.ink.is_some() {
             return self.ink_grouped_tiles();
         }
-        if self.model.config.architecture != Architecture::Qwen4 || !self.tiles_fit {
+        let gemma = self.model.config.gemma_moe();
+        if !(self.model.config.architecture == Architecture::Qwen4 || gemma) {
+            return Ok(());
+        }
+        // (Gemma 4's experts take the grouped tile for any batch, even of one token.)
+        if !self.tiles_fit && !gemma {
             return Ok(());
         }
         for l in 0..self.layers.len() {
-            for f in [
-                self.layers[l].gate_exps.format,
-                self.layers[l].up_exps.format,
-                self.layers[l].down_exps.format,
-            ] {
+            let g = &self.layers[l];
+            let formats = if gemma {
+                vec![g.gate_up_exps.format, g.down_exps.format]
+            } else {
+                vec![g.gate_exps.format, g.up_exps.format, g.down_exps.format]
+            };
+            for f in formats {
                 let id = kquant_format_id(f) as usize;
                 if self.grouped_tiles[id].is_none() {
                     self.grouped_tiles[id] = Some(tile_pipeline(&self.device, &self.library, id as u32, true)?);
@@ -1115,6 +1149,9 @@ impl Session {
                 g.ffn_sub_norm = self.floats(&l.feed_forward_sub_norm)?;
             }
             g.down = self.matrix(&l.down, "ffn_down")?;
+            if c.gemma_moe() {
+                self.map_gemma_moe(&mut g, l, li)?;
+            }
             // Checked here, not where the layer is encoded, where a failure would leave the encoder open.
             if g.out_scale != 1.0 && !g.ple_gate.is_some() && !g.ffn_post_norm.is_some() {
                 return Err(fail(
@@ -1302,6 +1339,91 @@ impl Session {
 
     /// A stack of expert matrices, used in place: one buffer and offset for all
     /// of them, and the bytes from one expert's matrix to the next.
+    /// Gemma 4's routed experts of layer `li` (`Layer`'s gemma fields).
+    fn map_gemma_moe(&mut self, g: &mut Layer, l: &brisk_engine::model::Layer, li: usize) -> Result<()> {
+        let embd = self.model.config.embedding_dim as usize;
+        let eff = self.model.config.expert_ff as usize;
+        let block = format!("blk.{li}.");
+        if embd % 64 != 0 || eff % 64 != 0 {
+            return Err(fail(format!(
+                "{block}: the grouped tile needs expert rows in multiples of 64"
+            )));
+        }
+        g.gate_up_exps = self.tile_experts(
+            &l.gate_up_exps,
+            &format!("{block}ffn_gate_up_exps"),
+            &mut g.gate_up_stride,
+        )?;
+        g.down_exps = self.tile_experts(&l.down_exps, &format!("{block}ffn_down_exps"), &mut g.down_stride)?;
+        if l.gate_up_exps.iter().any(|m| m.scale != 1.0) {
+            return Err(fail(format!(
+                "{block}ffn_gate_up_exps: a weight scale is not supported on the GPU"
+            )));
+        }
+        let scales: Vec<f32> = l.down_exps.iter().map(|m| m.scale).collect();
+        g.expert_scale = self.float_slice(&scales)?;
+        g.moe_pre_norm = self.floats(&l.moe_pre_norm)?;
+        g.mlp_post_norm = self.floats(&l.mlp_post_norm)?;
+        g.moe_post_norm = self.floats(&l.moe_post_norm)?;
+        // The router reads rms_norm(x) / sqrt(embd) * router_scale: its rows take the scale
+        // (logits are linear in the input), so it reads the plain norm.
+        let r = &l.router;
+        if r.format != WeightFormat::F32 || r.cols != embd || embd % 32 != 0 {
+            return Err(fail(format!(
+                "{block}ffn_gate_inp: a float router of the embedding width is needed"
+            )));
+        }
+        let inv = 1.0f32 / (embd as f32).sqrt();
+        let scale = l.router_scale.as_slice();
+        let blocks = embd / 32;
+        let mut quantised = vec![BlockQ8_0 { d: 0, qs: [0; 32] }; r.rows * blocks];
+        let mut row = vec![0.0f32; embd];
+        for e in 0..r.rows {
+            let w = r.f32_row(e);
+            for i in 0..embd {
+                row[i] = w[i] * inv * scale[i];
+            }
+            // SAFETY: a row of `embd` floats into its blocks within `quantised`.
+            unsafe { quant::quantize_q8_0(row.as_ptr(), quantised.as_mut_ptr().add(e * blocks), embd) };
+        }
+        let b = self.copy_of(
+            quantised.as_ptr().cast(),
+            quantised.len() * size_of::<BlockQ8_0>(),
+            || format!("cannot allocate a GPU buffer for {block}ffn_gate_inp"),
+        )?;
+        self.owned.push(b.clone());
+        g.router = Buf {
+            buffer: Some(b),
+            offset: 0,
+            format: WeightFormat::Q8_0,
+        };
+        Ok(())
+    }
+
+    /// A stack of expert matrices for the grouped tile only (no per-row gemv): as
+    /// `experts`, but Q4_0 too, with columns in multiples of 32.
+    fn tile_experts(&mut self, e: &[Matrix], name: &str, stride: &mut u32) -> Result<Buf> {
+        let first = &e[0];
+        if first.format == WeightFormat::Q4_0 {
+            let bytes = first.bytes.len();
+            for (i, m) in e.iter().enumerate().skip(1) {
+                if m.format != first.format || m.bytes.as_ptr() as usize != first.bytes.as_ptr() as usize + i * bytes {
+                    return Err(fail(format!("the experts of {name} are not one stack")));
+                }
+            }
+            if first.cols % 32 != 0 || bytes > 0xFFFF_FFFF {
+                return Err(fail(format!("{name}: Q4_0 experts need columns in multiples of 32")));
+            }
+            let Some(mut out) = self.locate(first.bytes.as_ptr() as usize, e.len() * bytes)? else {
+                return Err(fail(format!("{name} is not in the model file")));
+            };
+            out.format = first.format;
+            *stride = bytes as u32;
+            return Ok(out);
+        }
+        self.experts(e, name, stride)
+    }
+
     fn experts(&mut self, e: &[Matrix], name: &str, stride: &mut u32) -> Result<Buf> {
         let first = &e[0];
         let bytes = first.bytes.len();
@@ -1501,6 +1623,36 @@ impl Session {
             && c.rope_sections.iter().any(|&x| x != 0)
         {
             s.rope_pos = self.make(max_context * 4 * 4)?;
+        }
+        if c.gemma_moe() {
+            if c.expert_count > 1024 || c.expert_used > 32 {
+                return Err(fail("the Metal backend takes at most 1024 experts and 32 per token"));
+            }
+            let embd = c.embedding_dim as usize;
+            let eff = c.expert_ff as usize;
+            let assignments = MAX_BATCH * c.expert_used as usize;
+            s.router_out = self.make(MAX_BATCH * c.expert_count as usize * 4)?;
+            s.moe_choice = self.make(assignments * 4)?;
+            s.moe_weight = self.make(assignments * 4)?;
+            s.moe_shared = self.make(MAX_BATCH * 4)?;
+            s.moe_slot = self.make(assignments * 4)?;
+            s.moe_token = self.make(assignments * 4)?;
+            s.moe_aweight = self.make(assignments * 4)?;
+            s.moe_expert = self.make(assignments * 4)?;
+            s.moe_tiles = self.make((assignments / EXPERT_TILE as usize + c.expert_count as usize + 1) * 16)?;
+            s.moe_tile_count = self.make(4)?;
+            s.moe_counts = self.make(c.expert_count as usize * 4)?;
+            s.moe_x = self.make(16)?; // moe_route's direct layout, unused here
+            s.moe_gate = self.make(assignments * eff * 4)?; // up, then gelu(gate) * up
+            s.moe_gate_h = self.make(assignments * eff * 2)?;
+            s.moe_out = self.make(assignments * embd * 4)?;
+            s.moe_xn = self.make(MAX_BATCH * embd * 4)?;
+            s.moe_xn_h = self.make(MAX_BATCH * embd * 2)?;
+            let ones = vec![1.0f32; embd];
+            let b = self.copy_of(ones.as_ptr().cast(), embd * 4, || {
+                "cannot allocate a GPU buffer for ones".to_string()
+            })?;
+            s.ones = Some(b);
         }
         if c.architecture == Architecture::Qwen4 {
             if c.expert_count > 1024 || c.expert_used > 32 || c.hc_count > 16 {
@@ -1816,6 +1968,33 @@ impl Session {
         out_offset: usize,
         force_float: bool,
     ) {
+        self.encode_norm_halves(
+            p,
+            input,
+            w,
+            out,
+            rows,
+            dim,
+            in_offset,
+            out_offset,
+            self.tiled(rows) && !force_float,
+        );
+    }
+
+    /// As `encode_norm`, the half copy written when `half_out` (for a tile whatever the batch).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_norm_halves(
+        &self,
+        p: &Pass,
+        input: &Buffer,
+        w: &Buf,
+        out: Act,
+        rows: usize,
+        dim: usize,
+        in_offset: usize,
+        out_offset: usize,
+        half_out: bool,
+    ) {
         p.pipeline(&self.k.rms_norm);
         p.set_at(Some(input), in_offset, 0);
         p.set(w, 1);
@@ -1823,7 +2002,7 @@ impl Session {
         let np = NormParams {
             dim: dim as u32,
             eps: self.eps(),
-            half_out: (self.tiled(rows) && !force_float) as u32,
+            half_out: half_out as u32,
             residual: 0,
             then_norm: 0,
             out_scale: 1.0,
@@ -2847,6 +3026,158 @@ impl Session {
         p.dispatch(n * self.model.config.residual_dim() as usize);
     }
 
+    /// Gemma 4's routed experts for the batch (`ModelConfig::gemma_moe`), from x (the
+    /// attention's residual), added to the dense MLP's output in proj, both post-normed:
+    /// the router (its input scale in its rows) reads rms_norm(x); the assignments are
+    /// grouped by expert for the grouped tile, which takes them for any batch, a single
+    /// token's too; the experts read rms_norm(x, moe_pre_norm) in place by token.
+    fn encode_gemma_moe(&self, p: &Pass, g: &Layer, n: usize) {
+        let c = &self.model.config;
+        let s = &self.s;
+        let k4 = self.k4();
+        let embd = c.embedding_dim as usize;
+        let eff = c.expert_ff as usize;
+        let n_assign = n * c.expert_used as usize;
+        let x = s.x.as_deref().expect("the residual");
+        let ones = Buf {
+            buffer: s.ones.clone(),
+            offset: 0,
+            format: WeightFormat::Q4_0,
+        };
+        let xn = act(&s.moe_xn, &s.moe_xn_h);
+        let mp = MoeParams {
+            n: n as u32,
+            experts: c.expert_count,
+            used: c.expert_used,
+            dim: c.embedding_dim,
+            tile: EXPERT_TILE,
+            direct: 0,
+        };
+        self.norm(p, x, &ones, xn, n, embd);
+        self.matmul(
+            p,
+            &[Target {
+                w: &g.router,
+                rows: c.expert_count as usize,
+                out: act_f(&s.router_out),
+            }],
+            embd,
+            xn,
+            n,
+        );
+        p.pipeline(&k4.moe_route);
+        p.set_b(s.router_out.as_deref(), 0);
+        p.set_b(s.moe_xn.as_deref(), 1);
+        p.set(&ones, 2); // no shared expert gate: its scale is computed and unused
+        p.set_b(s.moe_choice.as_deref(), 3);
+        p.set_b(s.moe_weight.as_deref(), 4);
+        p.set_b(s.moe_shared.as_deref(), 5);
+        p.bytes(&mp, 6);
+        p.set_b(s.moe_expert.as_deref(), 7);
+        p.set_b(s.moe_aweight.as_deref(), 8);
+        p.set_b(s.moe_slot.as_deref(), 9);
+        p.set_b(s.moe_x.as_deref(), 10);
+        p.groups(n, 256);
+        p.pipeline(&k4.moe_count);
+        p.set_b(s.moe_choice.as_deref(), 0);
+        p.set_b(s.moe_counts.as_deref(), 1);
+        p.bytes(&mp, 2);
+        p.groups(c.expert_count as usize, 256);
+        p.pipeline(&k4.moe_place);
+        p.set_b(s.moe_choice.as_deref(), 0);
+        p.set_b(s.moe_weight.as_deref(), 1);
+        p.set_b(s.moe_token.as_deref(), 2);
+        p.set_b(s.moe_aweight.as_deref(), 3);
+        p.set_b(s.moe_slot.as_deref(), 4);
+        p.set_b(s.moe_expert.as_deref(), 5);
+        p.set_b(s.moe_tiles.as_deref(), 6);
+        p.set_b(s.moe_tile_count.as_deref(), 7);
+        p.bytes(&mp, 8);
+        p.set_b(s.moe_counts.as_deref(), 9);
+        p.groups(c.expert_count as usize, 256);
+        // The experts' input (its half copy for the grouped tile whatever the batch).
+        self.encode_norm_halves(p, x, &g.moe_pre_norm, xn, n, embd, 0, 0, true);
+        let max_tiles = n_assign.div_ceil(EXPERT_TILE as usize) + (c.expert_count as usize).min(n_assign);
+        // One grouped multiply: weights w (rows of each expert, `stride` bytes apart), input
+        // `input` (by token with `gather`), out (and its half copy), the epilogue's aux.
+        let tile = |w: &Buf,
+                    stride: u32,
+                    rows: usize,
+                    cols: usize,
+                    input: Act,
+                    gather: bool,
+                    mode: u32,
+                    out: Act,
+                    aux: Option<&Buffer>| {
+            let pipeline = self.grouped_tiles[kquant_format_id(w.format) as usize]
+                .as_deref()
+                .expect("the grouped tile, built with the session");
+            p.pipeline(pipeline);
+            p.set(w, 0);
+            p.set_b(input.h, 1);
+            p.set_b(out.f, 2);
+            let mp = MatmulParams {
+                rows: rows as u32,
+                cols: cols as u32,
+                n: n_assign as u32,
+                mode,
+                write_half: out.h.is_some() as u32,
+                expert_bytes: stride,
+                split: 0,
+                gather: gather as u32,
+            };
+            p.bytes(&mp, 3);
+            p.set_b(aux.or(out.f), 4);
+            p.set_b(out.h.or(input.h), 5);
+            p.set_b(s.moe_tiles.as_deref(), 6);
+            p.set_b(s.moe_tile_count.as_deref(), 7);
+            p.set_b(s.moe_token.as_deref(), 8);
+            p.groups_2d(rows / 64, max_tiles, 128);
+        };
+        // up (the second half of each expert's gate|up rows), then gelu(gate) * up in place.
+        let up_rows = Buf {
+            offset: g.gate_up_exps.offset + eff * w_row_bytes(g.gate_up_exps.format, embd),
+            ..g.gate_up_exps.clone()
+        };
+        let up_out = act_f(&s.moe_gate);
+        tile(&up_rows, g.gate_up_stride, eff, embd, xn, true, STORE, up_out, None);
+        let act_out = act(&s.moe_gate, &s.moe_gate_h);
+        tile(
+            &g.gate_up_exps,
+            g.gate_up_stride,
+            eff,
+            embd,
+            xn,
+            true,
+            MUL_GELU,
+            act_out,
+            s.moe_gate.as_deref(),
+        );
+        tile(
+            &g.down_exps,
+            g.down_stride,
+            embd,
+            eff,
+            act_out,
+            false,
+            STORE,
+            act_f(&s.moe_out),
+            None,
+        );
+        p.pipeline(&k4.gemma_moe_combine);
+        p.set_b(s.proj.as_deref(), 0);
+        p.set_b(s.moe_out.as_deref(), 1);
+        p.set_b(s.moe_slot.as_deref(), 2);
+        p.set_b(s.moe_aweight.as_deref(), 3);
+        p.set_b(s.moe_expert.as_deref(), 4);
+        p.set(&g.expert_scale, 5);
+        p.set(&g.mlp_post_norm, 6);
+        p.set(&g.moe_post_norm, 7);
+        p.bytes(&mp, 8);
+        p.bytes(&c.rms_epsilon, 9);
+        p.groups(n, 256);
+    }
+
     /// A multiply by one matrix of each assignment's expert (a stack `stride`
     /// bytes apart), the n_assign rows of `in` sorted by expert (moe_place's
     /// order). With `up`, w is the gate stack and the result is silu(gate) *
@@ -3639,6 +3970,12 @@ impl Session {
                     gate_a,
                     n,
                 );
+                if c.gemma_moe() {
+                    // The routed experts, added to the MLP's output (both post-normed) in proj.
+                    p.checkpoint("matmul_down");
+                    self.encode_gemma_moe(p, g, n);
+                    p.checkpoint("moe");
+                }
                 // ... and the next layer's attention pre-norm in the same pass (Gemma 4's
                 // layer scalar, where the file has one, applies to the updated residual).
                 let last = l + 1 == self.layers.len();
@@ -3837,6 +4174,15 @@ impl Session {
                 report("attended", &self.s.attended, n * qdim);
                 report("proj", &self.s.proj, n * embd);
                 report("gate", &self.s.gate, n * ff);
+                if self.model.config.gemma_moe() {
+                    let c = &self.model.config;
+                    let na = n * c.expert_used as usize;
+                    report("router", &self.s.router_out, n * c.expert_count as usize);
+                    report("moe_xn", &self.s.moe_xn, n * embd);
+                    report("aweight", &self.s.moe_aweight, na);
+                    report("moe_gate", &self.s.moe_gate, na * c.expert_ff as usize);
+                    report("moe_out", &self.s.moe_out, na * embd);
+                }
             }
         }
         if self.ink.is_some() {
@@ -4030,7 +4376,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
     let sigmoid_mul = pipeline("sigmoid_mul")?;
     let softcap = pipeline("softcap")?;
     let attention_combine = pipeline("attention_combine")?;
-    let k4 = if mc.architecture == Architecture::Qwen4 {
+    let k4 = if mc.architecture == Architecture::Qwen4 || mc.gemma_moe() {
         Some(Qwen4Kernels {
             hc_norm: pipeline("hc_norm")?,
             hc_low: pipeline("hc_low")?,
@@ -4042,6 +4388,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
             moe_count: pipeline("moe_count")?,
             moe_place: pipeline("moe_place")?,
             moe_combine: pipeline("moe_combine")?,
+            gemma_moe_combine: pipeline("gemma_moe_combine")?,
             ngram_gate: pipeline("ngram_gate")?,
             qsa_store: pipeline("qsa_store")?,
             qsa_pool: pipeline("qsa_pool")?,

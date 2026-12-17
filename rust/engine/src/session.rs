@@ -131,6 +131,8 @@ pub struct Session {
     pub(crate) shared_scale: Vec<f32>,
     pub(crate) moe_token: Vec<u32>,
     pub(crate) moe_weight: Vec<f32>,
+    /// Gemma 4's routed experts: the router's input, then the experts' post-normed sum.
+    pub(crate) moe_sum: Vec<f32>,
     pub(crate) grouped_activations: Vec<AlignedBytes>,
     pub(crate) history: Vec<Token>,
     pub(crate) ngram_emb: Vec<f32>,
@@ -343,6 +345,7 @@ impl Session {
             shared_scale: Vec::new(),
             moe_token: Vec::new(),
             moe_weight: Vec::new(),
+            moe_sum: Vec::new(),
             grouped_activations: Vec::new(),
             history: Vec::new(),
             ngram_emb: Vec::new(),
@@ -432,6 +435,9 @@ impl Session {
         s.logits = filled(c.vocab_size as usize, 0.0);
         if c.architecture == Architecture::Qwen4 {
             s.init_qwen4();
+        }
+        if c.gemma_moe() {
+            s.init_gemma_moe();
         }
         if c.architecture == Architecture::Inkling2 {
             s.inkling = Some(Box::new(crate::inkling2::State::new(&model, s.max_context)));
@@ -1409,13 +1415,27 @@ impl Session {
                 add_time(&mut self.profile.activation, timed);
             }
             self.multiply_one(&layer.down, gate.0, n, projected.0)?;
+            let gemma_moe = c.gemma_moe();
+            if gemma_moe {
+                self.forward_gemma_moe(l, n)?;
+            }
             {
                 let timed = Instant::now();
                 let post_norm = layer.feed_forward_post_norm.as_slice();
+                let mlp_post = layer.mlp_post_norm.as_slice();
+                let moe_sum = Shared::of(&mut self.moe_sum);
                 // SAFETY: task t updates its own token's rows.
                 self.pool.run(n, &|t| unsafe {
                     let h = hidden.at(t * embd);
                     let p = projected.at(t * embd);
+                    if gemma_moe {
+                        // Gemma 4's MoE: the MLP's output post-normed, plus the routed experts'.
+                        rms_norm_raw(p, embd, mlp_post, eps, p);
+                        let m = moe_sum.at(t * embd);
+                        for i in 0..embd {
+                            *p.add(i) += *m.add(i);
+                        }
+                    }
                     if !post_norm.is_empty() {
                         rms_norm_raw(p, embd, post_norm, eps, p);
                     }

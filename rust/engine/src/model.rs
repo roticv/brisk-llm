@@ -300,6 +300,15 @@ pub struct Layer {
     pub down_exps: Vec<Matrix>,
     /// The shared expert's gate vector (embedding_dim).
     pub shared_gate: Floats,
+    /// Gemma 4's MoE (`ModelConfig::gemma_moe`): per expert, gate's rows then up's
+    /// (2 expert_ff x embedding_dim); the router input's per-channel scale; the
+    /// routed branch's pre-norm and the two branches' post-norms (the dense MLP is
+    /// gate/up/down, its pre-norm feed_forward_norm).
+    pub gate_up_exps: Vec<Matrix>,
+    pub router_scale: Floats,
+    pub moe_pre_norm: Floats,
+    pub mlp_post_norm: Floats,
+    pub moe_post_norm: Floats,
     /// The n-gram embedding's projections and norms (the n-gram layer only).
     pub ngram_key: Matrix,
     pub ngram_value: Matrix,
@@ -359,6 +368,11 @@ impl Default for Layer {
             up_exps: Vec::new(),
             down_exps: Vec::new(),
             shared_gate: Floats::EMPTY,
+            gate_up_exps: Vec::new(),
+            router_scale: Floats::EMPTY,
+            moe_pre_norm: Floats::EMPTY,
+            mlp_post_norm: Floats::EMPTY,
+            moe_post_norm: Floats::EMPTY,
             ngram_key: Matrix::default(),
             ngram_value: Matrix::default(),
             ngram_norm_key: Floats::EMPTY,

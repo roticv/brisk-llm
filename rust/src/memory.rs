@@ -170,6 +170,13 @@ pub fn estimate_memory_kv(
             e.scratch += batch * (8 * c.residual_dim() as usize + 2 * embd + c.expert_count as usize) * f;
             e.scratch += assignments * (2 * embd + 2 * c.expert_ff as usize) * f;
         }
+        if c.gemma_moe() {
+            // Gemma 4's routed experts: per assignment the input, the gate|up rows, the
+            // activation and the output; per token the router's logits and the sum.
+            let assignments = batch * c.expert_used as usize;
+            e.scratch += assignments * (2 * embd + 3 * c.expert_ff as usize) * f;
+            e.scratch += batch * (c.expert_count as usize + embd) * f;
+        }
     } else {
         // The Metal session: a batch of 512 tokens with float and half copies of the activations,
         // the batched attention's scores (float) and probabilities (half) for the batch over
@@ -194,6 +201,13 @@ pub fn estimate_memory_kv(
             e.scratch += batch
                 * (26 * c.residual_dim() as usize + 6 * c.hc_rank as usize + 10 * embd + 4 * c.expert_count as usize);
             e.scratch += assignments * (8 * embd + 6 * c.expert_ff as usize);
+        }
+        if c.gemma_moe() {
+            // Gemma 4's routed experts: per assignment the activation (float and half) and the
+            // output; per token the router's logits and the experts' input (float and half).
+            let assignments = batch * c.expert_used as usize;
+            e.scratch += assignments * (4 * embd + 6 * c.expert_ff as usize);
+            e.scratch += batch * (4 * c.expert_count as usize + 6 * embd);
         }
     }
     e
