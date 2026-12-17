@@ -112,6 +112,18 @@ struct Target<'a> {
     out: Act<'a>,
 }
 
+/// Whether Q8_0 matrix `b` follows matrix `a` (of `a_m`'s shape) in the same
+/// buffer, so one multiply of a's rows and b's covers both.
+fn follows(a: &Buf, a_m: &Matrix, b: &Buf) -> bool {
+    let same = match (&a.buffer, &b.buffer) {
+        (Some(x), Some(y)) => Retained::as_ptr(x) == Retained::as_ptr(y),
+        _ => false,
+    };
+    same && a.format == WeightFormat::Q8_0
+        && b.format == WeightFormat::Q8_0
+        && b.offset == a.offset + a_m.rows * (a_m.cols / 32) * size_of::<BlockQ8_0>()
+}
+
 /// A Qwen4 hyper-connection mixer: per-stream norm weights, the low-rank
 /// projection, the per-stream inject rows (none for the output mixer), the up projection.
 #[derive(Clone, Default)]
@@ -161,6 +173,9 @@ struct Layer {
     ssm_gate: Buf,
     ssm_alpha: Buf,
     ssm_beta: Buf,
+    /// Qwen4: alpha's rows follow beta's in one Q8_0 buffer (the file's fused
+    /// ssm_beta_alpha): a batch's tiled multiply takes them together.
+    beta_alpha: bool,
     ssm_out: Buf,
     ssm_a: Buf,
     ssm_dt: Buf,
@@ -236,6 +251,7 @@ impl Default for Layer {
             ssm_gate: Buf::default(),
             ssm_alpha: Buf::default(),
             ssm_beta: Buf::default(),
+            beta_alpha: false,
             ssm_out: Buf::default(),
             ssm_a: Buf::default(),
             ssm_dt: Buf::default(),
@@ -1323,15 +1339,7 @@ impl Session {
                 mx.inject = self.readable(&m.inject, &format!("{name}inject"))?;
             }
         }
-        let same = |a: &Buf, b: &Buf| match (&a.buffer, &b.buffer) {
-            (Some(x), Some(y)) => Retained::as_ptr(x) == Retained::as_ptr(y),
-            _ => false,
-        };
-        mx.fused = m.inject.rows != 0
-            && mx.down.format == WeightFormat::Q8_0
-            && mx.inject.format == WeightFormat::Q8_0
-            && same(&mx.down, &mx.inject)
-            && mx.inject.offset == mx.down.offset + m.down.rows * (m.down.cols / 32) * size_of::<BlockQ8_0>();
+        mx.fused = m.inject.rows != 0 && follows(&mx.down, &m.down, &mx.inject);
         mx.up = self.readable(&m.up, &format!("{name}up"))?;
         Ok(mx)
     }
@@ -1403,8 +1411,16 @@ impl Session {
             if c.layer_is_recurrent(li) {
                 g.ssm_qkv = self.readable(&l.ssm_qkv, &format!("{block}attn_qkv"))?;
                 g.ssm_gate = self.readable(&l.ssm_gate, &format!("{block}attn_gate"))?;
-                g.ssm_alpha = self.readable(&l.ssm_alpha, &format!("{block}ssm_alpha"))?;
-                g.ssm_beta = self.readable(&l.ssm_beta, &format!("{block}ssm_beta"))?;
+                if l.ssm_beta.format == WeightFormat::F32 && l.ssm_alpha.format == WeightFormat::F32 {
+                    // Quantised into one buffer, alpha's rows after beta's (as the file's fused tensor).
+                    let [beta, alpha] =
+                        self.readable_stacked([&l.ssm_beta, &l.ssm_alpha], &format!("{block}ssm_beta_alpha"))?;
+                    (g.ssm_beta, g.ssm_alpha) = (beta, alpha);
+                } else {
+                    g.ssm_alpha = self.readable(&l.ssm_alpha, &format!("{block}ssm_alpha"))?;
+                    g.ssm_beta = self.readable(&l.ssm_beta, &format!("{block}ssm_beta"))?;
+                }
+                g.beta_alpha = l.ssm_beta.rows == l.ssm_alpha.rows && follows(&g.ssm_beta, &l.ssm_beta, &g.ssm_alpha);
                 g.ssm_out = self.readable(&l.ssm_out, &format!("{block}ssm_out"))?;
                 g.ssm_a = self.floats(&l.ssm_a)?;
                 g.ssm_dt = self.floats(&l.ssm_dt_bias)?;
@@ -2188,28 +2204,50 @@ impl Session {
             normed_a,
             n,
         );
-        self.encode_matmul(
-            p,
-            &[
-                Target {
-                    w: &g.ssm_alpha,
-                    rows: heads,
-                    out: act_f(&s.alpha_buf),
-                },
-                Target {
-                    w: &g.ssm_beta,
-                    rows: heads,
-                    out: act_f(&s.beta_buf),
-                },
-            ],
-            embd,
-            normed_a,
-            n,
-            STORE,
-            None,
-            0,
-            true, // 16 rows: no tile
-        );
+        if g.beta_alpha && self.tiled(n) {
+            // A batch: beta's rows and alpha's as one tiled multiply, alpha's stored to alpha_buf.
+            p.pipeline(self.tile_for(WeightFormat::Q8_0));
+            p.set(&g.ssm_beta, 0);
+            p.set_b(normed_a.h, 1);
+            p.set_b(s.beta_buf.as_deref(), 2);
+            let mp = MatmulParams {
+                rows: 2 * heads as u32,
+                cols: embd as u32,
+                n: n as u32,
+                mode: STORE,
+                write_half: 0,
+                expert_bytes: 0,
+                split: heads as u32,
+                gather: 0,
+            };
+            p.bytes(&mp, 3);
+            p.set_b(s.beta_buf.as_deref(), 4);
+            p.set_b(s.alpha_buf.as_deref(), 5);
+            p.groups_2d((2 * heads).div_ceil(64), n.div_ceil(64), 128);
+        } else {
+            self.encode_matmul(
+                p,
+                &[
+                    Target {
+                        w: &g.ssm_alpha,
+                        rows: heads,
+                        out: act_f(&s.alpha_buf),
+                    },
+                    Target {
+                        w: &g.ssm_beta,
+                        rows: heads,
+                        out: act_f(&s.beta_buf),
+                    },
+                ],
+                embd,
+                normed_a,
+                n,
+                STORE,
+                None,
+                0,
+                true, // 16 rows: no tile
+            );
+        }
         p.checkpoint("matmul");
         let snap_from = (n - n.min(SNAPSHOT_STEPS)) as u32;
         let cp = GdnConvParams {
