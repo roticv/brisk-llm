@@ -275,6 +275,58 @@ fn reasoning_past_the_budget_is_closed_and_the_model_acts() {
 }
 
 #[test]
+fn a_call_that_does_not_parse_is_answered_not_taken_for_the_answer() {
+    let (name, bytes) = formats().remove(0);
+    assert_eq!(name, "qwen4");
+    let file = Gguf::parse(&bytes).unwrap();
+    let tok = Tokenizer::new(&file).unwrap();
+    let dir = scratch("malformed");
+    std::fs::write(dir.join("calc.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    let script: Vec<Vec<Token>> = [
+        "I should read it.</think><tool_call>\nnot a call at all\n</tool_call><|im_end|>",
+        "Again.</think><tool_call>\n<function=read_file>\n<parameter=path>\ncalc.py\n</parameter>\n</function>\n</tool_call><|im_end|>",
+        "Done.</think>It subtracts.<|im_end|>",
+    ]
+    .iter()
+    .map(|t| tok.encode(t.as_bytes(), true))
+    .collect();
+    let mut session = Scripted::new(script, tok.vocab_size());
+    let renderer = Renderer::new(&tok, ChatFile::of(&file), tools::definitions(), Vec::new()).unwrap();
+    let tools = Tools::new(&dir, true, Vec::new(), false).unwrap();
+    let sampler = SamplerConfig {
+        temperature: 0.0,
+        ..SamplerConfig::default()
+    };
+    let mut agent = Agent::new(
+        &mut session,
+        &tok,
+        renderer,
+        tools,
+        sampler,
+        None,
+        1 << 16,
+        10,
+        true,
+        None,
+    );
+    agent
+        .run(Some(b"What does add() do?"), &mut || Prompted::End, &mut |_| {
+            Approval::No
+        })
+        .unwrap();
+    let roles: Vec<&str> = agent.msgs.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        ["system", "user", "assistant", "user", "assistant", "tool", "assistant"]
+    );
+    assert_eq!(agent.msgs[3].content, MALFORMED_NOTE.as_bytes());
+    assert_eq!(agent.totals.end, "done");
+    assert_eq!(agent.msgs[6].content, b"It subtracts.");
+    drop(agent);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn the_loop_stops_at_max_steps_and_a_full_context() {
     let (name, bytes) = formats().remove(0);
     let file = Gguf::parse(&bytes).unwrap();

@@ -43,14 +43,41 @@ const SKIP_DIRS: [&str; 8] = [
     ".mypy_cache",
 ];
 
+/// A file tool's path: `file_path`, the name its definition gives (which sorts before
+/// the tools' other arguments: Gemma 4 writes them in that order, and forgot a path
+/// written after a long text), or `file` or `path`, names models also use.
+fn file_arg(args: &Args) -> Result<String, String> {
+    for name in ["file_path", "file", "path"] {
+        if let Some(f) = args.string(name)? {
+            return Ok(f);
+        }
+    }
+    Err("missing argument 'file_path' (the file's path)".to_string())
+}
+
+/// Whether every non-blank line of `text` starts with a line number as read_file shows
+/// it (digits then a tab, '|' or ':'): text copied from its output, numbers included.
+fn numbered(text: &str) -> bool {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty()).peekable();
+    lines.peek().is_some()
+        && lines.all(|l| {
+            let t = l.trim_start();
+            let digits = t.chars().take_while(char::is_ascii_digit).count();
+            digits > 0 && t[digits..].starts_with(['\t', '|', ':'])
+        })
+}
+
+const NUMBERED: &str = "{arg} starts every line with read_file's line numbers, which are not part of the \
+     file: give the text without them; nothing was written";
+
 /// The tools' JSON-schema definitions (OpenAI's form, as the chat templates take them).
 pub fn definitions() -> Vec<Vec<u8>> {
     let defs: [&str; 6] = [
-        r#"{"type": "function", "function": {"name": "read_file", "description": "Read a text file of the project. Returns its lines numbered as `cat -n` does (the numbers are not part of the file). At most 400 lines per call: use start_line and end_line for long files.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Path relative to the project root."}, "start_line": {"type": "integer", "description": "First line to show (1-based). Optional."}, "end_line": {"type": "integer", "description": "Last line to show (inclusive). Optional."}}, "required": ["path"]}}}"#,
+        r#"{"type": "function", "function": {"name": "read_file", "description": "Read a text file of the project. Returns its lines numbered as `cat -n` does (the numbers are not part of the file). At most 400 lines per call: use start_line and end_line for long files.", "parameters": {"type": "object", "properties": {"file_path": {"type": "string", "description": "Path relative to the project root."}, "start_line": {"type": "integer", "description": "First line to show (1-based). Optional."}, "end_line": {"type": "integer", "description": "Last line to show (inclusive). Optional."}}, "required": ["file_path"]}}}"#,
         r#"{"type": "function", "function": {"name": "list_dir", "description": "List a directory of the project: subdirectories end with '/', files show their size.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Directory relative to the project root (default: the root)."}, "recursive": {"type": "boolean", "description": "List the whole tree below it (skips .git, target, node_modules, caches)."}}, "required": []}}}"#,
         r#"{"type": "function", "function": {"name": "grep", "description": "Search the project's text files for a regular expression (Python-like syntax: . [] \\d \\w \\s \\b ^ $ | () * + ? {m,n}), or for literal text with literal=true. Returns matching lines as path:line: text. Skips .git, target, node_modules, caches and binary files.", "parameters": {"type": "object", "properties": {"pattern": {"type": "string", "description": "The regular expression (or text, with literal=true)."}, "path": {"type": "string", "description": "A directory or file to search (default: the whole project)."}, "glob": {"type": "string", "description": "Only files whose name matches this pattern, e.g. *.py."}, "literal": {"type": "boolean", "description": "Search for the pattern as plain text."}, "ignore_case": {"type": "boolean", "description": "Match regardless of case."}}, "required": ["pattern"]}}}"#,
-        r#"{"type": "function", "function": {"name": "edit_file", "description": "Edit a file by replacing text: old_text must occur exactly once in the file, written exactly as it is in the file (whitespace included, without read_file's line numbers); include enough surrounding lines to make it unique. To create a file or replace all of it, use write_file.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Path relative to the project root."}, "old_text": {"type": "string", "description": "The exact text to replace."}, "new_text": {"type": "string", "description": "The text to put in its place."}}, "required": ["path", "old_text", "new_text"]}}}"#,
-        r#"{"type": "function", "function": {"name": "write_file", "description": "Write a whole file (created, with its directories, or overwritten).", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Path relative to the project root."}, "content": {"type": "string", "description": "The file's complete new content."}}, "required": ["path", "content"]}}}"#,
+        r#"{"type": "function", "function": {"name": "edit_file", "description": "Edit a file by replacing text: old_text must occur exactly once in the file, written exactly as it is in the file (whitespace included, without read_file's line numbers); include enough surrounding lines to make it unique. To create a file or replace all of it, use write_file.", "parameters": {"type": "object", "properties": {"file_path": {"type": "string", "description": "Path relative to the project root."}, "old_text": {"type": "string", "description": "The exact text to replace."}, "new_text": {"type": "string", "description": "The text to put in its place."}}, "required": ["file_path", "old_text", "new_text"]}}}"#,
+        r#"{"type": "function", "function": {"name": "write_file", "description": "Write a whole file (created, with its directories, or overwritten).", "parameters": {"type": "object", "properties": {"file_path": {"type": "string", "description": "Path relative to the project root."}, "text": {"type": "string", "description": "The file's complete new text."}}, "required": ["file_path", "text"]}}}"#,
         r#"{"type": "function", "function": {"name": "run", "description": "Run a shell command (/bin/sh -c) in the project root, e.g. to run tests or build. Returns its combined stdout and stderr (long output is cut in the middle) and exit code. No input; interactive commands will not work.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "The command line."}, "timeout": {"type": "integer", "description": "Seconds before it is killed (default 120, at most 900)."}}, "required": ["command"]}}}"#,
     ];
     defs.iter().map(|d| d.as_bytes().to_vec()).collect()
@@ -376,7 +403,7 @@ impl Tools {
     }
 
     fn read_file(&self, args: &Args) -> Result<Outcome, String> {
-        let path = args.required("path")?;
+        let path = file_arg(args)?;
         let p = self.resolve(&path)?;
         let shown = self.show(&p);
         if !p.exists() {
@@ -607,9 +634,12 @@ impl Tools {
     }
 
     fn edit_file(&self, args: &Args) -> Result<Outcome, String> {
-        let path = args.required("path")?;
+        let path = file_arg(args)?;
         let old = args.required("old_text")?;
         let new = args.string("new_text")?.unwrap_or_default();
+        if numbered(&new) {
+            return Err(NUMBERED.replace("{arg}", "new_text"));
+        }
         let p = self.resolve(&path)?;
         let shown = self.show(&p);
         if !p.exists() {
@@ -652,12 +682,7 @@ impl Tools {
         let line_of = |at: usize| text[..at].matches('\n').count() + 1;
         if found.is_empty() {
             let mut hint = String::new();
-            let numbered = old.lines().filter(|l| !l.trim().is_empty()).all(|l| {
-                let t = l.trim_start();
-                let digits = t.chars().take_while(char::is_ascii_digit).count();
-                digits > 0 && t[digits..].starts_with(['\t', '|', ':'])
-            });
-            if numbered {
+            if numbered(&old) {
                 hint = " It seems to include read_file's line numbers, which are not part of the file.".to_string();
             } else if positions(&text, old.trim()).len() == 1 {
                 hint = " The text without its leading and trailing whitespace occurs once: check the whitespace and blank lines at its ends.".to_string();
@@ -715,8 +740,14 @@ impl Tools {
     }
 
     fn write_file(&self, args: &Args) -> Result<Outcome, String> {
-        let path = args.required("path")?;
-        let content = args.string("content")?.unwrap_or_default();
+        let path = file_arg(args)?;
+        let content = match args.string("text")? {
+            Some(t) => t,
+            None => args.string("content")?.unwrap_or_default(),
+        };
+        if numbered(&content) {
+            return Err(NUMBERED.replace("{arg}", "text"));
+        }
         let p = self.resolve(&path)?;
         let shown = self.show(&p);
         if p.is_dir() {
@@ -1025,6 +1056,36 @@ mod tests {
             r#"{"path": "f.py", "old_text": "     2\tb = 2", "new_text": "b = 5"}"#,
         );
         assert!(!r.ok && r.text.contains("line numbers"), "{}", r.text);
+        // new text copied from read_file's output, numbers and all, is refused
+        let r = call(
+            &mut t,
+            "edit_file",
+            r#"{"file": "f.py", "old_text": "b = 2", "new_text": "     2\tb = 5\n     3\tc = 6"}"#,
+        );
+        assert!(
+            !r.ok && r.text.contains("line numbers") && r.text.contains("new_text"),
+            "{}",
+            r.text
+        );
+        let w = call(
+            &mut t,
+            "write_file",
+            r#"{"file": "g.py", "text": "1\tx = 1\n2\ty = 2\n"}"#,
+        );
+        assert!(!w.ok && w.text.contains("line numbers"), "{}", w.text);
+        assert!(!root.join("g.py").exists());
+        // `file` and `text` as the definitions give them; `path` and `content` still taken
+        let w = call(&mut t, "write_file", r#"{"file": "g.py", "text": "x = 1\n"}"#);
+        assert!(w.ok, "{}", w.text);
+        let w = call(&mut t, "write_file", r#"{"path": "h.py", "content": "y = 2\n"}"#);
+        assert!(
+            w.ok && std::fs::read_to_string(root.join("h.py")).unwrap() == "y = 2\n",
+            "{}",
+            w.text
+        );
+        assert!(call(&mut t, "read_file", r#"{"file": "g.py"}"#).ok);
+        let r = call(&mut t, "write_file", r#"{"text": "z"}"#);
+        assert!(!r.ok && r.text.contains("missing argument 'file_path'"), "{}", r.text);
         let r = call(
             &mut t,
             "edit_file",

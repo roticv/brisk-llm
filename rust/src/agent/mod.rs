@@ -87,6 +87,11 @@ const TURN_TOKENS: usize = 16384;
 /// deliberated through a whole turn ended the run without writing anything
 /// (Qwen's "thinking budget": close the block, let the model go on).
 const REASONING_BUDGET: usize = 12288;
+/// A turn whose call blocks all failed to parse gets MALFORMED_NOTE as the user's
+/// message (at most this many turns in a row) instead of ending as an answer.
+const MALFORMED_RETRIES: usize = 3;
+const MALFORMED_NOTE: &str = "Your tool call could not be parsed, so it was not run. Write the call again in exactly \
+     the format the tool definitions use, with every required argument and every string closed.";
 const BUDGET_NOTE: &[u8] = b"\n\nI have thought about this long enough. Now I act on what I have worked out so far.\n";
 /// A step needs at least this much room left in the context to start.
 const RESERVE: usize = 512;
@@ -334,11 +339,14 @@ fn call_brief(name: &[u8], arguments: &[u8]) -> String {
     let mut detail = match name.as_ref() {
         "run" => get("command").map(|c| format!("$ {c}")),
         "grep" => get("pattern").map(|p| format!("/{p}/ {}", get("path").unwrap_or_default())),
-        "read_file" => get("path").map(|p| match (get("start_line"), get("end_line")) {
-            (None, None) => p,
-            (s, e) => format!("{p}:{}-{}", s.unwrap_or_default(), e.unwrap_or_default()),
-        }),
-        _ => get("path"),
+        "read_file" => get("file_path")
+            .or_else(|| get("file"))
+            .or_else(|| get("path"))
+            .map(|p| match (get("start_line"), get("end_line")) {
+                (None, None) => p,
+                (s, e) => format!("{p}:{}-{}", s.unwrap_or_default(), e.unwrap_or_default()),
+            }),
+        _ => get("file_path").or_else(|| get("file")).or_else(|| get("path")),
     }
     .unwrap_or_default();
     if detail.len() > 160 {
@@ -914,10 +922,12 @@ impl<'a> Agent<'a> {
 
     /// The model's turn as a message, and its calls.
     /// `incomplete`: the last call's text was cut off (an interrupted turn), and is dropped.
-    fn assistant_message(&self, mut g: Generated, incomplete: bool) -> Result<Msg> {
+    /// Also how many of its call blocks did not parse (left in its text).
+    fn assistant_message(&self, mut g: Generated, incomplete: bool) -> Result<(Msg, usize)> {
         if incomplete {
             g.calls.pop();
         }
+        let blocks = g.calls.len();
         let mut names: Vec<Vec<u8>> = tools::definitions()
             .iter()
             .filter_map(|d| {
@@ -942,6 +952,7 @@ impl<'a> Agent<'a> {
         };
         let id = format!("call{}", self.totals.steps);
         let calls = tool_calls_of(&mut g, &r, &id)?;
+        let unparsed = blocks.saturating_sub(calls.len());
         let mut m = Msg::new("assistant", g.text);
         m.reasoning = g.reasoning;
         for c in calls {
@@ -958,7 +969,7 @@ impl<'a> Agent<'a> {
                 arguments: field(f, "arguments"),
             });
         }
-        Ok(m)
+        Ok((m, unparsed))
     }
 
     /// The user's next message (after `note`, when the last turn was interrupted), or
@@ -1022,6 +1033,8 @@ impl<'a> Agent<'a> {
             }
         }
         let mut steps_this_turn = 0;
+        // Turns in a row whose only calls did not parse (each answered with a note).
+        let mut malformed = 0;
         // After an interrupt: the user's next message (false: the conversation ends).
         macro_rules! back_to_the_prompt {
             ($signal:expr, $what:expr) => {{
@@ -1057,7 +1070,8 @@ impl<'a> Agent<'a> {
             let gen_tokens = turn.generated.tokens;
             let gen_seconds = turn.generated.gen_seconds;
             let interrupted = turn.interrupted;
-            let msg = self.assistant_message(turn.generated, interrupted != Signal::None && turn.in_call)?;
+            let (msg, unparsed) =
+                self.assistant_message(turn.generated, interrupted != Signal::None && turn.in_call)?;
             if self.verbose {
                 self.display.status(&format!(
                     "  [step {}: {} tokens in {:.2} s ({:.1}/s), context {} of {}]",
@@ -1098,6 +1112,19 @@ impl<'a> Agent<'a> {
                 });
                 self.totals.end = if full { "context-full" } else { "turn-limit" };
                 return Ok(());
+            }
+            if calls.is_empty() && unparsed > 0 && malformed < MALFORMED_RETRIES {
+                // A call that did not parse is not an answer: the model is told, and goes on.
+                malformed += 1;
+                self.display
+                    .status("[the tool call did not parse: the model is told to write it again]");
+                let m = Msg::new("user", MALFORMED_NOTE);
+                self.log.message(&m);
+                self.msgs.push(m);
+                continue;
+            }
+            if !calls.is_empty() {
+                malformed = 0;
             }
             if calls.is_empty() {
                 // An answer: the user's next message, or the end.
