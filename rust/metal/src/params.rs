@@ -98,6 +98,8 @@ pub struct AttentionParams {
     pub mask_stride: u32,
     /// A bidirectional image's sliding layers: queries see the slots before this (0: causal).
     pub span_end: u32,
+    /// The small kernel walks each token's listed blocks (qsa_list), then its incomplete block.
+    pub listed: u32,
 }
 
 /// --kv q8: kv_widen_q8's range (positions below `end` of every kv head).

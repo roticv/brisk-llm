@@ -163,6 +163,11 @@ struct AttentionParams {
     // A bidirectional image (Gemma 4's sliding layers): every query sees the
     // positions before span_end (its window start still its own); 0: causal.
     uint span_end;
+    // The small kernel's sparse path (Qwen4): each token's positions are its
+    // listed blocks (qsa_list: min(blocks, qsa_blocks) block indices, ascending,
+    // a row of mask_stride per token) and then its incomplete block, numbered
+    // 0.. in that order and split kSmallChunk at a time; 0: positions as they are.
+    uint listed;
 };
 
 // Whether sparse attention hides position `pos` from token t of the batch
@@ -2082,8 +2087,9 @@ template <typename KV>
 kernel void attention_small_t(device const float* q [[buffer(0)]], device const KV* k_cache [[buffer(1)]],
                               device const KV* v_cache [[buffer(2)]], device float* partial [[buffer(3)]],
                               constant AttentionParams& p [[buffer(4)]], device const uchar* mask [[buffer(5)]],
-                              uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
-                              uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+                              device const uint* list [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float sc[8 * kSmallChunk];
     // Per-simdgroup value sums: slot g * kD4 + j holds query g's float4 j of each lane (16 KB either way).
     threadgroup float4 part[4][8][32];
@@ -2099,8 +2105,21 @@ kernel void attention_small_t(device const float* q [[buffer(0)]], device const 
     const uint group = min(kMaxGroup, all_heads - hb * kMaxGroup);
     const uint visible = p.position0 + t + 1;
     const uint start = (p.window != 0 && visible > p.window) ? visible - p.window : 0;  // sliding window
-    const uint pos0 = split * kSmallChunk, end = min(visible, pos0 + kSmallChunk);
-    const uint first = max(pos0, start);  // first position this split scores
+    // Indices i in pos0 .. end, the split's, name positions at(i): themselves, or listed (see AttentionParams).
+    const bool listed = p.listed != 0;
+    const uint lblocks = listed ? visible / p.qsa_block : 0;
+    const uint lcount = min(lblocks, p.qsa_blocks) * p.qsa_block;  // listed positions
+    device const uint* own_list = list + (ulong)t * p.mask_stride;
+    auto at = [&](uint i) -> uint {
+        if (!listed) {
+            return i;
+        }
+        return i < lcount ? own_list[i / p.qsa_block] * p.qsa_block + i % p.qsa_block
+                          : lblocks * p.qsa_block + (i - lcount);
+    };
+    const uint count_all = listed ? lcount + (visible - lblocks * p.qsa_block) : visible;
+    const uint pos0 = split * kSmallChunk, end = min(count_all, pos0 + kSmallChunk);
+    const uint first = listed ? pos0 : max(pos0, start);  // first index this split scores
     device const KV* keys = kv_row(k_cache, (ulong)kv * p.max_context, p.head_dim);
     device const KV* values = kv_row(v_cache, (ulong)kv * p.max_context, p.head_dim);
     // Lane dimensions: 4 at lane * 4, and for 256-wide heads 4 more at 128 + lane * 4.
@@ -2118,11 +2137,12 @@ kernel void attention_small_t(device const float* q [[buffer(0)]], device const 
     }
 
     // Scores: this simdgroup's positions are first + sg, + 4, + 8, ...
-    for (uint pos = first + sg; pos < end; pos += 4) {
-        if (qsa_hidden(p, mask, t, visible, pos)) {  // sparse attention: not read (its weight is 0)
+    for (uint i = first + sg; i < end; i += 4) {
+        const uint pos = at(i);
+        if (!listed && qsa_hidden(p, mask, t, visible, pos)) {  // sparse attention: not read (its weight is 0)
             if (lane == 0) {
                 for (uint g = 0; g < group; ++g) {
-                    sc[g * kSmallChunk + pos - pos0] = -INFINITY;
+                    sc[g * kSmallChunk + i - pos0] = -INFINITY;
                 }
             }
             continue;
@@ -2138,7 +2158,7 @@ kernel void attention_small_t(device const float* q [[buffer(0)]], device const 
             }
             const float s = simd_sum(dotp) * p.scale;
             if (lane == 0) {
-                sc[g * kSmallChunk + pos - pos0] = s;
+                sc[g * kSmallChunk + i - pos0] = s;
             }
         }
     }
@@ -2171,8 +2191,9 @@ kernel void attention_small_t(device const float* q [[buffer(0)]], device const 
     for (uint i = 0; i < 8; ++i) {
         acc[i] = float4(0.0f);
     }
-    for (uint pos = first + sg; pos < end; pos += 4) {
-        if (qsa_hidden(p, mask, t, visible, pos)) {
+    for (uint i = first + sg; i < end; i += 4) {
+        const uint pos = at(i);
+        if (!listed && qsa_hidden(p, mask, t, visible, pos)) {
             continue;  // weight 0: adding 0 * v changes nothing
         }
         float4 v[4];
@@ -2180,7 +2201,7 @@ kernel void attention_small_t(device const float* q [[buffer(0)]], device const 
             v[j] = has_dim ? kv_get4(kv_at(values, pos, p.head_dim), d4 + 128 * j) : float4(0.0f);
         }
         for (uint g = 0; g < group; ++g) {
-            const float w = sc[g * kSmallChunk + pos - pos0];
+            const float w = sc[g * kSmallChunk + i - pos0];
             for (uint j = 0; j < kD4; ++j) {
                 acc[g * kD4 + j] += w * v[j];
             }
@@ -2843,36 +2864,45 @@ kernel void qsa_qprep(device float* q [[buffer(0)]], device const float* q_norm 
     }
 }
 
-constant uint kQsaScoreBlocks = 64;  // blocks per qsa_score threadgroup (its threads)
+constant uint kQsaScoreBlocks = 64;  // blocks per qsa_score threadgroup (256 threads: 8 blocks a simdgroup)
 
+// A token's score of each complete block: sum over heads of relu(q_h . pooled_b),
+// one simdgroup per block, its lanes over the dimensions (dim a multiple of 4).
 kernel void qsa_score(device const float* q [[buffer(0)]], device const float* pooled [[buffer(1)]],
                       device float* scores [[buffer(3)]], constant QsaParams& p [[buffer(5)]],
                       constant uint& chunks [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
-                      uint tid [[thread_index_in_threadgroup]]) {
+                      uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float qn[8 * 256];
-    const uint t = tg / chunks, b = (tg % chunks) * kQsaScoreBlocks + tid;
+    const uint t = tg / chunks;
     const uint position = p.position0 + t;
     const uint blocks = (position + 1) / p.block;
     if (blocks <= p.budget) {
         return;
     }
-    for (uint i = tid; i < p.heads * p.dim; i += kQsaScoreBlocks) {
+    for (uint i = tid; i < p.heads * p.dim; i += 256) {
         qn[i] = q[(ulong)t * p.heads * p.dim + i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (b >= blocks) {
-        return;
-    }
-    device const float* k = pooled + (ulong)b * p.dim;
-    float s = 0.0f;
-    for (uint h = 0; h < p.heads; ++h) {
-        float dotp = 0.0f;
-        for (uint i = 0; i < p.dim; ++i) {
-            dotp += qn[h * p.dim + i] * k[i];
+    constexpr uint kPerGroup = kQsaScoreBlocks / 8;
+    for (uint j = 0; j < kPerGroup; ++j) {
+        const uint b = (tg % chunks) * kQsaScoreBlocks + sg * kPerGroup + j;
+        if (b >= blocks) {
+            break;
         }
-        s += max(dotp, 0.0f);
+        device const float* k = pooled + (ulong)b * p.dim;
+        float s = 0.0f;
+        for (uint h = 0; h < p.heads; ++h) {
+            float dotp = 0.0f;
+            for (uint i = lane * 4; i < p.dim; i += 128) {
+                dotp += dot(*(threadgroup const float4*)(qn + h * p.dim + i), *(device const float4*)(k + i));
+            }
+            s += max(simd_sum(dotp), 0.0f);
+        }
+        if (lane == 0) {
+            scores[(ulong)t * p.mask_stride + b] = s * p.scale;  // >= 0, so its bits order as unsigned integers
+        }
     }
-    scores[(ulong)t * p.mask_stride + b] = s * p.scale;  // >= 0, so its bits order as unsigned integers
 }
 
 kernel void qsa_select(device const float* scores [[buffer(3)]], device uchar* mask [[buffer(4)]],
@@ -2886,8 +2916,8 @@ kernel void qsa_select(device const float* scores [[buffer(3)]], device uchar* m
         return;
     }
     device const float* sc = scores + (ulong)t * p.mask_stride;
-    // Up to 4,096 blocks the scores' bits are held in registers (16 a thread) for the 32 counting passes.
-    constexpr uint kHeld = 16;
+    // Up to 8,192 blocks the scores' bits are held in registers (32 a thread) for the 32 counting passes.
+    constexpr uint kHeld = 32;
     const bool held = blocks <= kHeld * 256;
     uint bits_of[kHeld];
     for (uint i = 0; i < kHeld; ++i) {
@@ -2938,6 +2968,46 @@ kernel void qsa_select(device const float* scores [[buffer(3)]], device uchar* m
                 row[b] = 1;
                 --left;
             }
+        }
+    }
+}
+
+// The small attention kernel's list (AttentionParams::listed): token t's kept
+// complete blocks in ascending order, all of them while it sees no more than the
+// budget. One threadgroup (256 threads) a token; written over its scores row.
+kernel void qsa_list(device const uchar* mask [[buffer(4)]], constant QsaParams& p [[buffer(5)]],
+                     device uint* list [[buffer(6)]], uint t [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint before_group[8];
+    const uint blocks = (p.position0 + t + 1) / p.block;
+    device uint* out = list + (ulong)t * p.mask_stride;
+    if (blocks <= p.budget) {
+        for (uint b = tid; b < blocks; b += 256) {
+            out[b] = b;
+        }
+        return;
+    }
+    device const uchar* row = mask + (ulong)t * p.mask_stride;
+    // Thread tid takes blocks tid * per .. : its kept count, then its offset among all.
+    const uint per = (blocks + 255) / 256;
+    const uint lo = min(tid * per, blocks), hi = min(lo + per, blocks);
+    uint kept = 0;
+    for (uint b = lo; b < hi; ++b) {
+        kept += row[b] != 0 ? 1 : 0;
+    }
+    const uint in_group = simd_prefix_exclusive_sum(kept);
+    if (lane == 31) {
+        before_group[sg] = in_group + kept;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint at = in_group;
+    for (uint g = 0; g < sg; ++g) {
+        at += before_group[g];
+    }
+    for (uint b = lo; b < hi; ++b) {
+        if (row[b] != 0) {
+            out[at++] = b;
         }
     }
 }

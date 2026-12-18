@@ -379,6 +379,7 @@ struct Qwen4Kernels {
     qsa_qprep: Retained<Pipeline>,
     qsa_score: Retained<Pipeline>,
     qsa_select: Retained<Pipeline>,
+    qsa_list: Retained<Pipeline>,
 }
 
 /// A window of a mapped file, wrapped without copying.
@@ -2610,7 +2611,7 @@ impl Session {
         p.set_b(s.qsa_scores.as_deref(), 3);
         p.bytes(&qp, 5);
         p.bytes(&chunks, 6);
-        p.groups(n * chunks as usize, SCORE_BLOCKS);
+        p.groups(n * chunks as usize, 256);
         p.pipeline(&k4.qsa_select);
         p.set_b(s.qsa_scores.as_deref(), 3);
         p.set_b(s.qsa_mask.as_deref(), 4);
@@ -2801,6 +2802,37 @@ impl Session {
             batched_head_blocks
         };
         let qsa_blocks = self.encode_indexer(p, l, n);
+        // Sparse attention, a small batch: the kernel walks each token's kept blocks
+        // (listed by qsa_list) and its incomplete block, rather than every position,
+        // so its splits are bounded by the budget, not the context.
+        let listed = small && qsa_blocks > 0 && !slides;
+        if listed {
+            let block = c.qsa_block as usize;
+            let qp = QsaParams {
+                n: n as u32,
+                position0: self.position as u32,
+                dim: c.indexer_dim,
+                heads: c.indexer_heads,
+                block: c.qsa_block,
+                budget: qsa_blocks,
+                rope_dim: 0,
+                mask_stride: self.mask_stride as u32,
+                eps: 0.0,
+                rope_base: 0.0,
+                scale: 0.0,
+                mrope_first: 0,
+                sections: [0; 4],
+            };
+            p.pipeline(&self.k4().qsa_list);
+            p.set_b(s.qsa_mask.as_deref(), 4);
+            p.bytes(&qp, 5);
+            p.set_b(s.qsa_scores.as_deref(), 6);
+            p.groups(n, 256);
+            p.checkpoint("indexer");
+            // A token's indices: at most the budget's blocks and an incomplete block.
+            let most = (qsa_blocks as usize + 1) * block;
+            splits = most.div_ceil(SMALL_CHUNK).min(visible.div_ceil(SMALL_CHUNK)) as u32;
+        }
         let ap = AttentionParams {
             n: n as u32,
             position0: self.position as u32,
@@ -2828,6 +2860,7 @@ impl Session {
             } else {
                 0
             },
+            listed: listed as u32,
         };
         if small {
             p.pipeline(&self.k.attention_small_by_kind[kind]);
@@ -2837,6 +2870,7 @@ impl Session {
             p.set_b(s.partial.as_deref(), 3);
             p.bytes(&ap, 4);
             p.set_b(s.qsa_mask.as_deref().or(s.partial.as_deref()), 5);
+            p.set_b(s.qsa_scores.as_deref().or(s.partial.as_deref()), 6);
             p.groups(n * kv_head_count * head_blocks * splits as usize, 128);
             p.checkpoint("attention_small");
         } else {
@@ -4493,6 +4527,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
             qsa_qprep: pipeline("qsa_qprep")?,
             qsa_score: pipeline("qsa_score")?,
             qsa_select: pipeline("qsa_select")?,
+            qsa_list: pipeline("qsa_list")?,
             ngram_conv: pipeline("ngram_conv")?,
         })
     } else {
