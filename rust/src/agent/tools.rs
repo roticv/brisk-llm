@@ -127,6 +127,8 @@ pub struct Tools {
     allow: Vec<String>,
     /// There is a terminal to ask on.
     can_ask: bool,
+    /// Commands run confined (`sandbox`); None: unconfined (--sandbox off).
+    sandbox: Option<super::sandbox::Sandbox>,
 }
 
 /// Text that is not UTF-8 is shown with replacement characters.
@@ -294,7 +296,13 @@ impl Tools {
             yes,
             allow,
             can_ask,
+            sandbox: None,
         })
+    }
+
+    /// Commands run in `sandbox` (None: unconfined).
+    pub fn set_sandbox(&mut self, sandbox: Option<super::sandbox::Sandbox>) {
+        self.sandbox = sandbox;
     }
 
     pub fn root(&self) -> &Path {
@@ -801,7 +809,13 @@ impl Tools {
                 }
             }
         }
-        let r = run_command(&self.root, &command, Duration::from_secs(timeout), interrupted)?;
+        let r = run_command(
+            &self.root,
+            &command,
+            Duration::from_secs(timeout),
+            interrupted,
+            self.sandbox.as_ref(),
+        )?;
         let mut text = trim_output(&r.output, MAX_OUTPUT);
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -895,14 +909,20 @@ pub fn run_command(
     command: &str,
     timeout: Duration,
     interrupted: &dyn Fn() -> bool,
+    sandbox: Option<&super::sandbox::Sandbox>,
 ) -> Result<RunResult, String> {
     let start = Instant::now();
     let (read_end, write_end) = pipe()?;
     let write2 = write_end.try_clone().map_err(|e| e.to_string())?;
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(command)
-        .current_dir(dir)
+    let mut cmd = match sandbox {
+        Some(s) => s.command(command),
+        None => {
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c").arg(command);
+            c
+        }
+    };
+    cmd.current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(write_end))
         .stderr(Stdio::from(write2))
@@ -1136,6 +1156,7 @@ mod tests {
             "yes x | head -c 1000000; echo done",
             Duration::from_secs(20),
             &|| false,
+            None,
         )
         .unwrap();
         assert_eq!(r.code, Some(0));
@@ -1151,12 +1172,20 @@ mod tests {
             "echo out; echo err 1>&2; exit 3",
             Duration::from_secs(20),
             &|| false,
+            None,
         )
         .unwrap();
         assert_eq!(r.code, Some(3));
         assert_eq!(String::from_utf8_lossy(&r.output), "out\nerr\n");
         let start = Instant::now();
-        let r = run_command(&root, "sleep 30 & sleep 30", Duration::from_millis(300), &|| false).unwrap();
+        let r = run_command(
+            &root,
+            "sleep 30 & sleep 30",
+            Duration::from_millis(300),
+            &|| false,
+            None,
+        )
+        .unwrap();
         assert!(r.timed_out && !r.interrupted && start.elapsed() < Duration::from_secs(5));
         // Ctrl-C: the group is killed, and the result says so
         let start = Instant::now();

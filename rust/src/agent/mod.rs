@@ -12,6 +12,7 @@
 pub mod convo;
 pub mod input;
 pub mod regex;
+pub mod sandbox;
 pub mod tools;
 
 use std::cell::{Cell, RefCell};
@@ -60,6 +61,11 @@ options:
   --yes                 run the model's commands without asking
   --allow <prefix>      run commands starting with <prefix> without asking (repeatable;
                         not commands that chain or redirect: ; & | < > ` $ ( ))
+  --sandbox <on|off>    confine commands (default on): they write only in the project and a
+                        private TMPDIR, and have no network (macOS: sandbox-exec; Linux:
+                        Landlock, network blocking from Linux 6.7)
+  --net                 let sandboxed commands use the network (installs, downloads)
+  --writable <dir>      let sandboxed commands write in <dir> too (repeatable; e.g. ~/.cargo)
   --max-steps <n>       model turns per user message (default 50)
   --effort <level>      reasoning effort (Qwen4: xhigh, high, low, off; Inkling: none, minimal,
                         low, medium, high, xhigh, max; Gemma 4: on, off); default the
@@ -117,6 +123,10 @@ struct Options {
     kv: KvChoice,
     yes: bool,
     allow: Vec<String>,
+    /// --sandbox (on by default), --net, --writable.
+    sandbox: bool,
+    net: bool,
+    writable: Vec<String>,
     max_steps: usize,
     effort: Vec<u8>,
     temp: Option<f32>,
@@ -144,6 +154,9 @@ fn parse_args(args: &[String]) -> Result<Options> {
         kv: KvChoice::Auto,
         yes: false,
         allow: Vec::new(),
+        sandbox: true,
+        net: false,
+        writable: Vec::new(),
         max_steps: 50,
         effort: Vec::new(),
         temp: None,
@@ -163,9 +176,10 @@ fn parse_args(args: &[String]) -> Result<Options> {
         match flag {
             "--gpu" => o.gpu = true,
             "--yes" | "-y" => o.yes = true,
+            "--net" => o.net = true,
             "-v" | "--verbose" => o.verbose = true,
             "--dir" | "-t" | "--ctx" | "--kv" | "--allow" | "--max-steps" | "--effort" | "--temp" | "--top-k"
-            | "--top-p" | "--seed" | "--draft" | "--draft-tokens" | "--log" | "-f" => {
+            | "--top-p" | "--seed" | "--draft" | "--draft-tokens" | "--log" | "-f" | "--sandbox" | "--writable" => {
                 let Some(value) = args.get(i + 1) else {
                     return fail(format!("{flag} needs a value"));
                 };
@@ -177,6 +191,14 @@ fn parse_args(args: &[String]) -> Result<Options> {
                     "--ctx" => o.ctx = n(1 << 24)? as usize,
                     "--kv" => o.kv = KvChoice::parse(value).or_else(fail)?,
                     "--allow" => o.allow.push(value.clone()),
+                    "--sandbox" => {
+                        o.sandbox = match value.as_str() {
+                            "on" => true,
+                            "off" => false,
+                            _ => return fail(format!("--sandbox takes on or off, not '{value}'")),
+                        }
+                    }
+                    "--writable" => o.writable.push(value.clone()),
                     "--max-steps" => o.max_steps = n(1_000_000)? as usize,
                     "--effort" => o.effort = value.as_bytes().to_vec(),
                     "--temp" => o.temp = Some(parse_float(flag, value)?),
@@ -1281,7 +1303,24 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             "no task given (without a terminal, give it as an argument or with -f)\n{USAGE}"
         ));
     }
-    let tools = Tools::new(std::path::Path::new(&o.dir), o.yes, o.allow.clone(), interactive).or_else(fail)?;
+    let mut tools = Tools::new(std::path::Path::new(&o.dir), o.yes, o.allow.clone(), interactive).or_else(fail)?;
+    // The commands' sandbox: one that cannot be set up stops the agent, rather than run them unconfined.
+    let sandbox = if o.sandbox {
+        let writable: Vec<std::path::PathBuf> = o.writable.iter().map(std::path::PathBuf::from).collect();
+        let s = sandbox::Sandbox::new(tools.root(), &writable, o.net).or_else(|e| {
+            fail(format!(
+                "the sandbox for commands cannot be set up: {e} (--sandbox off runs them unconfined)"
+            ))
+        })?;
+        Some(s)
+    } else {
+        None
+    };
+    let sandbox_note = match &sandbox {
+        Some(s) => s.describe(),
+        None => "commands NOT sandboxed (--sandbox off)".to_string(),
+    };
+    tools.set_sandbox(sandbox);
     let mut log_file = None;
     if !o.log.is_empty() {
         log_file = Some(std::fs::File::create(&o.log).or_else(|e| fail(format!("cannot write '{}': {e}", o.log)))?);
@@ -1350,7 +1389,7 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
     agent.verbose = o.verbose;
     agent.log_start(&o.model, draft_spec.as_deref().unwrap_or(""), source);
     agent.display.status(&format!(
-        "brisk agent: {} in {} | context {} | temperature {}, top-k {}, top-p {} ({source}){}",
+        "brisk agent: {} in {} | context {} | temperature {}, top-k {}, top-p {} ({source}){} | {sandbox_note}",
         o.model,
         agent.tools.root().display(),
         context,
