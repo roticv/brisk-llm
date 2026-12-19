@@ -41,6 +41,9 @@ PRESETS = {
     "gemma-26b": ("gemma-4-26B-A4B-it-Q4_0.gguf", []),
     "gemma-26b-think": ("gemma-4-26B-A4B-it-Q4_0.gguf", ["--effort", "on"]),
     "inkling-lookup": ("Inkling-2-Mini-NVFP4.gguf", ["--draft", "lookup"]),
+    "glimmer": ("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", []),
+    "glimmer-high": ("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", ["--effort", "high"]),
+    "glimmer-low": ("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", ["--effort", "low"]),
     "qwen3-1.7b": ("Qwen3-1.7B-Q4_K_M.gguf", []),
 }
 
