@@ -30,4 +30,23 @@ SUMMARY llama dflash: median 11.528 runs [11.528, 11.49, 12.549]
 300 tokens in 47.8 s = 6.28 tokens/s (cached prompt tokens 173)
 300 tokens in 47.8 s = 6.27 tokens/s (cached prompt tokens 173)
 300 tokens in 47.9 s = 6.26 tokens/s (cached prompt tokens 173)
+
+=== 2026-12-19 13:25:30 code answer, 300 tokens, greedy, reps=3
+brisk plain rep0: 6.1 
+brisk dflash rep0: 13.1 221 of 560 guesses accepted
+llama plain rep0: 6.59 
+llama dflash rep0: 12.768 accept 39.820%
+brisk dflash rep1: 13.1 221 of 560 guesses accepted
+llama plain rep1: 6.62 
+llama dflash rep1: 12.784 accept 39.820%
+brisk plain rep1: 6.0 
+llama plain rep2: 6.6 
+llama dflash rep2: 12.731 accept 39.820%
+brisk plain rep2: 6.0 
+brisk dflash rep2: 13.0 221 of 560 guesses accepted
+SUMMARY brisk plain: median 6.0 runs [6.1, 6.0, 6.0]
+SUMMARY brisk dflash: median 13.1 runs [13.1, 13.1, 13.0]
+SUMMARY llama plain: median 6.6 runs [6.59, 6.62, 6.6]
+SUMMARY llama dflash: median 12.768 runs [12.768, 12.784, 12.731]
+(the run above with matmul_mm8_q4k)
 ```
