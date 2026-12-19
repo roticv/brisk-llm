@@ -1017,6 +1017,9 @@ impl Session {
         let gemma = self.model.config.gemma_moe();
         if self.dense_small_tiles() && self.tiles_fit {
             let mut formats = vec![self.output.format];
+            if let Some(d) = self.dflash.as_deref() {
+                formats.extend(d.formats());
+            }
             for g in &self.layers {
                 for w in [&g.q, &g.k, &g.v, &g.o, &g.gate, &g.up, &g.down, &g.attn_gate] {
                     if w.buffer.is_some() {
@@ -1970,7 +1973,10 @@ impl Session {
 
     /// Small batches of a dense model on the grouped tile (`Scratch::dense_tiles`).
     fn dense_small_tiles(&self) -> bool {
-        self.model.config.architecture == Architecture::Glimmer
+        matches!(
+            self.model.config.architecture,
+            Architecture::Glimmer | Architecture::DFlash
+        )
     }
 
     fn tiled(&self, n: usize) -> bool {

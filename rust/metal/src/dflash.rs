@@ -36,11 +36,21 @@ pub(super) struct DflashGpu {
     features_h: MaybeBuffer,
     /// A block's norm output, the convolution coefficients, a sublayer's output.
     normed: MaybeBuffer,
+    normed_h: MaybeBuffer,
     coef: MaybeBuffer,
     out: MaybeBuffer,
     out_h: MaybeBuffer,
     /// The block's selector gates.
     gates: MaybeBuffer,
+}
+
+impl DflashGpu {
+    /// The formats of its own matrices (for the small batches' grouped tiles).
+    pub(super) fn formats(&self) -> Vec<WeightFormat> {
+        let mut f = vec![self.fc.format, self.selector.format];
+        f.extend(self.attn_proj.iter().chain(&self.ffn_proj).map(|b| b.format));
+        f
+    }
 }
 
 impl Session {
@@ -66,6 +76,7 @@ impl Session {
             features: self.make(MAX_BATCH * width * 4)?,
             features_h: self.make(MAX_BATCH * width * 2)?,
             normed: self.make(SMALL_BATCH * embd * 4)?,
+            normed_h: self.make(SMALL_BATCH * embd * 2)?,
             coef: self.make(SMALL_BATCH * 2 * d.conv_kernel as usize * (embd / d.conv_group as usize) * 4)?,
             out: self.make(SMALL_BATCH * embd * 4)?,
             out_h: self.make(SMALL_BATCH * embd * 2)?,
@@ -217,7 +228,22 @@ impl Session {
         let out_h = d.out_h.as_deref().unwrap();
         let normed = s.normed.as_deref().unwrap();
         let normed_h = s.normed_h.as_deref().unwrap_or(out_h);
-        let dn_a = Act { f: Some(dn), h: None };
+        let dn_a = Act {
+            f: Some(dn),
+            h: d.normed_h.as_deref(),
+        };
+        // a norm's output as floats (the convolution's input), and for the tiles as halves
+        let norm = |p: &mut Pass, w: &Buf| {
+            self.encode_norm(p, x, w, dn_a, n, embd, 0, 0, true);
+            if self.tiled(n) {
+                let count = (n * embd) as u32;
+                p.pipeline(&self.k.to_half);
+                p.set_b(Some(dn), 0);
+                p.set_b(d.normed_h.as_deref(), 1);
+                p.bytes(&count, 2);
+                p.threads(n * embd);
+            }
+        };
         let out_a = Act { f: Some(out), h: None };
 
         // The block's tokens' embeddings (the target's table, not normed or scaled).
@@ -234,7 +260,7 @@ impl Session {
             let g = &self.layers[l];
             // attention: conv(side 0) of the normed input, attention, the output
             // projection, conv(side 1) added to the residual
-            self.encode_norm(p, x, &g.attn_norm, dn_a, n, embd, 0, 0, true);
+            norm(p, &g.attn_norm);
             self.matmul(
                 p,
                 &[Target {
@@ -261,7 +287,7 @@ impl Session {
             );
             self.dflash_conv(p, out, coef, &d.attn_base[l], x, out_h, n, 1, true);
             // the feed-forward, the same way
-            self.encode_norm(p, x, &g.ffn_norm, dn_a, n, embd, 0, 0, true);
+            norm(p, &g.ffn_norm);
             self.matmul(
                 p,
                 &[Target {
@@ -275,7 +301,17 @@ impl Session {
             );
             self.dflash_conv(p, dn, coef, &d.ffn_base[l], normed, normed_h, n, 0, false);
             let gate_a = act(&s.gate, &s.gate_h);
-            self.encode_gated(p, &g.gate, &g.up, ff, embd, act_f(&s.normed), n, SILU_MUL, gate_a);
+            self.encode_gated(
+                p,
+                &g.gate,
+                &g.up,
+                ff,
+                embd,
+                act(&s.normed, &s.normed_h),
+                n,
+                SILU_MUL,
+                gate_a,
+            );
             self.matmul(
                 p,
                 &[Target {
@@ -290,7 +326,7 @@ impl Session {
             self.dflash_conv(p, out, coef, &d.ffn_base[l], x, out_h, n, 1, true);
         }
         // the final norm, the logits (raw: the selector's unary scores) and the gates
-        self.encode_norm(p, x, &self.output_norm, dn_a, n, embd, 0, 0, true);
+        norm(p, &self.output_norm);
         self.matmul(
             p,
             &[
