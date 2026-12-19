@@ -379,3 +379,15 @@ pub struct DflashConvParams {
     pub side: u32,
     pub residual: u32,
 }
+
+/// matmul_mm8: a batch of at most 8 tokens as one 8-token tile.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Mm8Params {
+    pub rows: u32,
+    pub cols: u32,
+    pub n: u32,
+    pub mode: u32,
+    pub format: u32,
+    pub write_half: u32,
+}

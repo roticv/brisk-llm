@@ -337,6 +337,8 @@ struct Kernels {
     /// DFlash: a target's feature rows, and the drafter's dynamic convolution.
     copy_rows: Retained<Pipeline>,
     dflash_conv: Retained<Pipeline>,
+    /// A batch of at most 8 tokens as one 8-token tile (`Session::dense_small_tiles`).
+    matmul_mm8: Retained<Pipeline>,
     shortconv: Retained<Pipeline>,
     gdn_conv: Retained<Pipeline>,
     gdn_ring: Retained<Pipeline>,
@@ -2251,6 +2253,36 @@ impl Session {
     ) {
         if self.tiled(n) && !force_gemv {
             for t in targets {
+                // At most 8 tokens of a dense model: one 8-token tile.
+                let mm8_format = match t.w.format {
+                    WeightFormat::Q4_K => Some(2u32),
+                    WeightFormat::Q6_K => Some(3),
+                    WeightFormat::Q4_1 => Some(4),
+                    WeightFormat::Q8_0 => Some(6),
+                    _ => None,
+                };
+                if let (Some(format), true) = (
+                    mm8_format,
+                    n <= SMALL_BATCH && t.rows % 64 == 0 && self.dense_small_tiles(),
+                ) {
+                    p.pipeline(&self.k.matmul_mm8);
+                    p.set(t.w, 0);
+                    p.set_b(input.h, 1);
+                    p.set_b(t.out.f, 2);
+                    let mp = Mm8Params {
+                        rows: t.rows as u32,
+                        cols: cols as u32,
+                        n: n as u32,
+                        mode,
+                        format,
+                        write_half: t.out.h.is_some() as u32,
+                    };
+                    p.bytes(&mp, 3);
+                    p.set_at(aux.or(t.out.f), aux_offset, 4);
+                    p.set_b(t.out.h.or(input.h), 5);
+                    p.groups(t.rows / 64, 128);
+                    continue;
+                }
                 // A small batch of a dense model: one grouped tile of n tokens (a 64-token
                 // tile would do 64 tokens' work).
                 let grouped = self.grouped_tiles[kquant_format_id(t.w.format) as usize].as_deref();
@@ -4655,6 +4687,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
     let softcap = pipeline("softcap")?;
     let copy_rows = pipeline("copy_rows")?;
     let dflash_conv = pipeline("dflash_conv")?;
+    let matmul_mm8 = pipeline("matmul_mm8")?;
     let attention_combine = pipeline("attention_combine")?;
     let k4 = if mc.architecture == Architecture::Qwen4 || mc.gemma_moe() {
         Some(Qwen4Kernels {
@@ -4703,6 +4736,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
         softcap,
         copy_rows,
         dflash_conv,
+        matmul_mm8,
         shortconv,
         gdn_conv,
         gdn_ring,

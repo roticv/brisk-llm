@@ -1176,6 +1176,97 @@ inline void subblock_half16(uint format, device const uchar* row, uint sub, uint
     }
 }
 
+// A small batch (at most 8 tokens: a speculative round's verification or a
+// DFlash block) as one 8-token tile: 64 rows per threadgroup, each simdgroup
+// 16 of them for all the tokens (where the 32-token tile would leave two
+// simdgroups idle and give the others four times the multiplies). Each step's
+// 32 columns: the weights dequantised to halves in threadgroup memory (as the
+// tiles do), the tokens' activations (halves) beside them, 8x8 multiplies.
+struct Mm8Params {
+    uint rows;
+    uint cols;
+    uint n;
+    uint mode;
+    uint format;  // as subblock_half16's: 2 = Q4_K, 3 = Q6_K, 4 = Q4_1, 6 = Q8_0
+    uint write_half;
+};
+
+constant uint kMm8Subs = 2;  // 32-column sub-blocks per step (between barriers)
+
+kernel void matmul_mm8(device const uchar* w [[buffer(0)]], device const half* x [[buffer(1)]],
+                       device float* out [[buffer(2)]], constant Mm8Params& p [[buffer(3)]],
+                       device const float* aux [[buffer(4)]], device half* out_half [[buffer(5)]],
+                       uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half4 shared4[kMm8Subs * (64 * 32 + 8 * 32) / 4];
+    // per sub-block s: weights at sa + s * 2048 (block (kb, rb) at 64 * (kb * 8 + rb), [k % 8][row % 8]),
+    // activations at sb + s * 256 (block kb at 64 * kb, [t % 8][k % 8])
+    threadgroup half* sa = (threadgroup half*)shared4;
+    threadgroup half* sb = sa + kMm8Subs * 64 * 32;
+    const uint row0 = tg * 64;
+    const uint blocks = p.cols / 32;
+    const uint r = tid / 2, high = tid % 2;
+    device const uchar* wrow = w + (ulong)min(row0 + r, p.rows - 1) * subblock_row_bytes(p.format, p.cols);
+    const uint t = tid / 8, k0 = (tid % 8) * 4;
+    const bool loads_x = tid < 64;
+    const bool valid = loads_x && t < p.n;
+    device const half4* xsrc = (device const half4*)(x + (ulong)(valid ? t : 0) * p.cols + k0);
+
+    simdgroup_float8x8 acc[2] = {simdgroup_float8x8(0.0f), simdgroup_float8x8(0.0f)};
+    const uint sr = sg * 16;
+    for (uint b0 = 0; b0 < blocks; b0 += kMm8Subs) {
+        for (uint s = 0; s < kMm8Subs; ++s) {
+            const uint b = b0 + s;
+            if (b >= blocks) {
+                break;
+            }
+            half4 kv[4];
+            subblock_half16(p.format, wrow, b, high, kv);
+            // row-major blocks ([row % 8][k % 8], loaded transposed): this row's 8 values of a
+            // block are contiguous, two half4 stores per block
+            threadgroup half4* wdst = (threadgroup half4*)(sa + s * 2048 + 64 * ((high * 2) * 8 + r / 8) + 8 * (r % 8));
+            wdst[0] = kv[0];
+            wdst[1] = kv[1];
+            wdst[16 * 8] = kv[2];  // the next k block: 64 * 8 halves on
+            wdst[16 * 8 + 1] = kv[3];
+            if (loads_x) {
+                *(threadgroup half4*)(sb + s * 256 + 64 * (k0 / 8) + 8 * t + k0 % 8) =
+                        valid ? xsrc[b * 8] : half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = 0; s < kMm8Subs; ++s) {
+            if (b0 + s >= blocks) {
+                break;
+            }
+            for (uint kb = 0; kb < 4; ++kb) {
+                simdgroup_half8x8 mb, ma0, ma1;
+                simdgroup_load(mb, sb + s * 256 + 64 * kb, 8);
+                simdgroup_load(ma0, sa + s * 2048 + 64 * (kb * 8 + sr / 8), 8, ulong2(0, 0), true);
+                simdgroup_load(ma1, sa + s * 2048 + 64 * (kb * 8 + sr / 8 + 1), 8, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[0], mb, ma0, acc[0]);
+                simdgroup_multiply_accumulate(acc[1], mb, ma1, acc[1]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* tile = (threadgroup float*)shared4;
+    simdgroup_store(acc[0], tile + sr, 64);
+    simdgroup_store(acc[1], tile + sr + 8, 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 8 * 64; i += 128) {
+        const uint tt = i / 64, rr = i % 64;
+        if (tt < p.n && row0 + rr < p.rows) {
+            const ulong at = (ulong)tt * p.rows + row0 + rr;
+            const float v = epilogue(p.mode, tile[i], p.mode == kStore ? 0.0f : aux[at]);
+            out[at] = v;
+            if (p.write_half) {
+                out_half[at] = half(v);
+            }
+        }
+    }
+}
+
 // Embedding rows of a K-quant table: one thread per (token, sub-block of 32).
 constant uint kEmbedFormat [[function_constant(3)]];  // 2 = Q4_K, 3 = Q6_K, 4 = Q4_1, 5 = Q5_0, 6 = Q8_0
 
