@@ -106,6 +106,20 @@ The experts by matrix (497 tokens): gate 0.200 s, up 0.202, down 0.207, each 13-
 
 The dense projections by matrix: the DeltaNet q|k|v|z projection 0.267 s (llama.cpp's `linear_attn_qkvz` 0.2785), the attention projections 0.069 (0.062), and the DeltaNet alpha and beta rows 0.026 against llama.cpp's 0.003: 32 rows each, they took the one-token gemv over the batch, each token's 2,048-wide input read again (as the mixers' inject did). The file stores them as one tensor (`ssm_beta_alpha`, 64 rows): a batch now multiplies them in one tile dispatch, alpha's rows stored to their own buffer (`split`), the BF16 rows quantised into one buffer at load. They now take the tile's half-precision input: the prompt logits move (cosine 0.9954, the same top token) and perplexity on prompt512 1.4877 to 1.4889 but on the 4,872-token text 4.4041 to 4.3876 (llama.cpp 4.3983): rounding, not a loss. Qwen3.5 (separate alpha and beta) bit-identical, generation unchanged. Prompt, alternating, medians of 3: 315.9 to 319.7 tokens/s. The mixers' norm (0.062 s in the profile, 0.031 in llama.cpp's) turned out to be mostly the profiler's own per-section wait: dispatching it twice costs 0.02 s a prompt (320.9 to 317.0 tokens/s), and float4 loads or a simdgroup per row changed nothing. The profiles' small sections are inflated on both sides, so their differences overstate the gaps; what is left against llama.cpp master is about 0.1 s of a 1.55 s prompt (320 against 343 tokens/s).
 
+### Muse Glimmer 1.5 30B and its DFlash-2 drafter on the M4's GPU (2026-12-19)
+
+Meta's INT4-Q4_K files (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 15.7 GB, and `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 1.9 GB). Correctness against llama.cpp master (`e922afc6`): on `tests/compare_logits.py`'s 8 prompts the prompt ids and top tokens match (logits within 1.04, mean 0.08-0.19); perplexity on prompt512 CPU 1.3828, GPU 1.3852, llama.cpp 1.3844; `tests/compare_chat.py`'s requests render as llama.cpp's Jinja does. With the drafter, greedy output is exactly plain greedy decoding's, and the guesses accepted are llama.cpp's (221 of 560 against its 221 of 555 on this prompt).
+
+A 300-token greedy answer (a coding question, the chat template's default effort), brisk and llama.cpp alternating, 60 s cool-downs, medians of 3 (raw: `bench/results/MacBook-Air-glimmer-2026-12-19.md`); Meta's `muse-inference` 0.1.0rc5 (its own Metal build of the INT4 model, `metal-int4-text`) through its server, the same message, the prompt cached, 3 runs:
+
+| tokens/s | brisk | llama.cpp | muse-inference |
+|---|---:|---:|---:|
+| plain | 5.6 | 6.0 | 6.3 |
+| with the DFlash-2 drafter (7 guesses a round) | 8.9 | 11.5 | 15.4 |
+| prompt, 512 tokens (2026-12-18) | 49-53 | 49-50 | |
+
+The drafter takes 1.6x in brisk, 1.9x in llama.cpp, 2.5x in Meta's engine. A brisk round (3.8 tokens) is the target's 8-token verification (0.29 s, as llama.cpp's; a token alone 0.15 s), the drafter's block (about 45 ms), its injection (5 ms) and the selector's walk on the CPU (3-8 ms). The verification took 2.05 s on the multi-token gemv, 0.52 s on the 32-token grouped tile, 0.33 s on an 8-token tile (`matmul_mm8`) and 0.29 s once its simdgroups stopped sharing barriers; kernels after llama.cpp's mul_mv_ext (a straight port included) measured 0.88-1.15 s. In `brisk agent` (glimmer-low, sampled), `fix-wordfreq` took 128 s with the drafter against 251 s without.
+
 ### Qwen4 generation at agent depths (2026-12-18)
 
 The agent works at 10,000-25,000 tokens of context, so generation was measured there: brisk against llama.cpp `e31e6819` on the same real text (brisk's sources cut to 16,383 and 24,576 tokens; `llama-completion`, as `llama-bench -d` fills the cache with random tokens, which changes what Qwen4's sparse attention selects), 64 tokens, alternating, `caffeinate -dims`, 120 s cool-downs (a first run with 20 s pauses throttled the Air: the same item varied 15-19). Raw: `bench/results/MacBook-Air-qwen4-depth-2026-12-18.md`.
