@@ -108,6 +108,14 @@ impl Bytes {
     pub fn as_ptr(&self) -> *const u8 {
         self.ptr
     }
+
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: `new`'s contract: len readable bytes that outlive self.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
 }
 
 // SAFETY: as Floats.
@@ -274,6 +282,12 @@ pub struct Layer {
     pub attention_output: Matrix,
     /// Muse Glimmer: the attention output gate's projection (sigmoid, before the output projection).
     pub attention_gate: Matrix,
+    /// DFlash-2: each side's dynamic convolution, its base taps ([side][tap][embd]) and the
+    /// projection of the normed input to its per-token coefficients ([side][tap][group]).
+    pub conv_attn_base: Floats,
+    pub conv_attn_proj: Matrix,
+    pub conv_ffn_base: Floats,
+    pub conv_ffn_proj: Matrix,
     pub feed_forward_norm: Floats,
     pub gate: Matrix,
     pub up: Matrix,
@@ -351,6 +365,10 @@ impl Default for Layer {
             feed_forward_post_norm: Floats::EMPTY,
             attention_output: Matrix::default(),
             attention_gate: Matrix::default(),
+            conv_attn_base: Floats::EMPTY,
+            conv_attn_proj: Matrix::default(),
+            conv_ffn_base: Floats::EMPTY,
+            conv_ffn_proj: Matrix::default(),
             feed_forward_norm: Floats::EMPTY,
             gate: Matrix::default(),
             up: Matrix::default(),
@@ -451,6 +469,15 @@ pub struct Model {
     pub ngram_table: Bytes,
     pub ngram_row_bytes: usize,
     pub layers: Vec<Layer>,
+    /// DFlash-2: the target features' projection (the concatenated layer inputs to
+    /// the drafter's width) and its norm; the selector's gate projection of the
+    /// drafter's normed hidden state, and its tables of each token's predecessor
+    /// and successor vectors (BF16 rows of `rank`).
+    pub dflash_fc: Matrix,
+    pub dflash_enc_norm: Floats,
+    pub selector_hidden: Matrix,
+    pub selector_prev: Bytes,
+    pub selector_next: Bytes,
     /// Whether quantised matrices were rearranged for the CPU kernels (the GPU
     /// wants them as in the file).
     pub repacked: bool,

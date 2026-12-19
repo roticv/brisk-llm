@@ -247,6 +247,7 @@ pub fn architecture_of(file: &Gguf) -> Result<(Architecture, String)> {
         Some(b"qwen4exp") => Architecture::Qwen4,
         Some(b"inkling2_loop") => Architecture::Inkling2,
         Some(b"muse-glimmer") => Architecture::Glimmer,
+        Some(b"dflash") => Architecture::DFlash,
         _ => {
             let shown = name.map_or_else(|| "(none)".to_string(), |n| String::from_utf8_lossy(n).into_owned());
             return fail(format!(
@@ -273,6 +274,8 @@ pub fn parse<'a>(
         parse_qwen4(&meta, options)?
     } else if architecture == Architecture::Inkling2 {
         parse_inkling2(&meta)?
+    } else if architecture == Architecture::DFlash {
+        parse_dflash(&meta)?
     } else {
         parse_general(&meta, architecture, format!("{name}."))?
     };
@@ -729,6 +732,78 @@ fn parse_qwen4<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(
 /// Inkling 2 (`inkling2_loop`, after llama.cpp's src/models/inkling2.cpp and
 /// inkling2-loop.cpp): every check llama.cpp's loader makes, plus uniform head
 /// counts and one head size.
+/// A DFlash-2 drafter (llama.cpp's dflash.cpp and dflash2.cpp): `block_count`
+/// non-causal layers over its block, each wrapping attention and the FFN in a
+/// dynamic convolution, its K/V cache filled from the target's layer inputs at
+/// `target_layers`; the selector ranks the top-k candidates of each position.
+/// Only the DFlash-2 variant (a selector, a projection of the target features,
+/// no per-layer context mix) is supported.
+fn parse_dflash<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(meta: &Meta<'_, 'a, F>) -> Result<ModelConfig> {
+    let key = |k: &str| format!("dflash.{k}");
+    let mut c = ModelConfig::new(Architecture::DFlash, "dflash.".to_string());
+    c.embedding_dim = meta.require_u32(&key("embedding_length"))?;
+    c.layer_count = meta.require_u32(&key("block_count"))?;
+    layer_bound("dflash.", c.layer_count)?;
+    c.head_count = meta.require_u32(&key("attention.head_count"))?;
+    c.kv_head_count = meta.require_u32(&key("attention.head_count_kv"))?;
+    c.head_dim = meta.require_u32(&key("attention.key_length"))?;
+    if meta.u32(&key("attention.value_length")).unwrap_or(c.head_dim) != c.head_dim {
+        return fail("dflash: key and value head sizes differ");
+    }
+    c.feed_forward_dim = meta.require_u32(&key("feed_forward_length"))?;
+    c.context_length = meta.require_u32(&key("context_length"))?;
+    c.rope_base = meta.require_f32(&key("rope.freq_base"))?;
+    c.rms_epsilon = meta.require_f32(&key("attention.layer_norm_rms_epsilon"))?;
+    c.rope_neox = true; // llama.cpp: a DFlash drafter without M-RoPE sections is NeoX
+    c.sliding_window = meta.u32(&key("attention.sliding_window")).unwrap_or(0);
+    if c.sliding_window != 0 {
+        c.sliding_pattern = vec![1; c.layer_count as usize];
+        c.rope_base_local = c.rope_base;
+    }
+    if meta.file.get_bool(&key("attention.causal")).unwrap_or(false) || meta.f32(&key("embedding_scale")).is_some() {
+        return fail("dflash: causal or scaled-embedding drafters are not supported");
+    }
+    let d = &mut c.dflash;
+    d.block = meta.require_u32(&key("block_size"))?;
+    d.conv_kernel = meta.require_u32(&key("conv_kernel_size"))?;
+    d.conv_group = meta.require_u32(&key("conv_group_size"))?;
+    d.rank = meta.require_u32(&key("selector_rank"))?;
+    d.top_k = meta.require_u32(&key("selector_top_k"))?;
+    let layers = meta.integers(&key("target_layers"))?;
+    for &l in &layers {
+        d.target_layers
+            .push(u32::try_from(l).or_else(|_| fail("dflash: a negative target layer"))?);
+    }
+    d.mask_token = match meta.u32("tokenizer.ggml.mask_token_id") {
+        Some(m) => i32::try_from(m).or_else(|_| fail("dflash: invalid mask token"))?,
+        None => return fail("dflash: tokenizer.ggml.mask_token_id is missing"),
+    };
+    if d.block < 2 || d.block > 64 || d.target_layers.is_empty() || d.target_layers.len() > 16 {
+        return fail("dflash: unsupported block size or target layers");
+    }
+    if d.conv_kernel == 0 || d.conv_kernel > 8 || d.conv_group == 0 || c.embedding_dim % d.conv_group != 0 {
+        return fail("dflash: unsupported dynamic convolution shape");
+    }
+    if d.top_k == 0 || d.top_k > 64 || d.rank == 0 || d.rank % 32 != 0 || d.rank > 4096 {
+        return fail("dflash: unsupported selector shape");
+    }
+    if (meta.tensor)("selector_hidden.weight").is_none() || (meta.tensor)("blk.0.ctx_mix.weight").is_some() {
+        return fail("dflash: only DFlash-2 drafters (with a selector and fc) are supported");
+    }
+    // Its vocabulary: the selector's tables (the token embedding and output are the target's).
+    let Some(table) = (meta.tensor)("selector_successor.weight").filter(|t| t.dims.len() == 2) else {
+        return fail("dflash: missing or misshapen selector_successor.weight");
+    };
+    if table.dims[0] != u64::from(d.rank) || table.dims[1] == 0 || table.dims[1] > MAX_VOCAB {
+        return fail("dflash: the selector's tables do not match its rank");
+    }
+    c.vocab_size = table.dims[1] as u32;
+    if d.mask_token < 0 || d.mask_token as u32 >= c.vocab_size {
+        return fail("dflash: the mask token is outside the vocabulary");
+    }
+    Ok(c)
+}
+
 fn parse_inkling2<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(meta: &Meta<'_, 'a, F>) -> Result<ModelConfig> {
     let key = |k: &str| format!("inkling2_loop.{k}");
     let mut c = ModelConfig::new(Architecture::Inkling2, "inkling2_loop.".to_string());

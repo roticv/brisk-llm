@@ -103,6 +103,26 @@ pub trait Engine {
     /// `rows` long.
     fn set_head_vocab(&mut self, _rows: usize) {}
 
+    /// A DFlash drafter's target: the hidden sink receives, instead of the
+    /// residual, each token's inputs to `layers` (its residual entering each),
+    /// concatenated in that order. Only the Metal session supports it.
+    fn set_feature_layers(&mut self, _layers: &[usize]) -> Result<()> {
+        Err(Error("DFlash drafting needs the Metal backend (--gpu)".to_string()))
+    }
+
+    /// A DFlash drafter: the target's features of positions `position..` (rows
+    /// as `set_feature_layers` gives them) into its cache.
+    fn eval_inject(&mut self, _rows: &[f32], _position: usize) -> Result<()> {
+        Err(Error("not a DFlash drafter".to_string()))
+    }
+
+    /// A DFlash drafter: its block `tokens` (the anchor and masks) at `position`,
+    /// attending to the injected context and to each other; the logits of each
+    /// token and its selector gate (`rank` values), row by row.
+    fn eval_block(&mut self, _tokens: &[Token], _position: usize) -> Result<(&[f32], &[f32])> {
+        Err(Error("not a DFlash drafter".to_string()))
+    }
+
     /// The CPU session's phase timings (BRISK_PROFILE).
     fn profile(&self) -> Option<Profile> {
         None

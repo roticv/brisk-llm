@@ -374,11 +374,19 @@ pub fn load(files: &Arc<ModelFiles>, repack: bool) -> Result<Model> {
         ngram_table: Bytes::EMPTY,
         ngram_row_bytes: 0,
         layers: Vec::new(),
+        dflash_fc: Matrix::default(),
+        dflash_enc_norm: Floats::EMPTY,
+        selector_hidden: Matrix::default(),
+        selector_prev: Bytes::EMPTY,
+        selector_next: Bytes::EMPTY,
         repacked: repack,
         owned_floats: Vec::new(),
         owned_bytes: Vec::new(),
         keep_alive: Some(Arc::clone(files) as Arc<dyn std::any::Any + Send + Sync>),
     };
+    if config.architecture == Architecture::DFlash {
+        return fail("a DFlash drafter is loaded beside the model it drafts for (--draft)");
+    }
     if config.architecture == Architecture::Qwen4 {
         load_qwen4(&mut l, &config, &mut model)?;
     } else if config.architecture == Architecture::Inkling2 {
@@ -389,6 +397,123 @@ pub fn load(files: &Arc<ModelFiles>, repack: bool) -> Result<Model> {
     model.config = config;
     model.owned_floats = l.owned_floats;
     model.owned_bytes = l.owned_bytes;
+    Ok(model)
+}
+
+/// A DFlash-2 drafter for `target` (whose token embedding and output projection
+/// it uses, and keeps alive): its layers in the file's formats, its BF16
+/// matrices widened to floats (the GPU quantises them), the selector's tables in
+/// place.
+pub fn load_dflash(files: &Arc<ModelFiles>, target: &Arc<Model>) -> Result<Model> {
+    let file = files.gguf();
+    let c = parse_config(file)?;
+    if c.architecture != Architecture::DFlash {
+        return fail("not a DFlash drafter");
+    }
+    let tc = &target.config;
+    let d = &c.dflash;
+    if c.vocab_size != tc.vocab_size || c.embedding_dim != tc.embedding_dim {
+        return fail("the DFlash drafter's vocabulary or width differs from the target's");
+    }
+    if d.target_layers.iter().any(|&l| l >= tc.layer_count) {
+        return fail("the DFlash drafter reads layers the target does not have");
+    }
+    let mut l = Loader {
+        file,
+        repack: false,
+        owned_floats: Vec::new(),
+        owned_bytes: Vec::new(),
+        widened: HashMap::new(),
+    };
+    let embd = c.embedding_dim as usize;
+    let query_dim = c.head_count as usize * c.head_dim as usize;
+    let kv_dim = c.kv_head_count as usize * c.head_dim as usize;
+    let ff = c.feed_forward_dim as usize;
+    let rank = d.rank as usize;
+    let vocab = c.vocab_size as usize;
+    let taps = 2 * d.conv_kernel as usize; // both sides
+    let coeffs = taps * embd / d.conv_group as usize;
+    let floats = |l: &mut Loader, name: &str, rows: usize, cols: usize| -> Result<Matrix> {
+        Ok(Matrix {
+            format: WeightFormat::F32,
+            f32: l.load(name, rows * cols)?,
+            rows,
+            cols,
+            ..Matrix::default()
+        })
+    };
+    let table = |l: &Loader, name: &str| -> Result<Bytes> {
+        let t = l.tensor(name)?;
+        if t.kind != BF16 || t.dims.as_slice() != [rank as u64, vocab as u64] || t.data.len() != rank * vocab * 2 {
+            return fail(format!("tensor '{name}' is expected as BF16 rows of {rank}"));
+        }
+        // SAFETY: the tensor's bytes, in the mapping the model keeps alive.
+        Ok(unsafe { Bytes::new(t.data.as_ptr(), t.data.len()) })
+    };
+    let mut model = Model {
+        config: c.clone(),
+        token_embedding: target.token_embedding,
+        output_projection: target.output_projection,
+        ple_token_embedding: Matrix::default(),
+        ple_model_proj: Matrix::default(),
+        ple_proj_norm: Floats::EMPTY,
+        output_norm: l.load("output_norm.weight", embd)?,
+        embedding_norm: Floats::EMPTY,
+        output_res_query: Floats::EMPTY,
+        output_hc: HcMixer::default(),
+        mtp_eh_proj: Matrix::default(),
+        mtp_enorm: Floats::EMPTY,
+        mtp_hnorm: Floats::EMPTY,
+        ngram_table: Bytes::EMPTY,
+        ngram_row_bytes: 0,
+        layers: Vec::new(),
+        dflash_fc: l.matrix("fc.weight", embd, d.target_layers.len() * embd)?,
+        dflash_enc_norm: l.load("enc.output_norm.weight", embd)?,
+        selector_hidden: floats(&mut l, "selector_hidden.weight", rank, embd)?,
+        selector_prev: table(&l, "selector_predecessor.weight")?,
+        selector_next: table(&l, "selector_successor.weight")?,
+        repacked: false,
+        owned_floats: Vec::new(),
+        owned_bytes: Vec::new(),
+        keep_alive: None,
+    };
+    for i in 0..c.layer_count as usize {
+        let name = |n: &str| format!("blk.{i}.{n}");
+        let layer = Layer {
+            attention_norm: l.load(&name("attn_norm.weight"), embd)?,
+            query: l.matrix(&name("attn_q.weight"), query_dim, embd)?,
+            key: l.matrix(&name("attn_k.weight"), kv_dim, embd)?,
+            value: l.matrix(&name("attn_v.weight"), kv_dim, embd)?,
+            query_norm: l.load(&name("attn_q_norm.weight"), c.head_dim as usize)?,
+            key_norm: l.load(&name("attn_k_norm.weight"), c.head_dim as usize)?,
+            attention_output: l.matrix(&name("attn_output.weight"), embd, query_dim)?,
+            feed_forward_norm: l.load(&name("ffn_norm.weight"), embd)?,
+            gate: l.matrix(&name("ffn_gate.weight"), ff, embd)?,
+            up: l.matrix(&name("ffn_up.weight"), ff, embd)?,
+            down: l.matrix(&name("ffn_down.weight"), embd, ff)?,
+            conv_attn_base: l.load(&name("attn_conv_base"), taps * embd)?,
+            conv_attn_proj: floats(&mut l, &name("attn_conv_proj.weight"), coeffs, embd)?,
+            conv_ffn_base: l.load(&name("ffn_conv_base"), taps * embd)?,
+            conv_ffn_proj: floats(&mut l, &name("ffn_conv_proj.weight"), coeffs, embd)?,
+            ..Layer::default()
+        };
+        for extra in [
+            "post_attention_norm.weight",
+            "post_ffw_norm.weight",
+            "attn_gate.weight",
+            "attn_q.bias",
+        ] {
+            if l.file.tensor(&name(extra)).is_some() {
+                return fail(format!("dflash: tensor '{}' is not supported", name(extra)));
+            }
+        }
+        model.layers.push(layer);
+    }
+    model.owned_floats = l.owned_floats;
+    model.owned_bytes = l.owned_bytes;
+    // Its own file, and the target whose embedding and output it reads.
+    let keep: (Arc<ModelFiles>, Arc<Model>) = (Arc::clone(files), Arc::clone(target));
+    model.keep_alive = Some(Arc::new(keep) as Arc<dyn std::any::Any + Send + Sync>);
     Ok(model)
 }
 

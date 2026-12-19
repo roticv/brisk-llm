@@ -357,3 +357,25 @@ pub struct InkNorm3Params {
     pub write_half: u32,
     pub src: [u32; 3],
 }
+
+/// copy_rows: `rows` rows of `dim` floats into rows `dst_stride` apart, at `dst_offset`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CopyRowsParams {
+    pub rows: u32,
+    pub dim: u32,
+    pub dst_stride: u32,
+    pub dst_offset: u32,
+}
+
+/// dflash_conv: DFlash-2's dynamic convolution over a block of `n` tokens.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DflashConvParams {
+    pub n: u32,
+    pub dim: u32,
+    pub group: u32,
+    pub taps: u32,
+    pub side: u32,
+    pub residual: u32,
+}

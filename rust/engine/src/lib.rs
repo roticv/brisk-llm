@@ -21,6 +21,7 @@
 pub mod audio;
 pub mod config;
 mod cxx;
+pub mod dflash;
 pub mod engine;
 mod gemma4;
 mod inkling2;

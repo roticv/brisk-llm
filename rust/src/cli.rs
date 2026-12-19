@@ -797,6 +797,7 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
             o.draft_tokens,
             &mut *session,
             &model,
+            &files,
             metal,
             o.gpu,
             o.threads,
@@ -851,7 +852,8 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
             }
             drafter.observe(&*session, &[first]).or_fail()?;
         }
-        let mut speculator = Speculator::new(&mut *session, drafter, &mut sampler, first, d.tokens, d.back_off);
+        let mut speculator =
+            Speculator::new(&mut *session, drafter, &mut sampler, first, d.tokens, d.back_off).limit(max_context);
         while !done && generated.len() < o.max_tokens {
             for next in speculator.step().or_fail()? {
                 if (o.stop_at_end && tokenizer.is_end_of_generation(next)) || generated.len() >= o.max_tokens {

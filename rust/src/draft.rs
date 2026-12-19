@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use brisk_engine::dflash::DflashDrafter;
 use brisk_engine::engine::Engine;
 use brisk_engine::model::Model;
 use brisk_engine::speculative::{Drafter, HeadDrafter, LookupDrafter, ModelDrafter};
@@ -16,6 +17,7 @@ use crate::memory::{Fit, Memory, estimate_memory_kv, fit, gb, memory};
 use crate::metal::MetalBackend;
 use crate::model;
 use crate::model_config::{Architecture, KvType, ModelConfig};
+use crate::model_files::ModelFiles;
 
 /// Memory a prediction head takes beyond its file: its one layer's cache and scratch.
 const HEAD_EXTRA: usize = 128 << 20;
@@ -158,6 +160,15 @@ pub fn bytes(spec: &str, context: usize) -> usize {
     };
     if c.mtp {
         files.shards().iter().map(|s| s.len()).sum::<usize>() + HEAD_EXTRA
+    } else if c.architecture == Architecture::DFlash {
+        // its file, its K/V cache of `context` positions (halves) and its scratch:
+        // a batch of injected features (and its half copy), its layers' activations
+        let file: usize = files.shards().iter().map(|s| s.len()).sum();
+        let kv = 2 * 2 * c.layer_count as usize * c.kv_head_count as usize * c.head_dim as usize * context;
+        let embd = c.embedding_dim as usize;
+        let features = 512 * c.dflash.target_layers.len() * embd * 6;
+        let scratch = 512 * (4 * embd + 3 * c.feed_forward_dim as usize) * 4 + 64 * c.vocab_size as usize * 4;
+        file + kv + features + scratch
     } else {
         // (the draft model runs on the CPU: ModelDrafter)
         estimate_memory_kv(files.gguf(), &c, true, context, KvType::F16).total()
@@ -205,7 +216,8 @@ pub fn load(
     spec: &str,
     draft_tokens: usize,
     target: &mut dyn Engine,
-    target_model: &Model,
+    target_model: &Arc<Model>,
+    target_files: &Arc<ModelFiles>,
     metal: Option<MetalBackend>,
     gpu: bool,
     threads: usize,
@@ -223,6 +235,27 @@ pub fn load(
     }
     let config = &target_model.config;
     let draft_files = Arc::new(open_files(spec)?);
+    if model::parse_config(draft_files.gguf())
+        .map_err(String::into_bytes)?
+        .architecture
+        == Architecture::DFlash
+    {
+        // A DFlash-2 drafter: on the GPU, following the target's batches.
+        let dflash = match (metal.and_then(|m| m.dflash), gpu) {
+            (Some(f), true) => f,
+            _ => return Err(b"a DFlash drafter runs on the GPU (--gpu)".to_vec()),
+        };
+        let draft_model = Arc::new(model::load_dflash(&draft_files, target_model).map_err(String::into_bytes)?);
+        let session = dflash(&draft_model, &draft_files, target_files, context).map_err(|e| e.0.into_bytes())?;
+        let block = draft_model.config.dflash.block as usize;
+        return Ok(Draft {
+            drafter: Box::new(DflashDrafter::new(target, session, draft_model).map_err(|e| e.0.into_bytes())?),
+            // llama.cpp's and Meta's engine's best on Apple silicon: 7 (a block of 8).
+            tokens: tokens(7).min(block - 1),
+            back_off: false,
+            head: true,
+        });
+    }
     let draft_model = Arc::new(model::load(&draft_files, !gpu).map_err(String::into_bytes)?);
     let dc = &draft_model.config;
     if dc.vocab_size != config.vocab_size {

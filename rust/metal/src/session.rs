@@ -35,6 +35,9 @@ use crate::{
 #[path = "inkling.rs"]
 mod inkling;
 
+#[path = "dflash.rs"]
+mod dflash;
+
 type Buffer = ProtocolObject<dyn MTLBuffer>;
 type Encoder = ProtocolObject<dyn MTLComputeCommandEncoder>;
 type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
@@ -331,6 +334,9 @@ struct Kernels {
     ple_combine: Retained<Pipeline>,
     to_half: Retained<Pipeline>,
     softcap: Retained<Pipeline>,
+    /// DFlash: a target's feature rows, and the drafter's dynamic convolution.
+    copy_rows: Retained<Pipeline>,
+    dflash_conv: Retained<Pipeline>,
     shortconv: Retained<Pipeline>,
     gdn_conv: Retained<Pipeline>,
     gdn_ring: Retained<Pipeline>,
@@ -840,6 +846,12 @@ pub struct Session {
     /// During a bidirectional image's batch (Gemma 4's gemma4uv): the sliding
     /// layers' tokens see the whole batch.
     bidirectional: bool,
+    /// A DFlash drafter's target: the layers whose inputs the hidden sink gets
+    /// (`Engine::set_feature_layers`), and the batch's rows of them.
+    feature_layers: Vec<usize>,
+    features: MaybeBuffer,
+    /// A DFlash drafter's session: its extra weights and buffers.
+    dflash: Option<Box<dflash::DflashGpu>>,
 }
 
 // SAFETY: the session is used from one thread at a time (its owner's); Metal
@@ -950,10 +962,16 @@ impl Session {
             mrope: Positions::new(),
             image_rows: std::ptr::null(),
             bidirectional: false,
+            feature_layers: Vec::new(),
+            features: None,
+            dflash: None,
             model,
         };
         session.map_weights()?;
         session.allocate_scratch()?;
+        if session.model.config.architecture == Architecture::DFlash {
+            session.init_dflash()?;
+        }
         session.grouped_tiles()?;
         session.keep_resident();
         Ok(session)
@@ -1204,6 +1222,12 @@ impl Session {
             // fits), but none of the table the CPU reads (the GPU pins what a command buffer uses).
             let mut start = if end <= limit { 0 } else { at.min(end - limit) };
             let mut stop = end.min(start + limit);
+            if self.model.config.architecture == Architecture::DFlash && i > 0 {
+                // A DFlash drafter's view of its target's file: only the tensor (the
+                // token embedding or the output projection), not the whole model again.
+                start = at;
+                stop = (p - f.ptr + bytes).div_ceil(page) * page;
+            }
             let t = self.cpu_table;
             if t.len != 0 && t.ptr >= f.ptr && t.ptr < f.ptr + f.len {
                 let offset = |q: usize| q - f.ptr;
@@ -3898,6 +3922,9 @@ impl Session {
         }
         for l in 0..self.layers.len().min(layer_cap) {
             let g = &self.layers[l];
+            if !self.feature_layers.is_empty() {
+                self.encode_feature_tap(p, l, n);
+            }
             if c.architecture == Architecture::Qwen4 {
                 self.encode_qwen4_layer(p, l, n);
                 continue;
@@ -4388,7 +4415,23 @@ impl Session {
 
     /// One batch, then the hidden sink.
     fn batch(&mut self, tokens: &[Token], all_logits: bool) -> Result<()> {
+        if self.dflash.is_some() {
+            return Err(fail("a DFlash drafter evaluates blocks (eval_block), not text"));
+        }
         self.eval_batch(tokens, all_logits)?;
+        if !self.feature_layers.is_empty() {
+            // A DFlash drafter's target: the tapped layers' inputs.
+            let first = self.position - tokens.len();
+            let position = self.position;
+            let n = tokens.len();
+            let mut sink = self.hidden_sink.take();
+            let result = match (sink.as_mut(), self.feature_rows(n)) {
+                (Some(sink), Some(rows)) => sink(tokens, first, rows, position),
+                _ => Ok(()),
+            };
+            self.hidden_sink = sink;
+            return result;
+        }
         if let (Some(sink), Some(hidden)) = (self.hidden_sink.as_mut(), self.s.hidden.as_deref()) {
             let residual = self.model.config.residual_dim() as usize;
             // SAFETY: hidden holds the batch's residual rows (MAX_BATCH rows).
@@ -4536,6 +4579,8 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
     let split_qgate = pipeline("split_qgate")?;
     let sigmoid_mul = pipeline("sigmoid_mul")?;
     let softcap = pipeline("softcap")?;
+    let copy_rows = pipeline("copy_rows")?;
+    let dflash_conv = pipeline("dflash_conv")?;
     let attention_combine = pipeline("attention_combine")?;
     let k4 = if mc.architecture == Architecture::Qwen4 || mc.gemma_moe() {
         Some(Qwen4Kernels {
@@ -4582,6 +4627,8 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
         ple_combine,
         to_half,
         softcap,
+        copy_rows,
+        dflash_conv,
         shortconv,
         gdn_conv,
         gdn_ring,
@@ -4848,6 +4895,18 @@ impl Engine for Session {
 
     fn set_head_vocab(&mut self, rows: usize) {
         self.head_vocab = rows / 64 * 64;
+    }
+
+    fn set_feature_layers(&mut self, layers: &[usize]) -> Result<()> {
+        self.feature_layers_set(layers)
+    }
+
+    fn eval_inject(&mut self, rows: &[f32], position: usize) -> Result<()> {
+        self.dflash_inject(rows, position)
+    }
+
+    fn eval_block(&mut self, tokens: &[Token], position: usize) -> Result<(&[f32], &[f32])> {
+        self.dflash_block(tokens, position)
     }
 
     fn set_hidden_sink(&mut self, sink: Option<HiddenSink>) {

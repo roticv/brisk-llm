@@ -33,6 +33,24 @@ fn metal() -> Option<MetalBackend> {
         },
         encoder: Some(|model| Ok(Box::new(brisk_metal::VisionEncoder::new(Arc::clone(model))?))),
         audio_encoder: Some(|model| Ok(Box::new(brisk_metal::AudioEncoder::new(Arc::clone(model))?))),
+        dflash: Some(|model, files, target_files, max_context| {
+            let mut shards = files.shards();
+            shards.extend(target_files.shards());
+            let keep_alive =
+                Arc::new((Arc::clone(files), Arc::clone(target_files))) as Arc<dyn std::any::Any + Send + Sync>;
+            // SAFETY: the shards are the two files' mappings, which `keep_alive` keeps
+            // mapped (and unchanged) for as long as the session holds it.
+            let session = unsafe {
+                brisk_metal::Session::new(
+                    Arc::clone(model),
+                    &shards,
+                    keep_alive,
+                    max_context,
+                    brisk_engine::config::KvType::F16,
+                )
+            }?;
+            Ok(Box::new(session))
+        }),
     })
 }
 

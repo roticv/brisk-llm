@@ -345,6 +345,57 @@ kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w 
 }
 
 // Gemma's final logit softcap: x = cap * tanh(x / cap).
+// Rows of `dim` floats into a wider row layout: dst[r * dst_stride + dst_offset + d]
+// (a DFlash target's features: each tapped layer's residual at its slot of the row).
+struct CopyRowsParams {
+    uint rows;
+    uint dim;
+    uint dst_stride;
+    uint dst_offset;
+};
+
+kernel void copy_rows(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],
+                      constant CopyRowsParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.rows * p.dim) {
+        return;
+    }
+    const uint r = i / p.dim, d = i % p.dim;
+    dst[(ulong)r * p.dst_stride + p.dst_offset + d] = src[i];
+}
+
+// DFlash-2's dynamic convolution over the block (llama.cpp's build_dflash2_conv):
+// out[t][d] = sum over taps k < kernel, k <= t of w[t][k][d] * x[t - k][d], where
+// w = base[side][k][d] + coef[t][side][k][d / group] (coef: per token, [side][tap][group]);
+// with `residual` the result is added to out. Both float and half copies are written.
+struct DflashConvParams {
+    uint n;
+    uint dim;
+    uint group;
+    uint taps;
+    uint side;
+    uint residual;
+};
+
+kernel void dflash_conv(device const float* x [[buffer(0)]], device const float* coef [[buffer(1)]],
+                        device const float* base [[buffer(2)]], device float* out [[buffer(3)]],
+                        device half* out_h [[buffer(4)]], constant DflashConvParams& p [[buffer(5)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (i >= p.n * p.dim) {
+        return;
+    }
+    const uint t = i / p.dim, d = i % p.dim;
+    const uint groups = p.dim / p.group;
+    float acc = 0.0f;
+    for (uint tap = 0; tap < p.taps && tap <= t; ++tap) {
+        const uint k = p.side * p.taps + tap;
+        const float w = base[k * p.dim + d] + coef[(ulong)t * 2 * p.taps * groups + k * groups + d / p.group];
+        acc += w * x[(ulong)(t - tap) * p.dim + d];
+    }
+    const float v = p.residual ? out[i] + acc : acc;
+    out[i] = v;
+    out_h[i] = half(v);
+}
+
 // The logits scaled (Muse Glimmer's logit scale), then soft-capped unless cap is 0.
 kernel void softcap(device float* x [[buffer(0)]], constant uint& count [[buffer(1)]],
                     constant float& cap [[buffer(2)]], constant float& scale [[buffer(3)]],
@@ -2107,8 +2158,11 @@ kernel void attention_small_t(device const float* q [[buffer(0)]], device const 
     const uint t = item / p.kv_head_count, kv = item % p.kv_head_count;
     const uint head0 = kv * all_heads + hb * kMaxGroup;  // first query head of this threadgroup
     const uint group = min(kMaxGroup, all_heads - hb * kMaxGroup);
-    const uint visible = p.position0 + t + 1;
-    const uint start = (p.window != 0 && visible > p.window) ? visible - p.window : 0;  // sliding window
+    const uint own = p.position0 + t + 1;
+    // span_end: every query sees the positions before it (a DFlash block sees all of
+    // itself); the sliding window still starts from the query's own position.
+    const uint visible = max(own, p.span_end);
+    const uint start = (p.window != 0 && own > p.window) ? own - p.window : 0;  // sliding window
     // Indices i in pos0 .. end, the split's, name positions at(i): themselves, or listed (see AttentionParams).
     const bool listed = p.listed != 0;
     const uint lblocks = listed ? visible / p.qsa_block : 0;

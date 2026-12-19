@@ -18,6 +18,11 @@ use crate::model_files::ModelFiles;
 /// holding `max_context` tokens (0: the model's context) with its K/V cache in `KvType`.
 pub type SessionFn = fn(&Arc<Model>, &Arc<ModelFiles>, usize, KvType) -> Result<Box<dyn Engine + Send>>;
 
+/// Starts a GPU session for a DFlash drafter: its model, loaded from its own
+/// files, reading the target's token embedding and output projection in the
+/// target's files; `max_context` positions.
+pub type DflashFn = fn(&Arc<Model>, &Arc<ModelFiles>, &Arc<ModelFiles>, usize) -> Result<Box<dyn Engine + Send>>;
+
 /// Starts a GPU vision encoder for a projector's model.
 pub type EncoderFn = fn(&Arc<VisionModel>) -> Result<Box<dyn ImageEncoder + Send>>;
 
@@ -31,4 +36,6 @@ pub struct MetalBackend {
     pub encoder: Option<EncoderFn>,
     /// None: audio is encoded on the CPU.
     pub audio_encoder: Option<AudioEncoderFn>,
+    /// None: no DFlash drafting.
+    pub dflash: Option<DflashFn>,
 }

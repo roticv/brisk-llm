@@ -1373,6 +1373,7 @@ pub fn main(args: &[String], metal: Option<MetalBackend>) -> Result<i32> {
             o.draft_tokens,
             &mut *session,
             &model,
+            &files,
             metal,
             o.gpu,
             o.threads,

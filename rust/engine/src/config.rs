@@ -28,6 +28,9 @@ pub enum Architecture {
     Inkling2 = 11,
     /// Meta's Muse Glimmer 1.5 (GGUF "muse-glimmer").
     Glimmer = 12,
+    /// A DFlash-2 drafter (GGUF "dflash" with a selector): drafts a block of
+    /// tokens at once from the target's hidden states (Muse Glimmer's).
+    DFlash = 13,
 }
 
 /// The element type of the GPU's key/value cache (`--kv`): halves, or ggml's
@@ -63,6 +66,23 @@ impl KvType {
 /// `layer_count`; the loop core [loop_start, loop_end) runs `loop_count`
 /// passes, each pass after the first in cache slots of its own after the
 /// physical layers'.
+/// A DFlash-2 drafter's shape (llama.cpp's dflash2.cpp).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DflashConfig {
+    /// The block it was trained on (an anchor token and masks).
+    pub block: u32,
+    /// The dynamic convolution's taps and its channels per group.
+    pub conv_kernel: u32,
+    pub conv_group: u32,
+    /// The selector's rank and its candidates per position.
+    pub rank: u32,
+    pub top_k: u32,
+    /// The target layers whose inputs (residual rows) it reads, in its fc's order.
+    pub target_layers: Vec<u32>,
+    /// The mask token filling the block after the anchor.
+    pub mask_token: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct InklingConfig {
     /// Rows of the token embedding and output matrices (the vocabulary padded).
@@ -203,6 +223,7 @@ pub struct ModelConfig {
     pub mtp: bool,
     pub mtp_block: u32,
     pub inkling: InklingConfig,
+    pub dflash: DflashConfig,
 }
 
 impl ModelConfig {
@@ -279,6 +300,7 @@ impl ModelConfig {
             mtp: false,
             mtp_block: 0,
             inkling: InklingConfig::default(),
+            dflash: DflashConfig::default(),
         }
     }
 

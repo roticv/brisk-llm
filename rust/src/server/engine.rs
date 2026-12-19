@@ -155,6 +155,7 @@ impl Engine {
             draft_tokens,
             &mut **session,
             &model,
+            &self.files,
             metal,
             gpu,
             threads,
