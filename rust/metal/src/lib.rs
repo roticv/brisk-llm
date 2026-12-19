@@ -20,7 +20,7 @@ mod vision;
 pub use audio::AudioEncoder;
 pub use session::Session;
 pub use standalone::{
-    gemv_cold_seconds, gemv_tq2_0_seconds, grouped_seconds, matmul, matmul_q4_0_seconds, matmul_seconds,
+    gemv_cold_seconds, gemv_tq2_0_seconds, grouped_seconds, matmul, matmul_q4_0_seconds, matmul_seconds, mm8,
 };
 pub use vision::VisionEncoder;
 

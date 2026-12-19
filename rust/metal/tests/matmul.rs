@@ -299,3 +299,56 @@ fn q4_k_glimmer_shapes() {
     }
     assert!(ok);
 }
+
+/// The 8-token tile (matmul_mm8: Q4_K, Q6_K, Q4_1, Q8_0; matmul_mm8_q4k: Q4_K)
+/// against the float reference, at 1 to 8 tokens.
+#[test]
+fn eight_token_tiles() {
+    if !device() {
+        return;
+    }
+    let mut ok = true;
+    let cases = [
+        ("matmul_mm8", WeightFormat::Q4_K),
+        ("matmul_mm8", WeightFormat::Q6_K),
+        ("matmul_mm8", WeightFormat::Q4_1),
+        ("matmul_mm8", WeightFormat::Q8_0),
+        ("matmul_mm8_q4k", WeightFormat::Q4_K),
+    ];
+    for (kernel, format) in cases {
+        for &(rows, cols) in &[(128usize, 512usize), (64, 6656)] {
+            for n in [1usize, 3, 8] {
+                let mut rng = Rng((rows * 31 + cols * 7 + n + format as usize * 101) as u64);
+                let x: Vec<f32> = (0..n * cols).map(|_| rng.normal()).collect();
+                let (bytes, w) = random_blocks(format, rows, cols, &mut rng);
+                let mut scale = 0.0f64;
+                let mut expected = vec![0.0f32; rows * n];
+                for r in 0..rows {
+                    for t in 0..n {
+                        let sum: f64 = (0..cols).map(|c| w[r * cols + c] as f64 * x[t * cols + c] as f64).sum();
+                        expected[t * rows + r] = sum as f32;
+                    }
+                    scale += (0..cols).map(|c| w[r * cols + c].abs() as f64).sum::<f64>();
+                }
+                scale /= (rows * cols) as f64;
+                let (got, _) =
+                    brisk_metal::mm8(kernel, format, &bytes, rows, cols, &x, n, 64, 128, 1).expect("the 8-token tile");
+                let worst = expected
+                    .iter()
+                    .zip(&got)
+                    .map(|(&e, &g)| (e as f64 - g as f64).abs())
+                    .fold(0.0f64, f64::max);
+                // Half weights and activations, as the tiled kernels.
+                let tolerance = 4e-3 * (cols as f64).sqrt() * scale.max(0.3);
+                let good = worst <= tolerance;
+                println!(
+                    "{kernel} {} rows {rows} cols {cols} n {n}: max abs error {worst:.3e} (tolerance {tolerance:.3e}) {}",
+                    name(format),
+                    if good { "ok" } else { "FAILED" }
+                );
+                ok &= good;
+            }
+        }
+    }
+    assert!(ok);
+}

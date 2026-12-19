@@ -1262,6 +1262,119 @@ kernel void matmul_mm8(device const uchar* w [[buffer(0)]], device const half* x
     }
 }
 
+// matmul_mm8 for Q4_K rows. Each lane loads its row's half of a whole 256-column
+// super-block (d and dmin, the 12 scale bytes, 64 bytes of quants) in a few wide
+// reads, the next super-block's while this one is multiplied; the weights are
+// staged 64 columns per synchronisation, and the tokens' activations are read
+// as matrices from device memory (8 rows: the session's buffers hold
+// MAX_BATCH, and a row past n reaches only its own outputs, never written).
+// Glimmer's gate/up on the M4: 1.00 ms against matmul_mm8's 1.31-1.35.
+kernel void matmul_mm8_q4k(device const uchar* w [[buffer(0)]], device const half* x [[buffer(1)]],
+                           device float* out [[buffer(2)]], constant Mm8Params& p [[buffer(3)]],
+                           device const float* aux [[buffer(4)]], device half* out_half [[buffer(5)]],
+                           uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    // this simdgroup's slice: two sub-blocks' weights, block (kb, rb) of sub-block h at
+    // 512 * h + 64 * (kb * 2 + rb), [row % 8][k % 8]
+    threadgroup half shared[4 * 2 * 16 * 32];
+    threadgroup half* sa = shared + sg * (2 * 16 * 32);
+    const uint row0 = tg * 64 + sg * 16;
+    const uint supers = p.cols / 256;
+    const uint r = lane / 2, high = lane % 2;
+    device const uchar* wrow = w + (ulong)min(row0 + r, p.rows - 1) * (supers * 144);
+    threadgroup half4* wdst = (threadgroup half4*)(sa + 64 * ((high * 2) * 2 + r / 8) + 8 * (r % 8));
+
+    simdgroup_float8x8 acc[2] = {simdgroup_float8x8(0.0f), simdgroup_float8x8(0.0f)};
+    // a super-block's raw words: d and dmin, the scale bytes, this lane's quants
+    uint dd, sc0, sc1, sc2;
+    uint4 q0, q1, q2, q3;
+    auto fetch = [&](uint s, thread uint& d_, thread uint& a, thread uint& b_, thread uint& c, thread uint4& e0,
+                     thread uint4& e1, thread uint4& e2, thread uint4& e3) {
+        device const uint* blk = (device const uint*)(wrow + (ulong)s * 144);
+        d_ = blk[0];
+        a = blk[1];
+        b_ = blk[2];
+        c = blk[3];
+        device const uint4* qs = (device const uint4*)(blk + 4) + high;  // 32-byte groups, this lane's half
+        e0 = qs[0];
+        e1 = qs[2];
+        e2 = qs[4];
+        e3 = qs[6];
+    };
+    fetch(0, dd, sc0, sc1, sc2, q0, q1, q2, q3);
+    for (uint s = 0; s < supers; ++s) {
+        uint nd = 0, n0 = 0, n1 = 0, n2 = 0;
+        uint4 m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+        if (s + 1 < supers) {
+            fetch(s + 1, nd, n0, n1, n2, m0, m1, m2, m3);
+        }
+        const half d = as_type<half2>(dd).x, dmin = as_type<half2>(dd).y;
+        const uint scb[3] = {sc0, sc1, sc2};
+        const uint4 qv[4] = {q0, q1, q2, q3};
+        for (uint j = 0; j < 8; ++j) {
+            // q4k_scale_min on the 12 bytes in registers
+            auto byte = [&](uint i) -> uint { return (scb[i / 4] >> (8 * (i % 4))) & 0xFF; };
+            uint scale, mn;
+            if (j < 4) {
+                scale = byte(j) & 63;
+                mn = byte(j + 4) & 63;
+            } else {
+                scale = (byte(j + 4) & 0xF) | ((byte(j - 4) >> 6) << 4);
+                mn = (byte(j + 4) >> 4) | ((byte(j) >> 6) << 4);
+            }
+            const half ds = half(float(d) * float(scale)), dm = half(float(dmin) * float(mn));
+            const uint4 qq = qv[j / 2];
+            const uint shift = (j % 2) * 4;
+            if (j % 2 == 0) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);  // the previous pair's loads are done
+            }
+            threadgroup half4* wd = wdst + (j % 2) * 128;  // this sub-block's half of the slice
+            wd[0] = half4(uint4(qq.x) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * ds - dm;
+            wd[1] = half4(uint4(qq.y) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * ds - dm;
+            wd[32] = half4(uint4(qq.z) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * ds - dm;  // the next k block
+            wd[33] = half4(uint4(qq.w) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * ds - dm;
+            if (j % 2 == 1) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                const uint col0 = (s * 8 + j - 1) * 32;
+                for (uint kb = 0; kb < 8; ++kb) {
+                    simdgroup_half8x8 mb, ma0, ma1;
+                    threadgroup half* sab = sa + (kb / 4) * 512;
+                    simdgroup_load(mb, x + col0 + kb * 8, p.cols);  // [token][k]
+                    simdgroup_load(ma0, sab + 64 * ((kb % 4) * 2), 8, ulong2(0, 0), true);
+                    simdgroup_load(ma1, sab + 64 * ((kb % 4) * 2 + 1), 8, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc[0], mb, ma0, acc[0]);
+                    simdgroup_multiply_accumulate(acc[1], mb, ma1, acc[1]);
+                }
+            }
+        }
+        dd = nd;
+        sc0 = n0;
+        sc1 = n1;
+        sc2 = n2;
+        q0 = m0;
+        q1 = m1;
+        q2 = m2;
+        q3 = m3;
+    }
+    // [token][row] (8 x 16 floats) in this simdgroup's slice, then its outputs
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* tile = (threadgroup float*)sa;
+    simdgroup_store(acc[0], tile, 16);
+    simdgroup_store(acc[1], tile + 8, 16);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lane; i < 8 * 16; i += 32) {
+        const uint tt = i / 16, rr = i % 16;
+        if (tt < p.n && row0 + rr < p.rows) {
+            const ulong at = (ulong)tt * p.rows + row0 + rr;
+            const float v = epilogue(p.mode, tile[i], p.mode == kStore ? 0.0f : aux[at]);
+            out[at] = v;
+            if (p.write_half) {
+                out_half[at] = half(v);
+            }
+        }
+    }
+}
+
 // Embedding rows of a K-quant table: one thread per (token, sub-block of 32).
 constant uint kEmbedFormat [[function_constant(3)]];  // 2 = Q4_K, 3 = Q6_K, 4 = Q4_1, 5 = Q5_0, 6 = Q8_0
 

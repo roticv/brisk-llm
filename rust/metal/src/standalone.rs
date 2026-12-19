@@ -513,3 +513,69 @@ pub fn gemv_tq2_0_seconds(rows: usize, cols: usize, iterations: usize, variant: 
         Ok(secs / iterations as f64)
     })
 }
+
+/// For tests and benchmarks: an 8-token tile kernel (`kernel`: matmul_mm8, or a
+/// variant with its arguments) on n tokens (at most 8) of `x` (n x cols floats,
+/// passed as halves) by a rows x cols matrix of `format`, dispatched as
+/// rows / `rows_per_group` threadgroups of `threads` threads: out[t][row], and
+/// the GPU seconds per multiply over `iterations` of them.
+#[allow(clippy::too_many_arguments)]
+pub fn mm8(
+    kernel: &str,
+    format: WeightFormat,
+    weights: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    n: usize,
+    rows_per_group: usize,
+    threads: usize,
+    iterations: usize,
+) -> Result<(Vec<f32>, f64)> {
+    autoreleasepool(|_| {
+        let m = StandaloneMatmul::new()?;
+        let pipeline = StandaloneMatmul::pipeline(&m.device, &m.library, kernel, "the 8-token tile kernel")?;
+        let w = if weights.is_empty() {
+            let w = buffer(&m.device, matrix_bytes(format, rows, cols))?;
+            fill(&w, 0x37);
+            w
+        } else {
+            buffer_of(&m.device, weights)?
+        };
+        // (8 rows always: the tile may read every token row, as the session's buffers allow)
+        let halves: Vec<u16> = (0..8 * cols)
+            .map(|i| {
+                float_to_half(if i < n * cols {
+                    x.get(i).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                })
+            })
+            .collect();
+        let input = buffer_of(&m.device, &halves)?;
+        let out = buffer(&m.device, rows * n * 4)?;
+        let p = crate::params::Mm8Params {
+            rows: rows as u32,
+            cols: cols as u32,
+            n: n as u32,
+            mode: STORE,
+            format: crate::kquant_format_id(format),
+            write_half: 0,
+        };
+        let secs = m.run(|enc| {
+            for _ in 0..iterations.max(1) {
+                enc.setComputePipelineState(&pipeline);
+                set(enc, &w, 0);
+                set(enc, &input, 1);
+                set(enc, &out, 2);
+                bytes(enc, &p, 3);
+                set(enc, &out, 4);
+                set(enc, &input, 5);
+                enc.dispatchThreadgroups_threadsPerThreadgroup(size(rows / rows_per_group), size(threads));
+            }
+        })?;
+        // SAFETY: the buffer holds rows * n floats, written by the GPU (done: run waits).
+        let result = unsafe { std::slice::from_raw_parts(out.contents().as_ptr().cast::<f32>(), rows * n) }.to_vec();
+        Ok((result, secs / iterations.max(1) as f64))
+    })
+}

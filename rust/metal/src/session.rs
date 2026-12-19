@@ -344,6 +344,7 @@ struct Kernels {
     dflash_conv: Retained<Pipeline>,
     /// A batch of at most 8 tokens as one 8-token tile (`Session::dense_small_tiles`).
     matmul_mm8: Retained<Pipeline>,
+    matmul_mm8_q4k: Retained<Pipeline>,
     shortconv: Retained<Pipeline>,
     gdn_conv: Retained<Pipeline>,
     gdn_ring: Retained<Pipeline>,
@@ -2294,7 +2295,12 @@ impl Session {
                     mm8_format,
                     n <= SMALL_BATCH && t.rows % 64 == 0 && self.dense_small_tiles(),
                 ) {
-                    p.pipeline(&self.k.matmul_mm8);
+                    // (Q4_K rows: whole super-blocks a load, the next fetched ahead)
+                    p.pipeline(if format == 2 {
+                        &self.k.matmul_mm8_q4k
+                    } else {
+                        &self.k.matmul_mm8
+                    });
                     p.set(t.w, 0);
                     p.set_b(input.h, 1);
                     p.set_b(t.out.f, 2);
@@ -4728,6 +4734,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
     let copy_rows = pipeline("copy_rows")?;
     let dflash_conv = pipeline("dflash_conv")?;
     let matmul_mm8 = pipeline("matmul_mm8")?;
+    let matmul_mm8_q4k = pipeline("matmul_mm8_q4k")?;
     let attention_combine = pipeline("attention_combine")?;
     let k4 = if mc.architecture == Architecture::Qwen4 || mc.gemma_moe() {
         Some(Qwen4Kernels {
@@ -4777,6 +4784,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
         copy_rows,
         dflash_conv,
         matmul_mm8,
+        matmul_mm8_q4k,
         shortconv,
         gdn_conv,
         gdn_ring,
