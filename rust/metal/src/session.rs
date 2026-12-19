@@ -421,6 +421,10 @@ struct Scratch {
     moe_expert: Option<Retained<Buffer>>,
     moe_tiles: Option<Retained<Buffer>>,
     moe_tile_count: Option<Retained<Buffer>>,
+    /// A small dense batch on the grouped tile (Muse Glimmer): entry n is one tile of
+    /// tokens 0..n (n <= EXPERT_TILE), and a tile count of 1.
+    dense_tiles: Option<Retained<Buffer>>,
+    dense_tile_count: Option<Retained<Buffer>>,
     /// moe_count: assignments per expert.
     moe_counts: Option<Retained<Buffer>>,
     moe_x: Option<Retained<Buffer>>,
@@ -1011,6 +1015,23 @@ impl Session {
             return self.ink_grouped_tiles();
         }
         let gemma = self.model.config.gemma_moe();
+        if self.dense_small_tiles() && self.tiles_fit {
+            let mut formats = vec![self.output.format];
+            for g in &self.layers {
+                for w in [&g.q, &g.k, &g.v, &g.o, &g.gate, &g.up, &g.down, &g.attn_gate] {
+                    if w.buffer.is_some() {
+                        formats.push(w.format);
+                    }
+                }
+            }
+            for f in formats {
+                let id = kquant_format_id(f) as usize;
+                if self.grouped_tiles[id].is_none() {
+                    self.grouped_tiles[id] = Some(tile_pipeline(&self.device, &self.library, id as u32, true)?);
+                }
+            }
+            return Ok(());
+        }
         if !(self.model.config.architecture == Architecture::Qwen4 || gemma) {
             return Ok(());
         }
@@ -1896,6 +1917,17 @@ impl Session {
             SMALL_BATCH * c.head_count as usize * max_context.div_ceil(SMALL_CHUNK) * (c.head_dim as usize + 2) * 4,
         )?;
         s.logits = self.make(MAX_SCORED_TOKENS * c.vocab_size as usize * 4)?;
+        if self.dense_small_tiles() {
+            s.dense_tiles = self.make((EXPERT_TILE as usize + 1) * 16)?;
+            s.dense_tile_count = self.make(4)?;
+            let tiles = contents::<u32>(&s.dense_tiles);
+            for n in 0..=EXPERT_TILE as usize {
+                // SAFETY: entry n of EXPERT_TILE + 1 entries of 4 words.
+                unsafe { std::ptr::copy_nonoverlapping([0u32, 0, n as u32, 0].as_ptr(), tiles.add(4 * n), 4) };
+            }
+            // SAFETY: the buffer holds one word.
+            unsafe { *contents::<u32>(&s.dense_tile_count) = 1 };
+        }
         // One K/V region per layer that has its own cache, sized by that layer's head size.
         let mut cache = 0;
         let mut widest = 0; // the largest layer's cache in halves (--kv q8: the widened copy)
@@ -1936,8 +1968,14 @@ impl Session {
 
     // ---- encoding helpers ----
 
+    /// Small batches of a dense model on the grouped tile (`Scratch::dense_tiles`).
+    fn dense_small_tiles(&self) -> bool {
+        self.model.config.architecture == Architecture::Glimmer
+    }
+
     fn tiled(&self, n: usize) -> bool {
-        self.tiles_fit && n > SMALL_BATCH
+        // (a dense model's verification batch: the grouped tile beats the multi-token gemv)
+        self.tiles_fit && (n > SMALL_BATCH || (n >= 2 && self.dense_small_tiles()))
     }
 
     fn tile_for(&self, f: WeightFormat) -> &Pipeline {
@@ -2207,6 +2245,36 @@ impl Session {
     ) {
         if self.tiled(n) && !force_gemv {
             for t in targets {
+                // A small batch of a dense model: one grouped tile of n tokens (a 64-token
+                // tile would do 64 tokens' work).
+                let grouped = self.grouped_tiles[kquant_format_id(t.w.format) as usize].as_deref();
+                if let (Some(pipeline), true) = (
+                    grouped.filter(|_| self.s.dense_tiles.is_some()),
+                    n <= EXPERT_TILE as usize && t.rows % 64 == 0,
+                ) {
+                    p.pipeline(pipeline);
+                    p.set(t.w, 0);
+                    p.set_b(input.h, 1);
+                    p.set_b(t.out.f, 2);
+                    let mp = MatmulParams {
+                        rows: t.rows as u32,
+                        cols: cols as u32,
+                        n: n as u32,
+                        mode,
+                        write_half: t.out.h.is_some() as u32,
+                        expert_bytes: 0,
+                        split: 0,
+                        gather: 0,
+                    };
+                    p.bytes(&mp, 3);
+                    p.set_at(aux.or(t.out.f), aux_offset, 4);
+                    p.set_b(t.out.h.or(input.h), 5);
+                    p.set_at(self.s.dense_tiles.as_deref(), n * 16, 6);
+                    p.set_b(self.s.dense_tile_count.as_deref(), 7);
+                    p.set_b(self.s.dense_tile_count.as_deref(), 8);
+                    p.groups_2d(t.rows / 64, 1, 128);
+                    continue;
+                }
                 p.pipeline(self.tile_for(t.w.format));
                 p.set(t.w, 0);
                 p.set_b(input.h, 1);
