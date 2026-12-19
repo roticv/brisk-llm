@@ -918,6 +918,11 @@ impl Tokenizer {
         if let Some(eos) = file.get_u32("tokenizer.ggml.eos_token_id") {
             add_end_token(eos as Token);
         }
+        // The end-of-turn token, as llama.cpp's end-of-generation set has it
+        // (Muse Glimmer's <|eot|>, which no name in END_TEXTS covers).
+        if let Some(eot) = file.get_u32("tokenizer.ggml.eot_token_id") {
+            add_end_token(eot as Token);
+        }
         for s in &tok.specials {
             if END_TEXTS.contains(&tok.piece_at(s.id as usize)) {
                 add_end_token(s.id);
