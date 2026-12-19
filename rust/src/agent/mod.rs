@@ -68,8 +68,9 @@ options:
   --writable <dir>      let sandboxed commands write in <dir> too (repeatable; e.g. ~/.cargo)
   --max-steps <n>       model turns per user message (default 50)
   --effort <level>      reasoning effort (Qwen4: xhigh, high, low, off; Inkling: none, minimal,
-                        low, medium, high, xhigh, max; Gemma 4: on, off); default the
-                        template's (high; Gemma 4: off)
+                        low, medium, high, xhigh, max; Gemma 4: on, off; Muse Glimmer: low,
+                        medium, high, xhigh); default the template's (high; Gemma 4: off;
+                        Muse Glimmer: xhigh)
   --temp, --top-k, --top-p, --seed   sampling (defaults: the model's published ones)
   --draft <model|lookup|none> speculative decoding; output keeps its distribution (default:
                         a Qwen4 model's mtp-*.gguf beside it, if it fits in memory)
@@ -281,6 +282,12 @@ pub fn default_sampling(file: &Gguf, format: Format, effort: &[u8]) -> (SamplerC
             c,
             "the model file's general.sampling (the publisher's generation config)",
         );
+    }
+    if format == Format::Glimmer {
+        c.temperature = 1.0;
+        c.top_p = 0.95;
+        c.top_k = 64;
+        return (c, "Muse Glimmer's model card");
     }
     (c, "brisk's defaults (the file publishes none)")
 }

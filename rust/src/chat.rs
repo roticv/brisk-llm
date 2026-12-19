@@ -63,10 +63,11 @@ pub enum Format {
     Qwen35,
     Qwen4,
     Inkling,
+    Glimmer,
 }
 
 impl Format {
-    pub const ALL: [Format; 13] = [
+    pub const ALL: [Format; 14] = [
         Format::ChatML,
         Format::Qwen3,
         Format::Llama3,
@@ -80,6 +81,7 @@ impl Format {
         Format::Qwen35,
         Format::Qwen4,
         Format::Inkling,
+        Format::Glimmer,
     ];
 
     pub fn from_u32(v: u32) -> Option<Format> {
@@ -97,6 +99,7 @@ impl Format {
                 | Format::Qwen35
                 | Format::Qwen4
                 | Format::Inkling
+                | Format::Glimmer
         )
     }
 }
@@ -1521,6 +1524,353 @@ fn render_inkling(messages: &[Message], o: &Options) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+// ---- Muse Glimmer ----
+
+/// Its template's esc: text the caller supplies cannot form a control token
+/// ("<|" broken) or a media placeholder.
+fn glimmer_esc(text: &[u8], out: &mut Vec<u8>) {
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with(b"<|") {
+            out.extend_from_slice(b"< |");
+            i += 2;
+        } else if rest.starts_with(b"<image>") {
+            out.extend_from_slice(b"< image>");
+            i += 7;
+        } else if rest.starts_with(b"<video>") {
+            out.extend_from_slice(b"< video>");
+            i += 7;
+        } else {
+            out.push(text[i]);
+            i += 1;
+        }
+    }
+}
+
+/// esc_header: esc, with line breaks as spaces (a message header's text).
+fn glimmer_esc_header(text: &[u8], out: &mut Vec<u8>) {
+    let mut e = Vec::new();
+    glimmer_esc(text, &mut e);
+    out.extend(e.iter().map(|&c| if c == b'\r' || c == b'\n' { b' ' } else { c }));
+}
+
+/// esc_attr: esc_header, with the HTML attribute escapes.
+fn glimmer_esc_attr(text: &[u8], out: &mut Vec<u8>) {
+    let mut e = Vec::new();
+    glimmer_esc_header(text, &mut e);
+    for &c in &e {
+        match c {
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'"' => out.extend_from_slice(b"&quot;"),
+            b'\'' => out.extend_from_slice(b"&#39;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+/// The reasoning effort as its template's map gives it (low 8, medium 32, high
+/// 256, xhigh 512; default xhigh); OpenAI's none and minimal are low.
+fn glimmer_effort(o: &Options) -> Result<&'static str> {
+    Ok(match o.reasoning_effort.as_slice() {
+        b"" | b"xhigh" | b"max" => "512",
+        b"high" => "256",
+        b"medium" => "32",
+        b"low" | b"minimal" | b"none" | b"off" => "8",
+        other => {
+            let mut e = b"chat: unsupported reasoning effort '".to_vec();
+            put!(e, other, "' (low, medium, high or xhigh)");
+            return Err(e);
+        }
+    })
+}
+
+/// One function's schema line, as the template's fn_line writes it (not deferred).
+fn glimmer_fn_line(f: &Json, out: &mut Vec<u8>) -> Result<()> {
+    let Some(Json::Str(name)) = f.get("name") else {
+        return fail("chat: each tool needs a function name");
+    };
+    let desc = match f.get("description") {
+        Some(Json::Str(d)) => d.clone(),
+        _ => Vec::new(),
+    };
+    let params = match f.get("parameters") {
+        Some(p) if !matches!(p, Json::Null) && !p.is_empty() => p.clone(),
+        _ => Json::Object(Vec::new()),
+    };
+    let p = match &params {
+        Json::Object(entries) if entries.is_empty() => {
+            b"{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}".to_vec()
+        }
+        Json::Object(entries) if !entries.iter().any(|(k, _)| k == b"additionalProperties") => {
+            let mut j = Vec::new();
+            python_json_value(&params, 0, 0, &mut j)?;
+            j.pop(); // its closing brace
+            put!(j, ", \"additionalProperties\": false}");
+            j
+        }
+        _ => {
+            let mut j = Vec::new();
+            python_json_value(&params, 0, 0, &mut j)?;
+            j
+        }
+    };
+    let quoted = |s: &[u8]| -> Result<Vec<u8>> {
+        let mut q = Vec::new();
+        json::dump_string(s, &mut q).map_err(String::into_bytes)?;
+        Ok(q)
+    };
+    put!(out, "\n{\"name\": ");
+    glimmer_esc(&quoted(name)?, out);
+    put!(out, ", \"description\": ");
+    glimmer_esc(&quoted(&desc)?, out);
+    put!(out, ", \"parameters\": ");
+    glimmer_esc(&p, out);
+    put!(out, "}");
+    Ok(())
+}
+
+/// The system message's tool section (the template's render_tool_defs, trimmed;
+/// plain function tools, no namespaces or deferred loading).
+fn glimmer_tool_defs(tools: &[Json], out: &mut Vec<u8>) -> Result<()> {
+    put!(
+        out,
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n",
+        "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n",
+        "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n",
+        "String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n",
+        "Here are the functions available in JSONSchema format:\n",
+        "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas"
+    );
+    for t in tools {
+        glimmer_fn_line(t.get("function").unwrap_or(t), out)?;
+    }
+    put!(
+        out,
+        "\n\n",
+        "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n",
+        "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n",
+        "to=example_tool_name_1.example_function_name_1\n\n",
+        "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n",
+        "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n",
+        "</atem:invoke>\n</atem:function_calls>\n\n",
+        "to=example_tool_name_2.example_function_name_2\n\n",
+        "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n",
+        "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n",
+        "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n",
+        "</atem:invoke>\n</atem:function_calls>\n\n",
+        "Tool Use Constraints:\n",
+        "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message."
+    );
+    Ok(())
+}
+
+/// The recipients section (render_valid_recipients, trimmed).
+fn glimmer_recipients(tools: &[Json], out: &mut Vec<u8>) -> Result<()> {
+    let mut recipients: Vec<Vec<u8>> = vec![b"\"self\"".to_vec(), b"\"commentary\"".to_vec()];
+    put!(
+        out,
+        "Use the appropriate recipient for each message:\n\n",
+        "- \"self\": private reasoning and tool planning.\n",
+        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
+    );
+    if let Some(first) = tools.first() {
+        let f = first.get("function").unwrap_or(first);
+        let Some(Json::Str(name)) = f.get("name") else {
+            return fail("chat: each tool needs a function name");
+        };
+        let mut r = b"\"".to_vec();
+        let mut label = b"[func_name] (e.g., ".to_vec();
+        put!(label, name, ")");
+        glimmer_esc_header(&label, &mut r);
+        r.push(b'"');
+        recipients.push(r);
+        put!(out, "- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    recipients.push(b"\"user\"".to_vec());
+    put!(
+        out,
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n",
+        "\n# Valid recipients: ",
+        recipients.join(&b", "[..]),
+        "."
+    );
+    Ok(())
+}
+
+/// A call as its template's render_atem writes it: the arguments in their given
+/// order; strings as they are, other values as JSON.
+fn glimmer_atem(c: &ToolCall, out: &mut Vec<u8>) -> Result<()> {
+    let args = match json::parse(c.arguments) {
+        Some(Json::Object(entries)) => entries,
+        _ if trim(c.arguments).is_empty() => Vec::new(),
+        Some(Json::Null) => Vec::new(),
+        _ => return fail("chat: tool call arguments must be an object"),
+    };
+    put!(out, "<atem:function_calls>\n<atem:invoke name=\"");
+    glimmer_esc_attr(c.name, out);
+    put!(out, "\">\n");
+    for (k, v) in &args {
+        put!(out, "<atem:parameter name=\"");
+        glimmer_esc_attr(k, out);
+        put!(out, "\">");
+        match v {
+            Json::Bool(b) => put!(out, if *b { "true" } else { "false" }),
+            Json::Null => put!(out, "null"),
+            Json::Str(text) => glimmer_esc(text, out),
+            Json::Object(_) | Json::Array(_) => {
+                let mut j = Vec::new();
+                python_json_value(v, 0, 0, &mut j)?;
+                glimmer_esc(&j, out);
+            }
+            other => glimmer_esc(&dump(other)?, out),
+        }
+        put!(out, "</atem:parameter>\n");
+    }
+    put!(out, "</atem:invoke>\n</atem:function_calls>");
+    Ok(())
+}
+
+/// Muse Glimmer 1.5: a harmony-like turn of messages, each
+/// `<|start|>role[ to=recipient]<|message|>...` ended by <|eom|> (more of the
+/// turn follows) or <|eot|>: reasoning to "self", a call to the tool's name with
+/// <atem:...> markup, the answer to "user". The system message is built by the
+/// template (identity, cutoff, date, instructions, tools, reasoning strength,
+/// recipients); the prompt ends with "<|start|>assistant".
+fn render_glimmer(messages: &[Message], o: &Options) -> Result<Vec<u8>> {
+    let effort = glimmer_effort(o)?;
+    let mut tools = Vec::new();
+    for t in &o.tools {
+        let Some(tool) = json::parse(t) else {
+            return fail("chat: a tool definition is not JSON");
+        };
+        tools.push(tool);
+    }
+    let (instructions, rest) = match messages.first() {
+        Some(m) if m.role == b"system" || m.role == b"developer" => {
+            let mut text = Vec::new();
+            glimmer_esc(m.content, &mut text);
+            let mut text = String::from_utf8_lossy(&text).into_owned();
+            for (from, to) in [
+                ("Reasoning effort", "Reasoning strength"),
+                ("Reasoning Effort", "Reasoning Strength"),
+                ("reasoning effort", "reasoning strength"),
+                ("REASONING EFFORT", "REASONING STRENGTH"),
+            ] {
+                text = text.replace(from, to);
+            }
+            (Some(text.into_bytes()), &messages[1..])
+        }
+        _ => (None, messages),
+    };
+    let mut parts: Vec<Vec<u8>> = vec![
+        b"You are an open source large language model trained by Meta Superintelligence Labs".to_vec(),
+        b"Knowledge cutoff: 2026-02-28.".to_vec(),
+    ];
+    let mut date = b"Current date: ".to_vec();
+    put!(date, today(b"%Y-%m-%d\0"), ".");
+    parts.push(date);
+    if let Some(i) = &instructions {
+        if !i.is_empty() {
+            parts.push(i.clone());
+        }
+    }
+    if !tools.is_empty() {
+        let mut defs = Vec::new();
+        glimmer_tool_defs(&tools, &mut defs)?;
+        parts.push(trim(&defs).to_vec());
+    }
+    let lower = instructions.as_deref().unwrap_or(b"").to_ascii_lowercase();
+    if !contains(&lower, b"reasoning strength:") {
+        let mut r = b"Reasoning strength: ".to_vec();
+        put!(r, effort, ".");
+        parts.push(r);
+    }
+    let mut recipients = Vec::new();
+    glimmer_recipients(&tools, &mut recipients)?;
+    parts.push(trim(&recipients).to_vec());
+    let mut out = Vec::new();
+    put!(out, "<|start|>system<|message|>", parts.join(&b"\n\n"[..]), "<|eot|>");
+    for (i, m) in rest.iter().enumerate() {
+        let same_next = rest.get(i + 1).is_some_and(|n| n.role == m.role);
+        let end_token: &str = if same_next { "<|eom|>" } else { "<|eot|>" };
+        match m.role {
+            b"system" | b"developer" => {
+                put!(out, "<|start|>", m.role, "<|message|>");
+                glimmer_esc(m.content, &mut out);
+                put!(out, "<|eot|>");
+            }
+            b"user" => {
+                put!(out, "<|start|>user<|message|>");
+                glimmer_esc(m.content, &mut out);
+                put!(out, "<|eot|>");
+            }
+            b"tool" => {
+                // the name of the call it answers (the last with that id, in any message)
+                let mut name: &[u8] = m.tool_call_id;
+                for prev in messages {
+                    for c in &prev.tool_calls {
+                        if !m.tool_call_id.is_empty() && c.id == m.tool_call_id {
+                            name = c.name;
+                        }
+                    }
+                }
+                if name.is_empty() {
+                    return fail("chat: a tool message has no name and no matching tool_call_id");
+                }
+                put!(out, "<|start|>tool ");
+                glimmer_esc_header(name, &mut out);
+                put!(out, "<|message|><tool_output name=\"");
+                glimmer_esc_attr(name, &mut out);
+                put!(out, "\">\n");
+                glimmer_esc(m.content, &mut out);
+                put!(out, "\n</tool_output><|eot|>");
+            }
+            b"assistant" => {
+                if !m.reasoning.is_empty() {
+                    put!(out, "<|start|>assistant to=self<|message|>");
+                    glimmer_esc(m.reasoning, &mut out);
+                    put!(out, "<|eom|>");
+                }
+                let mut body = Vec::new();
+                glimmer_esc(m.content, &mut body);
+                if !m.tool_calls.is_empty() {
+                    if !body.is_empty() {
+                        put!(out, "<|start|>assistant to=commentary<|message|>", body, "<|eom|>");
+                    }
+                    for (k, c) in m.tool_calls.iter().enumerate() {
+                        put!(out, "<|start|>assistant to=");
+                        glimmer_esc_header(c.name, &mut out);
+                        put!(out, "<|message|>");
+                        glimmer_atem(c, &mut out)?;
+                        put!(
+                            out,
+                            if k + 1 == m.tool_calls.len() {
+                                end_token
+                            } else {
+                                "<|eom|>"
+                            }
+                        );
+                    }
+                } else if !body.is_empty() || m.reasoning.is_empty() {
+                    put!(out, "<|start|>assistant to=user<|message|>", body, "<|eot|>");
+                }
+            }
+            other => {
+                let mut e = b"chat: Unknown message role: ".to_vec();
+                put!(e, other);
+                return Err(e);
+            }
+        }
+    }
+    if o.generation_prompt {
+        put!(out, "<|start|>assistant");
+    }
+    Ok(out)
+}
+
 /// The conversation in the format, without the BOS token (the tokenizer adds that).
 pub fn render(format: Format, messages: &[Message], options: &Options) -> Result<Vec<u8>> {
     if !options.tools.is_empty() && !format.has_tools() {
@@ -1546,6 +1896,7 @@ pub fn render(format: Format, messages: &[Message], options: &Options) -> Result
         Format::Qwen35 => render_qwen35(messages, options),
         Format::Qwen4 => render_qwen4(messages, options),
         Format::Inkling => render_inkling(messages, options),
+        Format::Glimmer => render_glimmer(messages, options),
     }
 }
 
@@ -1577,6 +1928,9 @@ pub fn format_of(file: &ChatFile) -> Result<Format> {
     let has = |s: &str| contains(tmpl, s.as_bytes());
     if has("<|message_user|>") && has("<|content_image|>") {
         return Ok(Format::Inkling); // llama.cpp's is_inkling_template
+    }
+    if has("<|start|>assistant to=") && has("<atem:function_calls>") {
+        return Ok(Format::Glimmer);
     }
     if has("<|im_start|>") {
         if has("Reasoning Mode:") {
@@ -1625,12 +1979,13 @@ pub fn format_of(file: &ChatFile) -> Result<Format> {
         b"qwen35" => Format::Qwen35,
         b"qwen4exp" => Format::Qwen4,
         b"inkling2_loop" => Format::Inkling,
+        b"muse-glimmer" => Format::Glimmer,
         other => {
             let mut e = b"model: unsupported architecture '".to_vec();
             put!(
                 e,
                 if architecture.is_some() { other } else { b"(none)" },
-                "'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, qwen35, qwen4exp and inkling2_loop \
+                "'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, qwen35, qwen4exp, inkling2_loop and muse-glimmer \
                  are supported"
             );
             return Err(e);
@@ -2002,7 +2357,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(format_of(&file("", None)).unwrap_err()).unwrap(),
             "model: unsupported architecture '(none)'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, \
-             qwen35, qwen4exp and inkling2_loop are supported"
+             qwen35, qwen4exp, inkling2_loop and muse-glimmer are supported"
         );
         let smollm2 = file("<|im_start|>system\nYou are SmolLM.<|im_end|>", Some("llama"));
         assert!(!template_has_tools(&smollm2).unwrap());
@@ -2019,6 +2374,71 @@ mod tests {
     /// Inkling: the effort turn before the first non-system message (0.9 by
     /// default, a name from the template's table, or a number), each message a
     /// block, reasoning kept, no generation prompt.
+    #[test]
+    fn glimmer_messages_recipients_and_calls() {
+        let calls = [ToolCall {
+            name: b"read_file",
+            arguments: br#"{"file_path": "a.py", "n": 3, "o": {"x": true}}"#,
+            id: b"c0",
+        }];
+        let messages = [
+            Message::new("system", "Be <|brief|>."),
+            Message::new("user", "Fix it"),
+            Message {
+                role: b"assistant",
+                reasoning: b"Look first.",
+                tool_calls: calls.to_vec(),
+                ..Default::default()
+            },
+            Message {
+                role: b"tool",
+                content: b"1\tx = 1",
+                tool_call_id: b"c0",
+                ..Default::default()
+            },
+        ];
+        let tool = br#"{"type": "function", "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}}}}}"#;
+        let o = Options {
+            tools: vec![tool],
+            reasoning_effort: b"high".to_vec(),
+            ..Options::default()
+        };
+        let text = render_str(Format::Glimmer, &messages, &o);
+        assert!(text.starts_with("<|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: "), "{text}");
+        assert!(text.contains(".\n\nBe < |brief|>.\n\nIn this environment"), "{text}");
+        assert!(text.contains(r#"{"name": "read_file", "description": "Read", "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}}, "additionalProperties": false}}"#), "{text}");
+        assert!(
+            text.contains("Reasoning strength: 256.\n\nUse the appropriate recipient"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"# Valid recipients: "self", "commentary", "[func_name] (e.g., read_file)", "user".<|eot|>"#
+            ),
+            "{text}"
+        );
+        assert!(text.ends_with(concat!(
+            "<|start|>user<|message|>Fix it<|eot|>",
+            "<|start|>assistant to=self<|message|>Look first.<|eom|>",
+            "<|start|>assistant to=read_file<|message|><atem:function_calls>\n<atem:invoke name=\"read_file\">\n",
+            "<atem:parameter name=\"file_path\">a.py</atem:parameter>\n<atem:parameter name=\"n\">3</atem:parameter>\n",
+            "<atem:parameter name=\"o\">{\"x\": true}</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>",
+            "<|start|>tool read_file<|message|><tool_output name=\"read_file\">\n1\tx = 1\n</tool_output><|eot|>",
+            "<|start|>assistant"
+        )), "{text}");
+        assert!(
+            render(
+                Format::Glimmer,
+                &[Message::new("user", "x")],
+                &Options {
+                    reasoning_effort: b"huge".to_vec(),
+                    ..Options::default()
+                }
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn inkling_blocks_and_effort() {
         let messages = [

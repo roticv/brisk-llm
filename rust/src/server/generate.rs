@@ -373,9 +373,27 @@ pub fn open_reasoning(prompt: &[u8]) -> Option<&'static [u8]> {
         Some(b"</think>")
     } else if prompt.ends_with(b"<|channel>thought\n") {
         Some(b"<channel|>")
+    } else if prompt.ends_with(GLIMMER_HEADER) {
+        Some(GLIMMER_HEADER)
     } else {
         None
     }
+}
+
+/// Muse Glimmer's generation prompt: the model writes its message's header
+/// (" to=<recipient>") and then <|message|>. As `open_reasoning`'s answer it tells
+/// the `Splitter` the answer starts in a header.
+pub const GLIMMER_HEADER: &[u8] = b"<|start|>assistant";
+
+/// Where a Muse Glimmer message goes, by its header's recipient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GlimmerBlock {
+    /// Not a Muse Glimmer answer.
+    None,
+    /// Inside a header, before <|message|>.
+    Header,
+    /// A message's text: the reasoning ("self"), the answer or an update, or a call.
+    Body,
 }
 
 /// What feeding a token to a `Splitter` asks of the generation loop.
@@ -418,6 +436,10 @@ pub struct Splitter<'r> {
     skip_newlines: bool,
     /// Gemma 4: "thought\n" after <|channel>.
     skip_channel_name: bool,
+    /// Muse Glimmer: in a header or a message (`GlimmerBlock::None`: another model).
+    glimmer: GlimmerBlock,
+    /// Muse Glimmer: a call's message ended (<|eom|>): the turn is over at the next token.
+    glimmer_called: bool,
 }
 
 impl<'r> Splitter<'r> {
@@ -438,19 +460,26 @@ impl<'r> Splitter<'r> {
             longest_stop: stop.iter().map(Vec::len).max().unwrap_or(0),
             pending: Vec::new(),
             stopped_by_string: false,
-            reasoning: separate_reasoning && open.is_some(),
-            reasoning_end: open.unwrap_or(b"</think>"),
+            reasoning: separate_reasoning && open.is_some() && open != Some(GLIMMER_HEADER),
+            reasoning_end: open.filter(|&o| o != GLIMMER_HEADER).unwrap_or(b"</think>"),
             call: false,
             header: false,
             header_text: Vec::new(),
             skip_newlines: false,
             skip_channel_name: false,
+            glimmer: if open == Some(GLIMMER_HEADER) {
+                GlimmerBlock::Header
+            } else {
+                GlimmerBlock::None
+            },
+            glimmer_called: false,
         }
     }
 
     /// Gemma 4 asks for the result after a call: its turn is over.
+    /// Muse Glimmer's turn is over once a call's message has ended.
     pub fn ends_turn(&self, g: &Generated, piece: &[u8]) -> bool {
-        !g.calls.is_empty() && !self.call && piece == b"<|tool_response>"
+        (!g.calls.is_empty() && !self.call && piece == b"<|tool_response>") || self.glimmer_called
     }
 
     pub fn stopped_by_string(&self) -> bool {
@@ -494,6 +523,9 @@ impl<'r> Splitter<'r> {
         control: bool,
         emit: &mut dyn FnMut(&[u8], bool) -> bool,
     ) -> Fed {
+        if self.glimmer != GlimmerBlock::None {
+            return self.feed_glimmer(g, piece, control, emit);
+        }
         // Qwen3/DeepSeek: <think>...</think>. Gemma 4: <|channel>thought\n...<channel|> (the name after
         // the opening token is dropped up to its newline).
         // Inkling: <|content_thinking|>...<|end_message|> (its other block headers are control tokens).
@@ -593,6 +625,96 @@ impl<'r> Splitter<'r> {
         Fed::Go
     }
 
+    /// Muse Glimmer: `<|start|>assistant to=<recipient><|message|>...` messages
+    /// ended by <|eom|> or <|eot|>; "self" is the reasoning, "user" (or no
+    /// recipient) and "commentary" the answer, any other recipient a call (its
+    /// <atem:function_calls> markup, parsed by `tool_calls_of`).
+    fn feed_glimmer(
+        &mut self,
+        g: &mut Generated,
+        piece: &[u8],
+        control: bool,
+        emit: &mut dyn FnMut(&[u8], bool) -> bool,
+    ) -> Fed {
+        let flush_pending = |s: &mut Self, g: &mut Generated, emit: &mut dyn FnMut(&[u8], bool) -> bool| {
+            if s.pending.is_empty() {
+                return true;
+            }
+            let pending = std::mem::take(&mut s.pending);
+            s.flush(g, &pending, emit)
+        };
+        if control && piece == b"<|start|>" {
+            if !flush_pending(self, g, emit) {
+                return Fed::Abort;
+            }
+            self.reasoning = false;
+            self.call = false;
+            self.glimmer = GlimmerBlock::Header;
+            self.header_text.clear();
+            return Fed::Go;
+        }
+        if self.glimmer == GlimmerBlock::Header {
+            if !(control && piece == b"<|message|>") {
+                self.header_text.extend_from_slice(piece);
+                return Fed::Go;
+            }
+            // "assistant to=<recipient>", or " to=<recipient>" after the generation prompt
+            let header = std::mem::take(&mut self.header_text);
+            let recipient = match find(&header, b"to=") {
+                Some(at) => trim(&header[at + 3..]).to_vec(),
+                None => Vec::new(),
+            };
+            self.glimmer = GlimmerBlock::Body;
+            match recipient.as_slice() {
+                b"self" => {
+                    self.reasoning = self.separate_reasoning;
+                    self.reasoning_end = b"<|eom|>";
+                }
+                b"" | b"user" | b"commentary" => {}
+                _ if self.tools => {
+                    self.call = true;
+                    g.calls.push(Vec::new());
+                }
+                _ => {}
+            }
+            return Fed::Go;
+        }
+        if control && (piece == b"<|eom|>" || piece == b"<|eot|>") {
+            if !flush_pending(self, g, emit) {
+                return Fed::Abort;
+            }
+            if self.call {
+                self.call = false;
+                self.glimmer_called = true;
+            }
+            self.reasoning = false;
+            return Fed::Go;
+        }
+        if !control || self.call {
+            self.pending.extend_from_slice(piece);
+        }
+        for s in self.stop {
+            if let Some(at) = find(&self.pending, s) {
+                self.pending.truncate(at);
+                self.stopped_by_string = true;
+            }
+        }
+        let mut ready = complete_utf8_prefix(&self.pending);
+        if !self.stopped_by_string && self.longest_stop > 1 {
+            ready = ready.min(self.pending.len().saturating_sub(self.longest_stop - 1));
+        }
+        if ready > 0 {
+            let piece: Vec<u8> = self.pending.drain(..ready).collect();
+            if !self.flush(g, &piece, emit) {
+                return Fed::Abort;
+            }
+        }
+        if self.stopped_by_string {
+            return Fed::Stop;
+        }
+        Fed::Go
+    }
+
     /// The end of the answer: what was held back is flushed (unless the answer
     /// was aborted), and the calls' text trimmed.
     pub fn finish(&mut self, g: &mut Generated, emit: &mut dyn FnMut(&[u8], bool) -> bool) {
@@ -642,6 +764,75 @@ fn add_call(calls: &mut Vec<Json>, r: &Request, id: &str, text: &[u8], args_key:
     Ok(true)
 }
 
+/// An attribute's text with the template's escapes undone (esc_attr).
+fn unescape_attr(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        let (text, len): (&[u8], usize) = if rest.starts_with(b"&amp;") {
+            (b"&", 5)
+        } else if rest.starts_with(b"&quot;") {
+            (b"\"", 6)
+        } else if rest.starts_with(b"&#39;") {
+            (b"'", 5)
+        } else if rest.starts_with(b"&lt;") {
+            (b"<", 4)
+        } else if rest.starts_with(b"&gt;") {
+            (b">", 4)
+        } else {
+            (&s[i..i + 1], 1)
+        };
+        out.extend_from_slice(text);
+        i += len;
+    }
+    out
+}
+
+/// Muse Glimmer's call markup as {"name": ..., "arguments": {...}}: strings as
+/// written, other JSON values (numbers, booleans, objects, arrays) typed, unless
+/// `raw` (the text asked for). None if it does not parse.
+fn atem_call(c: &[u8], raw: bool) -> Result<Option<Vec<u8>>, Fail> {
+    const INVOKE: &[u8] = b"<atem:invoke name=\"";
+    const PARAM: &[u8] = b"<atem:parameter name=\"";
+    const PARAM_END: &[u8] = b"</atem:parameter>";
+    let Some(at) = find(c, INVOKE) else {
+        return Ok(None);
+    };
+    let name_start = at + INVOKE.len();
+    let Some(name_end) = find_from(c, b"\">", name_start) else {
+        return Ok(None);
+    };
+    let Some(invoke_end) = find_from(c, b"</atem:invoke>", name_end) else {
+        return Ok(None);
+    };
+    let mut args = Vec::new();
+    let mut from = name_end + 2;
+    while let Some(p) = find_from(c, PARAM, from).filter(|&p| p < invoke_end) {
+        let key_start = p + PARAM.len();
+        let Some(key_end) = find_from(c, b"\">", key_start) else {
+            return Ok(None);
+        };
+        let Some(v_end) = find_from(c, PARAM_END, key_end) else {
+            return Ok(None);
+        };
+        let value = &c[key_end + 2..v_end];
+        let parsed = match json::parse(value) {
+            _ if raw => Json::Str(value.to_vec()),
+            None | Some(Json::Str(_)) => Json::Str(value.to_vec()),
+            Some(v) => v,
+        };
+        json::object_set(&mut args, unescape_attr(&c[key_start..key_end]), parsed);
+        from = v_end + PARAM_END.len();
+    }
+    let mut text = b"{\"name\": ".to_vec();
+    text.extend_from_slice(&dump(&Json::Str(unescape_attr(&c[name_start..name_end])))?);
+    text.extend_from_slice(b", \"arguments\": ");
+    text.extend_from_slice(&dump(&Json::Object(args))?);
+    text.push(b'}');
+    Ok(Some(text))
+}
+
 /// Appends a block that is no call back to the content.
 fn keep_in_text(g: &mut Generated, parts: &[&[u8]]) {
     if !g.text.is_empty() {
@@ -658,6 +849,16 @@ fn keep_in_text(g: &mut Generated, parts: &[&[u8]]) {
 pub fn tool_calls_of(g: &mut Generated, r: &Request, id: &str) -> Result<Vec<Json>, Fail> {
     let mut calls = Vec::new();
     for c in std::mem::take(&mut g.calls) {
+        if c.starts_with(b"<atem:function_calls>") {
+            // Muse Glimmer: <atem:invoke name="f"><atem:parameter name="k">v</atem:parameter>...
+            if let Some(text) = atem_call(&c, r.raw_parameters)? {
+                if add_call(&mut calls, r, id, &text, "arguments")? {
+                    continue;
+                }
+            }
+            keep_in_text(g, &[&c]);
+            continue;
+        }
         if c.starts_with(b"<function=") {
             // Qwen3.5: <function=name>\n<parameter=k>\nv\n</parameter>...</function>
             let name_end = find(&c, b">");
@@ -846,6 +1047,79 @@ mod tests {
 
     fn dumped(calls: &[Json]) -> String {
         String::from_utf8(dump(&Json::Array(calls.to_vec())).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn muse_glimmer_messages_split_and_a_call_ends_the_turn() {
+        let stop = Vec::new();
+        let mut s = Splitter::new(
+            true,
+            open_reasoning(b"<|start|>system<|message|>x<|eot|><|start|>assistant"),
+            true,
+            false,
+            &stop,
+        );
+        let mut g = generated("", &[]);
+        let mut shown = Vec::new();
+        let mut emit = |p: &[u8], _: bool| {
+            shown.extend_from_slice(p);
+            true
+        };
+        // (piece, control) as the model writes them: reasoning, an update, then a call
+        let tokens: &[(&str, bool)] = &[
+            (" to", false),
+            ("=self", false),
+            ("<|message|>", true),
+            ("Read it", false),
+            (" first.", false),
+            ("<|eom|>", true),
+            ("<|start|>", true),
+            ("assistant to=commentary", false),
+            ("<|message|>", true),
+            ("Looking.", false),
+            ("<|eom|>", true),
+            ("<|start|>", true),
+            ("assistant to=read_file", false),
+            ("<|message|>", true),
+            ("<atem:function_calls>\n<atem:invoke name=\"read_file\">\n", false),
+            ("<atem:parameter name=\"file_path\">a <b>.py</atem:parameter>\n", false),
+            ("<atem:parameter name=\"start_line\">3</atem:parameter>\n", false),
+            ("</atem:invoke>\n</atem:function_calls>", false),
+        ];
+        for &(piece, control) in tokens {
+            assert!(!s.ends_turn(&g, piece.as_bytes()));
+            assert_eq!(s.feed(&mut g, piece.as_bytes(), control, &mut emit), Fed::Go);
+        }
+        assert!(s.in_call());
+        assert!(!s.ends_turn(&g, b"<|eom|>"));
+        s.feed(&mut g, b"<|eom|>", true, &mut emit);
+        assert!(!s.in_call());
+        assert!(s.ends_turn(&g, b"<|start|>")); // the call's message ended the turn
+        s.finish(&mut g, &mut emit);
+        assert_eq!(g.reasoning, b"Read it first.");
+        assert_eq!(g.text, b"Looking.");
+        let r = Request {
+            tools: true,
+            tool_names: vec![b"read_file".to_vec()],
+            ..Default::default()
+        };
+        let calls = tool_calls_of(&mut g, &r, "c").unwrap();
+        assert_eq!(
+            dumped(&calls),
+            r#"[{"id":"c-0","type":"function","function":{"name":"read_file","arguments":"{\"file_path\":\"a <b>.py\",\"start_line\":3}"}}]"#
+        );
+        // an answer to the user ends with the turn's end token (the loop's), no call
+        let mut s = Splitter::new(true, Some(GLIMMER_HEADER), true, false, &stop);
+        let mut g = generated("", &[]);
+        for &(piece, control) in &[(" to=user", false), ("<|message|>", true), ("Done.", false)] {
+            s.feed(&mut g, piece.as_bytes(), control, &mut |_: &[u8], _: bool| true);
+        }
+        s.finish(&mut g, &mut |_: &[u8], _: bool| true);
+        assert_eq!((g.text.as_slice(), g.calls.len()), (&b"Done."[..], 0));
+        // a call that does not parse stays in the text
+        let mut g = generated("", &["<atem:function_calls>\n<atem:invoke name=\"read_file"]);
+        assert!(tool_calls_of(&mut g, &r, "c").unwrap().is_empty());
+        assert!(g.text.starts_with(b"<atem:function_calls>"));
     }
 
     #[test]
