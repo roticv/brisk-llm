@@ -334,6 +334,8 @@ struct Kernels {
     embed_q80: Retained<Pipeline>,
     rms_norm: Retained<Pipeline>,
     matmul_kq: Retained<Pipeline>,
+    /// matmul_k for one token and Q4_K matrices only.
+    matmul_kq_q4k1: Retained<Pipeline>,
     matmul_q8: Retained<Pipeline>,
     matmul_short: Retained<Pipeline>,
     ple_combine: Retained<Pipeline>,
@@ -2225,7 +2227,11 @@ impl Session {
             return;
         }
         let ternary = gate_w.format == WeightFormat::TQ2_0;
-        p.pipeline(self.gemv_for(gate_w.format));
+        p.pipeline(if n == 1 && gate_w.format == WeightFormat::Q4_K {
+            &self.k.matmul_kq_q4k1
+        } else {
+            self.gemv_for(gate_w.format)
+        });
         p.set(gate_w, 0);
         p.set(up_w, 1);
         p.set(up_w, 2);
@@ -2405,7 +2411,11 @@ impl Session {
             self.encode_q8(p, targets, cols, input, mode, aux, aux_offset);
             return;
         }
-        p.pipeline(self.gemv_for(format));
+        p.pipeline(if n == 1 && targets.iter().all(|t| t.w.format == WeightFormat::Q4_K) {
+            &self.k.matmul_kq_q4k1
+        } else {
+            self.gemv_for(format)
+        });
         let mut gp = GemvParams {
             rows: [0; 3],
             cols: cols as u32,
@@ -4677,7 +4687,8 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
     let embed_q4k = special("embed_k", 3, 2)?;
     let embed_q5k = special("embed_k", 3, 7)?;
     let embed_q6k = special("embed_k", 3, 3)?;
-    let matmul_kq = pipeline("matmul_k")?;
+    let matmul_kq = crate::kquant_gemv_pipeline(device, &library, false)?;
+    let matmul_kq_q4k1 = crate::kquant_gemv_pipeline(device, &library, true)?;
     let matmul_q8 = pipeline("matmul_q8")?;
     let matmul_short = pipeline("matmul_short")?;
     let matmul_mm_q41 = tile(4)?;
@@ -4776,6 +4787,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
         embed_q80,
         rms_norm,
         matmul_kq,
+        matmul_kq_q4k1,
         matmul_q8,
         matmul_short,
         ple_combine,

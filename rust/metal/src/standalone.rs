@@ -83,6 +83,8 @@ struct StandaloneMatmul {
     gemv: Retained<Pipeline>,
     mm: Retained<Pipeline>,
     short_rows: Option<Retained<Pipeline>>,
+    /// matmul_k for one token of Q4_K, when Q4_K is selected.
+    gemv_q4k1: Option<Retained<Pipeline>>,
     /// The K-quant format id, when selected.
     format: u32,
     /// Gate and up are the same matrix: out = gelu(w x) * (w x).
@@ -107,6 +109,7 @@ impl StandaloneMatmul {
             gemv,
             mm,
             short_rows: None,
+            gemv_q4k1: None,
             format: 0,
             paired: false,
         })
@@ -135,7 +138,10 @@ impl StandaloneMatmul {
         if id == 0 {
             return Err(fail("the standalone matmul takes Q4_0, Q4_1, Q5_0, Q8_0, Q4_K or Q6_K"));
         }
-        self.gemv = Self::pipeline(&self.device, &self.library, "matmul_k", "K-quant gemv pipeline")?;
+        self.gemv = crate::kquant_gemv_pipeline(&self.device, &self.library, false)?;
+        if f == WeightFormat::Q4_K {
+            self.gemv_q4k1 = Some(crate::kquant_gemv_pipeline(&self.device, &self.library, true)?);
+        }
         self.format = id;
         self.mm = tile_pipeline(&self.device, &self.library, id, false)?;
         self.short_rows = Some(Self::pipeline(
@@ -213,7 +219,11 @@ impl StandaloneMatmul {
                 size(128),
             );
         } else {
-            enc.setComputePipelineState(&self.gemv);
+            // one token of Q4_K: the form the session takes for it
+            match (&self.gemv_q4k1, n) {
+                (Some(one), 1) => enc.setComputePipelineState(one),
+                _ => enc.setComputePipelineState(&self.gemv),
+            }
             for i in 0..3 {
                 set(enc, w, i);
                 set(enc, out, 4 + i);

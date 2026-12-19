@@ -1397,6 +1397,13 @@ kernel void embed_k(device const uchar* table [[buffer(0)]], device const int* t
 // simdgroups per threadgroup over consecutive row pairs, the lanes taking
 // 32-value sub-blocks in turn.
 
+// matmul_k compiled for one token and Q4_K matrices only (function constant 8
+// set): the token loops and the other formats' path drop out, freeing
+// registers (Glimmer's gate/up on the M4: 101 GB/s against 95).
+constant bool kQ4kOneSet [[function_constant(8)]];
+constant bool kQ4kOne = is_function_constant_defined(kQ4kOneSet) && kQ4kOneSet;
+constant uint kTokens = kQ4kOne ? 1u : 8u;
+
 kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w1 [[buffer(1)]],
                      device const uchar* w2 [[buffer(2)]], device const float* x [[buffer(3)]],
                      device float* out0 [[buffer(4)]], device float* out1 [[buffer(5)]],
@@ -1409,7 +1416,7 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
     const uint pairs1 = paired ? 0 : (p.rows[1] + 1) / 2, pairs2 = paired ? 0 : (p.rows[2] + 1) / 2;
     // An item is a row pair and a block of tb tokens (tb up to 8, dividing n): the
     // pair's weights are read once for all of the block's tokens.
-    const uint tb = max(p.token_block, 1u), blocks_t = p.n / tb;
+    const uint tb = kQ4kOne ? 1u : max(p.token_block, 1u), blocks_t = p.n / tb;
     const bool split = p.split != 0;
     const uint item = split ? tg : tg * 4 + sg;
     const uint part_k = split ? sg : 0, parts_k = split ? 4 : 1;  // this simdgroup's share of the columns
@@ -1452,11 +1459,11 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
 
     // Per token of the block (loops run to 8 and mask, so they unroll and the sums stay in registers).
     float acc0[8], acc1[8];
-    for (uint j = 0; j < 8; ++j) {
+    for (uint j = 0; j < kTokens; ++j) {
         acc0[j] = 0.0f;
         acc1[j] = 0.0f;
     }
-    if (format == 2) {
+    if (kQ4kOne || format == 2) {
         // Q4_K after llama.cpp's mul_mv_q4_K: four blocks in flight per simdgroup,
         // eight lanes per block. Lane (iq, ir) of a block takes 8-value slices at
         // elements 64 iq + 8 ir (+32, +128, +160): the low and high nibbles of
@@ -1488,7 +1495,7 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
                 d[r] = float(*(device const half*)blk);
                 dmin[r] = float(*(device const half*)(blk + 2));
             }
-            for (uint j = 0; j < 8; ++j) {
+            for (uint j = 0; j < kTokens; ++j) {
                 if (j >= tb) {
                     continue;
                 }
@@ -1535,13 +1542,13 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
     // lanes (short rows), `parts` lanes per sub-block taking 8 / parts of its
     // float4s each; the dequantised sub-blocks serve every token of the block.
     const uint parts = subs >= 32 ? 1u : subs >= 16 ? 2u : subs >= 8 ? 4u : 8u, per = 8 / parts;
-    for (uint sub = lane / parts + (32 / parts) * part_k; sub < (format == 2 ? 0u : subs);
+    for (uint sub = lane / parts + (32 / parts) * part_k; sub < (kQ4kOne || format == 2 ? 0u : subs);
          sub += (32 / parts) * parts_k) {
         float4 va[8], vb[8];
         subblock_dequant(format, wrow0, sub, va);
         subblock_dequant(format, wrow1, sub, vb);
         const uint part = lane % parts;
-        for (uint j = 0; j < 8; ++j) {
+        for (uint j = 0; j < kTokens; ++j) {
             if (j >= tb) {
                 continue;
             }
@@ -1558,7 +1565,7 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
     }
     threadgroup float partial[4][2][8];  // split: each simdgroup's sums
     if (split) {
-        for (uint j = 0; j < 8; ++j) {
+        for (uint j = 0; j < kTokens; ++j) {
             const float a0 = simd_sum(acc0[j]), a1 = simd_sum(acc1[j]);
             if (lane == 0) {
                 partial[sg][0][j] = a0;
@@ -1569,12 +1576,12 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
         if (sg != 0) {
             return;
         }
-        for (uint j = 0; j < 8; ++j) {
+        for (uint j = 0; j < kTokens; ++j) {
             acc0[j] = partial[0][0][j] + partial[1][0][j] + partial[2][0][j] + partial[3][0][j];
             acc1[j] = partial[0][1][j] + partial[1][1][j] + partial[2][1][j] + partial[3][1][j];
         }
     }
-    for (uint j = 0; j < 8; ++j) {
+    for (uint j = 0; j < kTokens; ++j) {
         if (j >= tb) {
             continue;
         }

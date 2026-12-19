@@ -96,6 +96,21 @@ fn kquant_format_id(f: WeightFormat) -> u32 {
     }
 }
 
+/// matmul_k, or with `one_q4k` its form for one token and Q4_K matrices only
+/// (function constant 8; built through the specialisation API either way).
+fn kquant_gemv_pipeline(device: &Device, library: &Library, one_q4k: bool) -> Result<Retained<Pipeline>, Error> {
+    let constants = MTLFunctionConstantValues::new();
+    if one_q4k {
+        set_constant(&constants, &true, MTLDataType::Bool, 8);
+    }
+    let function = library
+        .newFunctionWithName_constantValues_error(&NSString::from_str("matmul_k"), &constants)
+        .map_err(|e| fail(format!("specialisation of matmul_k: {}", describe(&e))))?;
+    device
+        .newComputePipelineStateWithFunction_error(&function)
+        .map_err(|e| fail(format!("pipeline for matmul_k: {}", describe(&e))))
+}
+
 /// Sets function constant `index` to `value` (of Metal type `ty`).
 fn set_constant<T>(constants: &MTLFunctionConstantValues, value: &T, ty: MTLDataType, index: usize) {
     // SAFETY: `value` points to a live value of the type `ty` names; Metal copies it.
