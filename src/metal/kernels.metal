@@ -1191,71 +1191,60 @@ struct Mm8Params {
     uint write_half;
 };
 
-constant uint kMm8Subs = 2;  // 32-column sub-blocks per step (between barriers)
-
+// Without threadgroup-wide barriers: each simdgroup dequantises its own 16 rows
+// into its own slice of threadgroup memory, loads the tokens' activations
+// itself, and synchronises with itself only (8% faster than a shared tile with
+// barriers; 32 rows a simdgroup was slower).
 kernel void matmul_mm8(device const uchar* w [[buffer(0)]], device const half* x [[buffer(1)]],
                        device float* out [[buffer(2)]], constant Mm8Params& p [[buffer(3)]],
                        device const float* aux [[buffer(4)]], device half* out_half [[buffer(5)]],
-                       uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                       uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half4 shared4[kMm8Subs * (64 * 32 + 8 * 32) / 4];
-    // per sub-block s: weights at sa + s * 2048 (block (kb, rb) at 64 * (kb * 8 + rb), [k % 8][row % 8]),
-    // activations at sb + s * 256 (block kb at 64 * kb, [t % 8][k % 8])
-    threadgroup half* sa = (threadgroup half*)shared4;
-    threadgroup half* sb = sa + kMm8Subs * 64 * 32;
-    const uint row0 = tg * 64;
+    threadgroup half4 shared4[4 * (16 * 32 + 8 * 32) / 4];
+    // this simdgroup's slice: weights (block (kb, rb) at 64 * (kb * 2 + rb), [row % 8][k % 8]),
+    // then activations (block kb at 64 * kb, [t % 8][k % 8])
+    threadgroup half* sa = (threadgroup half*)shared4 + sg * (16 * 32 + 8 * 32);
+    threadgroup half* sb = sa + 16 * 32;
+    const uint row0 = tg * 64 + sg * 16;
     const uint blocks = p.cols / 32;
-    const uint r = tid / 2, high = tid % 2;
+    const uint r = lane / 2, high = lane % 2;
     device const uchar* wrow = w + (ulong)min(row0 + r, p.rows - 1) * subblock_row_bytes(p.format, p.cols);
-    const uint t = tid / 8, k0 = (tid % 8) * 4;
-    const bool loads_x = tid < 64;
-    const bool valid = loads_x && t < p.n;
+    threadgroup half4* wdst = (threadgroup half4*)(sa + 64 * ((high * 2) * 2 + r / 8) + 8 * (r % 8));
+    const uint t = lane / 4, k0 = (lane % 4) * 8;
+    const bool valid = t < p.n;
     device const half4* xsrc = (device const half4*)(x + (ulong)(valid ? t : 0) * p.cols + k0);
+    threadgroup half4* xdst = (threadgroup half4*)(sb + 64 * (k0 / 8) + 8 * t);
 
     simdgroup_float8x8 acc[2] = {simdgroup_float8x8(0.0f), simdgroup_float8x8(0.0f)};
-    const uint sr = sg * 16;
-    for (uint b0 = 0; b0 < blocks; b0 += kMm8Subs) {
-        for (uint s = 0; s < kMm8Subs; ++s) {
-            const uint b = b0 + s;
-            if (b >= blocks) {
-                break;
-            }
-            half4 kv[4];
-            subblock_half16(p.format, wrow, b, high, kv);
-            // row-major blocks ([row % 8][k % 8], loaded transposed): this row's 8 values of a
-            // block are contiguous, two half4 stores per block
-            threadgroup half4* wdst = (threadgroup half4*)(sa + s * 2048 + 64 * ((high * 2) * 8 + r / 8) + 8 * (r % 8));
-            wdst[0] = kv[0];
-            wdst[1] = kv[1];
-            wdst[16 * 8] = kv[2];  // the next k block: 64 * 8 halves on
-            wdst[16 * 8 + 1] = kv[3];
-            if (loads_x) {
-                *(threadgroup half4*)(sb + s * 256 + 64 * (k0 / 8) + 8 * t + k0 % 8) =
-                        valid ? xsrc[b * 8] : half4(0.0h);
-            }
+    for (uint b = 0; b < blocks; ++b) {
+        half4 kv[4];
+        subblock_half16(p.format, wrow, b, high, kv);
+        const half4 x0 = valid ? xsrc[b * 8] : half4(0.0h), x1 = valid ? xsrc[b * 8 + 1] : half4(0.0h);
+        simdgroup_barrier(mem_flags::mem_threadgroup);  // the previous step's loads are done
+        wdst[0] = kv[0];
+        wdst[1] = kv[1];
+        wdst[32] = kv[2];  // the next k block: 64 * 2 halves on
+        wdst[33] = kv[3];
+        xdst[0] = x0;
+        xdst[1] = x1;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kb = 0; kb < 4; ++kb) {
+            simdgroup_half8x8 mb, ma0, ma1;
+            simdgroup_load(mb, sb + 64 * kb, 8);
+            simdgroup_load(ma0, sa + 64 * (kb * 2), 8, ulong2(0, 0), true);
+            simdgroup_load(ma1, sa + 64 * (kb * 2 + 1), 8, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc[0], mb, ma0, acc[0]);
+            simdgroup_multiply_accumulate(acc[1], mb, ma1, acc[1]);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint s = 0; s < kMm8Subs; ++s) {
-            if (b0 + s >= blocks) {
-                break;
-            }
-            for (uint kb = 0; kb < 4; ++kb) {
-                simdgroup_half8x8 mb, ma0, ma1;
-                simdgroup_load(mb, sb + s * 256 + 64 * kb, 8);
-                simdgroup_load(ma0, sa + s * 2048 + 64 * (kb * 8 + sr / 8), 8, ulong2(0, 0), true);
-                simdgroup_load(ma1, sa + s * 2048 + 64 * (kb * 8 + sr / 8 + 1), 8, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(acc[0], mb, ma0, acc[0]);
-                simdgroup_multiply_accumulate(acc[1], mb, ma1, acc[1]);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup float* tile = (threadgroup float*)shared4;
-    simdgroup_store(acc[0], tile + sr, 64);
-    simdgroup_store(acc[1], tile + sr + 8, 64);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = tid; i < 8 * 64; i += 128) {
-        const uint tt = i / 64, rr = i % 64;
+    // [token][row] (8 x 16 floats) in this simdgroup's slice, then its outputs
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* tile = (threadgroup float*)sa;
+    simdgroup_store(acc[0], tile, 16);
+    simdgroup_store(acc[1], tile + 8, 16);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lane; i < 8 * 16; i += 32) {
+        const uint tt = i / 16, rr = i % 16;
         if (tt < p.n && row0 + rr < p.rows) {
             const ulong at = (ulong)tt * p.rows + row0 + rr;
             const float v = epilogue(p.mode, tile[i], p.mode == kStore ? 0.0f : aux[at]);
