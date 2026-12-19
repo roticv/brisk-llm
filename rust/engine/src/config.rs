@@ -321,6 +321,18 @@ impl ModelConfig {
         self.sliding_window != 0 && layer % 6 != 5
     }
 
+    /// The rows per kv head of a sliding layer's K/V cache on the GPU when it
+    /// keeps a ring of the window and a batch of `batch` tokens rather than the
+    /// context (Muse Glimmer; position p at row p % rows): 0 when the layer keeps
+    /// every position (a global layer, another model, a context within the ring).
+    pub fn kv_ring_rows(&self, layer: usize, context: usize, batch: usize) -> usize {
+        if self.architecture != Architecture::Glimmer || self.sliding_window == 0 || !self.layer_slides(layer) {
+            return 0;
+        }
+        let rows = (self.sliding_window as usize + batch).next_multiple_of(8);
+        if rows >= context { 0 } else { rows }
+    }
+
     pub fn kv_head_count_of(&self, layer: usize) -> u32 {
         if self.kv_head_counts.is_empty() {
             self.kv_head_count
@@ -412,5 +424,28 @@ impl ModelConfig {
     /// convolution or a Qwen3.5/4 DeltaNet layer).
     pub fn layer_is_attention(&self, layer: usize) -> bool {
         self.kv_head_count_of(layer) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glimmer_sliding_layers_keep_a_ring() {
+        let mut c = ModelConfig::new(Architecture::Glimmer, "muse-glimmer".to_string());
+        c.sliding_window = 2048;
+        c.sliding_pattern = vec![1, 1, 1, 0];
+        // the window and a batch, on the sliding layers only
+        assert_eq!(c.kv_ring_rows(0, 32768, 512), 2560);
+        assert_eq!(c.kv_ring_rows(3, 32768, 512), 0);
+        // rounded to whole blocks of 8 positions
+        assert_eq!(c.kv_ring_rows(1, 32768, 509), 2560);
+        // a context the ring would not shrink
+        assert_eq!(c.kv_ring_rows(0, 2560, 512), 0);
+        // other models keep the context
+        let mut g = c.clone();
+        g.architecture = Architecture::Gemma3;
+        assert_eq!(g.kv_ring_rows(0, 32768, 512), 0);
     }
 }

@@ -14,6 +14,7 @@ use brisk_engine::config::{Architecture, KvType, ModelConfig};
 use brisk_engine::engine::{AudioInput, Engine, HiddenSink, ImageInput, MAX_SCORED_TOKENS};
 use brisk_engine::model::{Floats, HcMixer, Matrix, Model};
 use brisk_engine::mrope::Positions;
+use brisk_engine::session::ink_window_held;
 use brisk_engine::{Result, Token};
 use brisk_kernels::half::float_to_half;
 use brisk_kernels::{BlockQ4_0, BlockQ8_0, WeightFormat, quant};
@@ -236,6 +237,9 @@ struct Layer {
     out_scale: f32,
     /// Byte offset of this layer's (or its shared source's) K/V cache.
     cache_offset: usize,
+    /// Rows per kv head of that cache: the context, or a sliding layer's ring
+    /// (`ModelConfig::kv_ring_rows`; position p at row p % rows).
+    cache_rows: usize,
     own_kv: bool,
 }
 
@@ -313,6 +317,7 @@ impl Default for Layer {
             index_pooled: None,
             out_scale: 1.0,
             cache_offset: 0,
+            cache_rows: 0,
             own_kv: true,
         }
     }
@@ -790,6 +795,11 @@ pub struct Session {
     /// Recurrent models: the states after the first `.0` tokens, each buffer's
     /// bytes in `recurrent_buffers` order; oldest first, none past the position.
     checkpoints: Vec<(usize, Vec<Vec<u8>>)>,
+    /// The sliding layers' ring rows (0: their caches keep the context) and the
+    /// positions written since the session last started over: the rings hold
+    /// the latest `ring` of them, which bounds how far back a rollback can go.
+    ring: usize,
+    ring_top: usize,
     /// Every matrix has rows and columns in multiples of 64, as the tiled kernel needs.
     tiles_fit: bool,
 
@@ -934,6 +944,8 @@ impl Session {
             snap_first: 0,
             snap_count: 0,
             checkpoints: Vec::new(),
+            ring: 0,
+            ring_top: 0,
             tiles_fit: false,
             windows: Vec::new(),
             cpu_table,
@@ -1933,20 +1945,37 @@ impl Session {
             // SAFETY: the buffer holds one word.
             unsafe { *contents::<u32>(&s.dense_tile_count) = 1 };
         }
-        // One K/V region per layer that has its own cache, sized by that layer's head size.
+        // One K/V region per layer that has its own cache, sized by that layer's head
+        // size and rows (the context, or a sliding layer's ring of the window and a batch).
         let mut cache = 0;
         let mut widest = 0; // the largest layer's cache in halves (--kv q8: the widened copy)
+        let is_drafter = c.architecture == Architecture::DFlash;
+        self.ring = 0;
+        self.ring_top = 0;
         for l in 0..self.layers.len() {
             if self.layers[l].own_kv {
+                let ring = if is_drafter {
+                    0
+                } else {
+                    c.kv_ring_rows(l, max_context, MAX_BATCH)
+                };
+                if ring != 0 {
+                    self.ring = ring;
+                }
+                let per_head = if ring != 0 { ring } else { max_context };
                 self.layers[l].cache_offset = cache;
-                let rows = c.kv_head_count_of(l) as usize * max_context;
+                self.layers[l].cache_rows = per_head;
+                let rows = c.kv_head_count_of(l) as usize * per_head;
                 cache += rows * self.kv.row_bytes(c.head_dim_of(l) as usize);
                 widest = widest.max(rows * c.head_dim_of(l) as usize * 2);
             }
         }
         for l in 0..self.layers.len() {
             if !self.layers[l].own_kv && !c.layer_is_conv(l) {
-                self.layers[l].cache_offset = self.layers[c.kv_layer_of(l)].cache_offset;
+                let source = &self.layers[c.kv_layer_of(l)];
+                let (offset, rows) = (source.cache_offset, source.cache_rows);
+                self.layers[l].cache_offset = offset;
+                self.layers[l].cache_rows = rows;
             }
         }
         s.k_cache = self.make(cache)?;
@@ -2786,6 +2815,7 @@ impl Session {
         let qdim = c.head_count as usize * head_dim;
         let kvdim = kv_head_count * head_dim;
         let cache_layer = g.cache_offset;
+        let cache_rows = g.cache_rows;
         let kind = if c.head_dim_of(l) == c.head_dim { 0 } else { 1 }; // attention pipelines by head size
         let (block_tokens_l, batched_head_blocks, batched_heads) = Self::batched_shape(c, l);
         if c.attention_gate {
@@ -2885,7 +2915,7 @@ impl Session {
             head_count: c.head_count,
             kv_head_count: kv_head_count as u32,
             head_dim: head_dim as u32,
-            max_context: self.max_context as u32,
+            max_context: cache_rows as u32,
             eps: c.rms_epsilon,
             rope_base: if slides { c.rope_base_local } else { c.rope_base },
             rope_scale: if slides { 1.0 } else { c.rope_scale },
@@ -2999,7 +3029,7 @@ impl Session {
             head_count: c.head_count,
             kv_head_count: kv_head_count as u32,
             head_dim: head_dim as u32,
-            max_context: self.max_context as u32,
+            max_context: cache_rows as u32,
             scale: if c.attention_scale != 0.0 {
                 c.attention_scale
             } else {
@@ -3041,9 +3071,9 @@ impl Session {
                 Some(widen) => {
                     let wp = KvWidenParams {
                         kv_heads: kv_head_count as u32,
-                        max_context: self.max_context as u32,
+                        max_context: cache_rows as u32,
                         head_dim: head_dim as u32,
-                        end: (visible.div_ceil(8) * 8).min(self.max_context) as u32,
+                        end: (visible.div_ceil(8) * 8).min(cache_rows) as u32,
                     };
                     p.pipeline(widen);
                     p.set_at(s.k_cache.as_deref(), cache_layer, 0);
@@ -4525,6 +4555,7 @@ impl Session {
             self.snap_count = n.min(SNAPSHOT_STEPS);
         }
         self.position += n;
+        self.ring_top = self.ring_top.max(self.position);
         Ok(())
     }
 
@@ -4906,6 +4937,18 @@ impl Engine for Session {
             return Ok(());
         }
         let mut position = position;
+        if self.ring != 0 && position < self.position {
+            // The sliding layers' rings hold the latest `ring` positions written: further
+            // back than the window before them, the session starts over (as llama.cpp's
+            // sliding-window cache does).
+            let window = self.model.config.sliding_window as usize;
+            if !ink_window_held(position, self.ring_top, window, self.ring) {
+                position = 0;
+            }
+            if position == 0 {
+                self.ring_top = 0;
+            }
+        }
         if self.model.config.has_recurrent() && position != self.position {
             // As on the CPU: step back to a snapshot from the latest batch, else to the
             // latest checkpoint before the position, or start over.

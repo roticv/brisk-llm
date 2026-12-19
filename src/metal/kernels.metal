@@ -97,7 +97,7 @@ struct RopeParams {
     uint head_count;
     uint kv_head_count;
     uint head_dim;
-    uint max_context;
+    uint max_context;  // cache rows per kv head: position p at row p % max_context (a sliding layer's ring)
     float eps;
     float rope_base;
     float rope_scale;   // multiplies the position (Gemma's global layers)
@@ -144,7 +144,7 @@ struct AttentionParams {
     uint head_count;
     uint kv_head_count;
     uint head_dim;
-    uint max_context;
+    uint max_context;  // cache rows per kv head: position p at row p % max_context (a sliding layer's ring)
     float scale;
     uint write_half;    // also write the output as half, for the tiled output projection
     uint splits;        // position ranges per (token block, kv head); > 1 writes partials for attention_combine
@@ -202,6 +202,9 @@ inline device KvQ8* kv_row(device KvQ8* base, ulong row, uint dim) { return base
 inline device const half* kv_row(device const half* base, ulong row, uint dim) { return base + row * dim; }
 inline device const KvQ8* kv_row(device const KvQ8* base, ulong row, uint dim) { return base + row * (dim / 32); }
 // The same with a 32-bit row index.
+// A position's row in a cache of `rows` rows per kv head: itself, or in a
+// sliding layer's ring (rows: the window and a batch) its remainder.
+inline uint kv_slot(uint pos, uint rows) { return pos < rows ? pos : pos % rows; }
 inline device const half* kv_at(device const half* base, uint pos, uint dim) { return base + pos * dim; }
 inline device const KvQ8* kv_at(device const KvQ8* base, uint pos, uint dim) { return base + pos * (dim / 32); }
 
@@ -2004,8 +2007,9 @@ kernel void qk_norm_rope_t(device float* q [[buffer(0)]], device float* k_stage 
         vec[b] = x0 * s + x1 * c;
     }
     if (!is_query) {
-        device KV* kc = kv_row(k_cache, (ulong)kv * p.max_context + position, p.head_dim);
-        device KV* vc = kv_row(v_cache, (ulong)kv * p.max_context + position, p.head_dim);
+        const uint row = kv_slot(position, p.max_context);
+        device KV* kc = kv_row(k_cache, (ulong)kv * p.max_context + row, p.head_dim);
+        device KV* vc = kv_row(v_cache, (ulong)kv * p.max_context + row, p.head_dim);
         device const float* vs = v_stage + (t * p.kv_head_count + kv) * p.head_dim;
         float vscale = 1.0f;
         if (p.value_norm) {
@@ -2074,7 +2078,8 @@ kernel void attention(device const float* q [[buffer(0)]], device const half* k_
     const uint visible_last = min(max(p.position0 + t0 + tokens, p.span_end), split * p.chunk + p.chunk);
     device const half* keys = k_cache + (ulong)kv * p.max_context * p.head_dim;
     device const half* values = v_cache + (ulong)kv * p.max_context * p.head_dim;
-    // Score rows are indexed from pos0 so a split uses only `chunk` columns. Each
+    // Score rows are indexed from pos0 so a split uses only `chunk` columns (one
+    // split: at most max_context, which a ring's window and batch fit). Each
     // threadgroup's region holds the float scores, then the probabilities as
     // halves for the value pass (6 bytes per entry).
     const uint row_stride = p.splits > 1 ? p.chunk : p.max_context;
@@ -2096,7 +2101,7 @@ kernel void attention(device const float* q [[buffer(0)]], device const half* k_
     // computed too; they are never read.
     for (uint pos = pos0 + sg * 8; pos < visible_last; pos += 32) {
         simdgroup_float8x8 acc0(0.0f), acc1(0.0f);
-        device const half* krows = keys + pos * p.head_dim;  // 8 rows
+        device const half* krows = keys + kv_slot(pos, p.max_context) * p.head_dim;  // 8 rows (a ring's 8 align)
         for (uint d = 0; d < p.head_dim; d += 8) {
             simdgroup_half8x8 kb, q0, q1;
             simdgroup_load(kb, krows + d, p.head_dim, ulong2(0, 0), true);  // transposed: [d][pos]
@@ -2169,7 +2174,7 @@ kernel void attention(device const float* q [[buffer(0)]], device const half* k_
                 if (kMaxQueries == 16) {
                     simdgroup_load(pb[1], sch + 8 * row_stride + pos, row_stride);
                 }
-                device const half* vrows = values + pos * p.head_dim + d0;
+                device const half* vrows = values + kv_slot(pos, p.max_context) * p.head_dim + d0;
                 for (uint j = 0; j < 4; ++j) {
                     simdgroup_load(vb[j], vrows + j * 8, p.head_dim);
                 }
@@ -2296,7 +2301,7 @@ kernel void attention_small_t(device const float* q [[buffer(0)]], device const 
         }
         float4 k[4];
         for (uint j = 0; j < kD4; ++j) {
-            k[j] = has_dim ? kv_get4(kv_at(keys, pos, p.head_dim), d4 + 128 * j) : float4(0.0f);
+            k[j] = has_dim ? kv_get4(kv_at(keys, kv_slot(pos, p.max_context), p.head_dim), d4 + 128 * j) : float4(0.0f);
         }
         for (uint g = 0; g < group; ++g) {
             float dotp = 0.0f;
@@ -2345,7 +2350,8 @@ kernel void attention_small_t(device const float* q [[buffer(0)]], device const 
         }
         float4 v[4];
         for (uint j = 0; j < kD4; ++j) {
-            v[j] = has_dim ? kv_get4(kv_at(values, pos, p.head_dim), d4 + 128 * j) : float4(0.0f);
+            v[j] = has_dim ? kv_get4(kv_at(values, kv_slot(pos, p.max_context), p.head_dim), d4 + 128 * j)
+                           : float4(0.0f);
         }
         for (uint g = 0; g < group; ++g) {
             const float w = sc[g * kSmallChunk + i - pos0];

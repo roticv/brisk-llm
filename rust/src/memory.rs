@@ -130,7 +130,9 @@ pub fn estimate_memory_kv(
         } else if c.layer_is_conv(l) {
             e.cache += context * embd * 2;
         } else if c.kv_layer_of(l) == l {
-            let rows = c.kv_head_count_of(l) as usize * context;
+            // (the Metal session's sliding layers may keep a ring of the window and a batch)
+            let ring = if repack { 0 } else { c.kv_ring_rows(l, context, 512) };
+            let rows = c.kv_head_count_of(l) as usize * if ring != 0 { ring } else { context };
             e.cache += 2 * rows * kv.row_bytes(c.head_dim_of(l) as usize);
             if kv == KvType::Q8 {
                 // the batched attention's half copy of one layer's keys and values (the largest)
