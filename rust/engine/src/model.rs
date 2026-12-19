@@ -272,6 +272,8 @@ pub struct Layer {
     /// Gemma: the same after the down projection.
     pub feed_forward_post_norm: Floats,
     pub attention_output: Matrix,
+    /// Muse Glimmer: the attention output gate's projection (sigmoid, before the output projection).
+    pub attention_gate: Matrix,
     pub feed_forward_norm: Floats,
     pub gate: Matrix,
     pub up: Matrix,
@@ -348,6 +350,7 @@ impl Default for Layer {
             attention_post_norm: Floats::EMPTY,
             feed_forward_post_norm: Floats::EMPTY,
             attention_output: Matrix::default(),
+            attention_gate: Matrix::default(),
             feed_forward_norm: Floats::EMPTY,
             gate: Matrix::default(),
             up: Matrix::default(),

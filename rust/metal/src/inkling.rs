@@ -1553,6 +1553,7 @@ impl Session {
             let count = (rows * stride) as u32;
             p.bytes(&count, 1);
             p.bytes(&c.final_softcap, 2);
+            p.bytes(&1.0f32, 3);
             p.threads(count as usize);
         }
         p.checkpoint("output");

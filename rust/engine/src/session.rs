@@ -418,6 +418,9 @@ impl Session {
             s.query_gate = filled(MAX_BATCH * 2 * query_dim, 0.0);
             s.attention_gate = filled(MAX_BATCH * query_dim, 0.0);
         }
+        if c.gate_proj {
+            s.attention_gate = filled(MAX_BATCH * query_dim, 0.0);
+        }
         s.rope_factors = c.rope_factors.clone();
         if !c.rope_factors_long.is_empty()
             && c.rope_original_context != 0
@@ -965,7 +968,18 @@ impl Session {
                     out: new_values.0,
                 },
             ];
-            self.multiply(&qkv, normed, n)?;
+            if c.gate_proj {
+                // Muse Glimmer: the output gate's projection reads the same input.
+                let gate = Shared::of(&mut self.attention_gate);
+                let mut targets = qkv.to_vec();
+                targets.push(Target {
+                    matrix: &layer.attention_gate,
+                    out: gate.0,
+                });
+                self.multiply(&targets, normed, n)?;
+            } else {
+                self.multiply(&qkv, normed, n)?;
+            }
         } else {
             self.multiply_one(&layer.query, normed, n, query.0)?;
         }
@@ -1140,7 +1154,7 @@ impl Session {
             });
             add_time(&mut self.profile.norm_rope, timed);
         }
-        if c.attention_gate {
+        if c.attention_gate || c.gate_proj {
             let gate = Shared::of(&mut self.attention_gate);
             // SAFETY: task t gates its own row.
             self.pool.run(n, &|t| unsafe {
@@ -1167,6 +1181,7 @@ impl Session {
         let n = tokens.len();
         let embd = c.embedding_dim as usize;
         let eps = c.rms_epsilon;
+        let post_eps = c.post_eps();
         let position = self.position;
 
         let length = position + n; // positions visible to the last token of the batch
@@ -1242,6 +1257,11 @@ impl Session {
                     for v in h.iter_mut() {
                         *v *= c.embedding_scale;
                     }
+                }
+                if c.embedding_norm {
+                    let p = h.as_mut_ptr();
+                    // SAFETY: normalised in place, a row of embd floats.
+                    unsafe { rms_norm_raw(p, embd, &[], c.rms_epsilon, p) };
                 }
             }
         }
@@ -1364,7 +1384,7 @@ impl Session {
                     let h = hidden.at(t * embd);
                     let p = projected.at(t * embd);
                     if !post_norm.is_empty() {
-                        rms_norm_raw(p, embd, post_norm, eps, p);
+                        rms_norm_raw(p, embd, post_norm, post_eps, p);
                     }
                     for i in 0..embd {
                         *h.add(i) += *p.add(i);
@@ -1437,7 +1457,7 @@ impl Session {
                         }
                     }
                     if !post_norm.is_empty() {
-                        rms_norm_raw(p, embd, post_norm, eps, p);
+                        rms_norm_raw(p, embd, post_norm, post_eps, p);
                     }
                     for i in 0..embd {
                         *h.add(i) += *p.add(i);
@@ -1512,6 +1532,12 @@ impl Session {
             unsafe { rms_norm_raw(hidden.at((n - 1) * embd), embd, output_norm, eps, normed.0) };
             let logits = self.logits.as_mut_ptr();
             self.multiply_one(&model.output_projection, normed.0, 1, logits)?;
+        }
+        if c.logit_scale != 1.0 {
+            let count = if all_logits { n } else { 1 } * c.vocab_size as usize;
+            for v in &mut self.logits[..count] {
+                *v *= c.logit_scale;
+            }
         }
         if c.final_softcap != 0.0 {
             let count = if all_logits { n } else { 1 } * c.vocab_size as usize;

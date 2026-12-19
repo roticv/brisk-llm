@@ -49,6 +49,8 @@ pub struct NormParams {
     pub then_norm: u32,
     pub out_scale: f32,
     pub residual_half: u32,
+    /// With then_norm: the next pre-norm's epsilon.
+    pub eps_next: f32,
 }
 
 #[repr(C)]

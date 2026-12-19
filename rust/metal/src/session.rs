@@ -155,6 +155,8 @@ struct Layer {
     v_bias: Buf,
     attn_sub_norm: Buf,
     attn_post_norm: Buf,
+    /// Muse Glimmer: the attention output gate's projection.
+    attn_gate: Buf,
     o: Buf,
     ffn_norm: Buf,
     gate: Buf,
@@ -248,6 +250,7 @@ impl Default for Layer {
             v_bias: Buf::default(),
             attn_sub_norm: Buf::default(),
             attn_post_norm: Buf::default(),
+            attn_gate: Buf::default(),
             o: Buf::default(),
             ffn_norm: Buf::default(),
             gate: Buf::default(),
@@ -809,6 +812,8 @@ pub struct Session {
     token_embd: Buf,
     output: Buf,
     output_norm: Buf,
+    /// Muse Glimmer: ones, the weight of the embeddings' RMS norm.
+    embedding_ones: Buf,
     rope_factors: Buf,
 
     logits_out: Vec<f32>,
@@ -931,6 +936,7 @@ impl Session {
             token_embd: Buf::default(),
             output: Buf::default(),
             output_norm: Buf::default(),
+            embedding_ones: Buf::default(),
             rope_factors: Buf::default(),
             logits_out: Vec::new(),
             profiling: env_set("BRISK_GPU_PROFILE"),
@@ -1061,6 +1067,9 @@ impl Session {
         }
         self.output = self.matrix(&model.output_projection, "output.weight")?;
         self.output_norm = self.floats(&model.output_norm)?;
+        if model.config.embedding_norm {
+            self.embedding_ones = self.float_slice(&vec![1.0f32; model.config.embedding_dim as usize])?;
+        }
         {
             // LongRoPE (Phi): the long-context factors past the original context, else the short ones.
             let long_ctx = !c.rope_factors_long.is_empty()
@@ -1115,6 +1124,9 @@ impl Session {
             if g.own_kv {
                 g.k = self.matrix(&l.key, "attn_k")?;
                 g.v = self.matrix(&l.value, "attn_v")?;
+            }
+            if c.gate_proj {
+                g.attn_gate = self.matrix(&l.attention_gate, "attn_gate")?;
             }
             if !l.ple_post_norm.is_empty() {
                 g.ple_gate = self.matrix(&l.ple_gate, "inp_gate")?;
@@ -1728,6 +1740,9 @@ impl Session {
             s.qgate = self.make(MAX_BATCH * 2 * qdim * 4)?;
             s.agate = self.make(MAX_BATCH * qdim * 4)?;
         }
+        if c.gate_proj {
+            s.agate = self.make(MAX_BATCH * qdim * 4)?;
+        }
         if c.mtp {
             // a prediction head: the residual rows given, and its input rows
             s.head_h = self.make(MAX_BATCH * c.residual_dim() as usize * 4)?;
@@ -2009,6 +2024,7 @@ impl Session {
             then_norm: 0,
             out_scale: 1.0,
             residual_half: 0,
+            eps_next: self.eps(),
         };
         p.bytes(&np, 3);
         p.set_at(out.h, out_offset / 2, 4);
@@ -2044,12 +2060,13 @@ impl Session {
         p.set_b(if next.is_some() { out.f } else { Some(input) }, 2);
         let np = NormParams {
             dim: dim as u32,
-            eps: self.eps(),
+            eps: self.model.config.post_eps(),
             half_out: (next.is_some() && self.tiled(rows)) as u32,
             residual: 1,
             then_norm: next.is_some() as u32,
             out_scale,
             residual_half: (residual_h.is_some() && self.tiled(rows)) as u32,
+            eps_next: self.eps(),
         };
         p.bytes(&np, 3);
         p.set_b(
@@ -2678,29 +2695,34 @@ impl Session {
             p.bytes(&gp, 3);
             p.threads(n * qdim);
         } else if g.own_kv {
-            self.matmul(
-                p,
-                &[
-                    Target {
-                        w: &g.q,
-                        rows: qdim,
-                        out: q_a,
-                    },
-                    Target {
-                        w: &g.k,
-                        rows: kvdim,
-                        out: k_a,
-                    },
-                    Target {
-                        w: &g.v,
-                        rows: kvdim,
-                        out: v_a,
-                    },
-                ],
-                embd,
-                normed_a,
-                n,
-            );
+            let qkv = [
+                Target {
+                    w: &g.q,
+                    rows: qdim,
+                    out: q_a,
+                },
+                Target {
+                    w: &g.k,
+                    rows: kvdim,
+                    out: k_a,
+                },
+                Target {
+                    w: &g.v,
+                    rows: kvdim,
+                    out: v_a,
+                },
+                // Muse Glimmer: the output gate's projection reads the same input.
+                Target {
+                    w: &g.attn_gate,
+                    rows: qdim,
+                    out: act_f(&s.agate),
+                },
+            ];
+            // (a dispatch takes at most three matrices: the gate is its own)
+            self.matmul(p, &qkv[..3], embd, normed_a, n);
+            if c.gate_proj {
+                self.matmul(p, &qkv[3..], embd, normed_a, n);
+            }
         } else {
             self.matmul(
                 p,
@@ -2935,7 +2957,7 @@ impl Session {
         if bitnet {
             self.norm(p, s.attended.as_deref().unwrap(), &g.attn_sub_norm, attended_a, n, qdim);
         }
-        if c.attention_gate {
+        if c.attention_gate || c.gate_proj {
             let count = (n * qdim) as u32;
             p.pipeline(&self.k.sigmoid_mul);
             p.set_b(s.attended.as_deref(), 0);
@@ -3758,6 +3780,11 @@ impl Session {
             p.bytes(&embd32, 3);
             p.bytes(&c.embedding_scale, 4);
             p.threads_2d(embd / 32, n, 32);
+            if c.embedding_norm {
+                // Muse Glimmer: the embeddings RMS-normalised (no weight), in place, as floats
+                // (a batch's norms otherwise write only their half copy, for the tiles).
+                self.encode_norm(p, x, &self.embedding_ones, x_a, n, embd, 0, 0, true);
+            }
         } // else eval_batch copied the image's rows into x
 
         if c.ple_dim != 0 {
@@ -3799,6 +3826,7 @@ impl Session {
                     then_norm: 0,
                     out_scale: 1.0,
                     residual_half: 0,
+                    eps_next: 0.0,
                 };
                 p.bytes(&np, 3);
                 p.set_b(s.ple_proj_out.as_deref(), 4);
@@ -4149,12 +4177,13 @@ impl Session {
             self.encode_norm(p, x, &self.output_norm, normed_a, 1, embd, (n - 1) * embd * 4, 0, false);
             self.matmul(p, &[output], embd, normed_a, 1);
         }
-        if c.final_softcap != 0.0 {
+        if c.final_softcap != 0.0 || c.logit_scale != 1.0 {
             p.pipeline(&self.k.softcap);
             p.set_b(s.logits.as_deref(), 0);
             let count = (if all_logits { n } else { 1 } * vocab) as u32;
             p.bytes(&count, 1);
             p.bytes(&c.final_softcap, 2);
+            p.bytes(&c.logit_scale, 3);
             p.threads(count as usize);
         }
         p.checkpoint("output");

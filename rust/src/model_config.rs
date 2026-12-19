@@ -246,11 +246,12 @@ pub fn architecture_of(file: &Gguf) -> Result<(Architecture, String)> {
         Some(b"qwen35") => Architecture::Qwen35,
         Some(b"qwen4exp") => Architecture::Qwen4,
         Some(b"inkling2_loop") => Architecture::Inkling2,
+        Some(b"muse-glimmer") => Architecture::Glimmer,
         _ => {
             let shown = name.map_or_else(|| "(none)".to_string(), |n| String::from_utf8_lossy(n).into_owned());
             return fail(format!(
                 "unsupported architecture '{shown}'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, \
-                 qwen35, qwen4exp and inkling2_loop are supported"
+                 qwen35, qwen4exp, inkling2_loop and muse-glimmer are supported"
             ));
         }
     };
@@ -302,7 +303,7 @@ fn parse_general<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(
     let p = prefix.as_str();
     let key = |k: &str| format!("{p}{k}");
     let mut c = ModelConfig::new(architecture, prefix.clone());
-    c.rope_neox = architecture != Llama && architecture != SmolLM3;
+    c.rope_neox = architecture != Llama && architecture != SmolLM3 && architecture != Glimmer;
     if architecture == SmolLM3 {
         c.no_rope_step = 4; // llama.cpp's n_no_rope_layer_step
     }
@@ -324,8 +325,23 @@ fn parse_general<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(
             c.rope_factors = c.rope_factors_short.clone(); // a session with a longer context swaps in the long ones
         }
     }
+    if architecture == Glimmer {
+        // llama.cpp's muse-glimmer.cpp: sliding-window layers with RoPE, every 4th
+        // global without it; an attention output gate of its own projection;
+        // RMS-normed embeddings; post-norms at 1e-8; logits scaled, then soft-capped.
+        c.sliding_window = meta.require_u32(&key("attention.sliding_window"))?;
+        c.rope_base_local = meta
+            .f32(&key("rope.freq_base_swa"))
+            .unwrap_or(meta.require_f32(&key("rope.freq_base"))?);
+        c.final_softcap = meta.f32(&key("final_logit_softcapping")).unwrap_or(0.0);
+        c.logit_scale = meta.require_f32(&key("logit_scale"))?;
+        c.gate_proj = true;
+        c.embedding_norm = true;
+        c.post_norm_epsilon = 1e-8;
+        c.no_rope_step = 4;
+    }
     let mut shared = 0;
-    if architecture == Gemma4 {
+    if architecture == Gemma4 || architecture == Glimmer {
         if let Some(pattern) = meta.array(&key("attention.sliding_window_pattern")) {
             if pattern.elem_type != Type::Bool {
                 return fail("sliding_window_pattern is not a bool array");
@@ -337,6 +353,8 @@ fn parse_general<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(
                 .map(|&b| u8::from(b != 0))
                 .collect();
         }
+    }
+    if architecture == Gemma4 {
         c.head_dim_local = meta.u32(&key("attention.key_length_swa")).unwrap_or(0);
         shared = meta.u32(&key("attention.shared_kv_layers")).unwrap_or(0);
         c.ple_dim = meta.u32(&key("embedding_length_per_layer_input")).unwrap_or(0);
@@ -365,6 +383,13 @@ fn parse_general<'a, F: Fn(&str) -> Option<TensorRef<'a>>>(
     c.layer_count = meta.require_u32(&key("block_count"))?;
     // Bounded at once: the per-layer arrays below are as long as this.
     layer_bound(p, c.layer_count)?;
+    if architecture == Glimmer {
+        // RoPE on the sliding layers only (llama.cpp's rope_pattern = is_swa), as no_rope_step 4 gives.
+        let expected: Vec<u8> = (0..c.layer_count).map(|l| u8::from((l + 1) % 4 != 0)).collect();
+        if c.sliding_pattern != expected {
+            return fail("muse-glimmer: unsupported sliding window pattern (every 4th layer global is supported)");
+        }
+    }
     if architecture == Gemma4 {
         if shared != 0 {
             if u64::from(shared) + 2 > u64::from(c.layer_count) {

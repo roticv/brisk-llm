@@ -506,15 +506,19 @@ fn load_general(l: &mut Loader, config: &mut ModelConfig, model: &mut Model) -> 
             || c.architecture == Architecture::LFM2
             || gemma
             || c.architecture == Architecture::Qwen35
+            || c.architecture == Architecture::Glimmer
         {
             layer.query_norm = l.load(&name("attn_q_norm.weight"), head_dim_l)?;
             if own_kv {
                 layer.key_norm = l.load(&name("attn_k_norm.weight"), head_dim_l)?;
             }
         }
-        if gemma {
+        if gemma || c.architecture == Architecture::Glimmer {
             layer.attention_post_norm = l.load(&name("post_attention_norm.weight"), embd)?;
             layer.feed_forward_post_norm = l.load(&name("post_ffw_norm.weight"), embd)?;
+        }
+        if c.gate_proj {
+            layer.attention_gate = l.matrix(&name("attn_gate.weight"), query_dim_l, embd)?;
         }
         if c.ple_dim != 0 {
             layer.ple_gate = l.matrix(&name("inp_gate.weight"), c.ple_dim as usize, embd)?;

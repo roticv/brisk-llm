@@ -283,3 +283,19 @@ fn f32_rows() {
     ok &= check(f, 2304, 64, 40, true, false);
     assert!(ok);
 }
+
+/// Muse Glimmer's shapes, all Q4_K: the projections from 6,656 columns, the
+/// output projection from 4,096 and the down projection from 19,968.
+#[test]
+fn q4_k_glimmer_shapes() {
+    if !device() {
+        return;
+    }
+    let mut ok = true;
+    for &(rows, cols) in &[(256, 6656), (128, 19968)] {
+        for &n in &[1, 9] {
+            ok &= check(WeightFormat::Q4_K, rows, cols, n, n > 8, false);
+        }
+    }
+    assert!(ok);
+}

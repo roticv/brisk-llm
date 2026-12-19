@@ -64,6 +64,7 @@ struct NormParams {
     uint then_norm;      // with residual: also write norm(residual) * w2 to out / out_half (the next pre-norm)
     float out_scale;     // with residual: the updated residual is multiplied by this (Gemma 4's layer scalar)
     uint residual_half;  // with residual: also write the updated residual as halves to residual_h (Gemma 4's gate input)
+    float eps_next;      // with then_norm: the next pre-norm's epsilon (Muse Glimmer's post-norms take 1e-8)
 };
 
 inline float epilogue(uint mode, float acc, float aux) {
@@ -318,7 +319,7 @@ kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w 
         for (uint i = 0; i < 8; ++i) {
             total2 += partial[i];
         }
-        const float scale2 = rsqrt(total2 / float(p.dim) + p.eps);
+        const float scale2 = rsqrt(total2 / float(p.dim) + p.eps_next);
         if (p.half_out) {
             device half* o = out_half + row * p.dim;
             for (uint i = tid; i < p.dim; i += 256) {
@@ -344,10 +345,13 @@ kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w 
 }
 
 // Gemma's final logit softcap: x = cap * tanh(x / cap).
+// The logits scaled (Muse Glimmer's logit scale), then soft-capped unless cap is 0.
 kernel void softcap(device float* x [[buffer(0)]], constant uint& count [[buffer(1)]],
-                    constant float& cap [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+                    constant float& cap [[buffer(2)]], constant float& scale [[buffer(3)]],
+                    uint i [[thread_position_in_grid]]) {
     if (i < count) {
-        x[i] = cap * precise::tanh(x[i] / cap);
+        const float v = x[i] * scale;
+        x[i] = cap != 0.0f ? cap * precise::tanh(v / cap) : v;
     }
 }
 

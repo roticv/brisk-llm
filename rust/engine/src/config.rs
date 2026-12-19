@@ -26,6 +26,8 @@ pub enum Architecture {
     Qwen4 = 10,
     /// Thinking Machines' Inkling 2 (GGUF "inkling2_loop").
     Inkling2 = 11,
+    /// Meta's Muse Glimmer 1.5 (GGUF "muse-glimmer").
+    Glimmer = 12,
 }
 
 /// The element type of the GPU's key/value cache (`--kv`): halves, or ggml's
@@ -162,6 +164,15 @@ pub struct ModelConfig {
     pub conv_taps: u32,
     pub no_rope_step: u32,
     pub attention_gate: bool,
+    /// Muse Glimmer: the attention output is gated by sigmoid of its own
+    /// projection of the layer's normed input (`Layer::attention_gate`).
+    pub gate_proj: bool,
+    /// Muse Glimmer: the token embeddings are RMS-normalised (no weight).
+    pub embedding_norm: bool,
+    /// The post-attention and post-FFN norms' epsilon (0: rms_epsilon).
+    pub post_norm_epsilon: f32,
+    /// The logits are multiplied by this before the final soft-cap.
+    pub logit_scale: f32,
     pub ssm_state: u32,
     pub ssm_k_heads: u32,
     pub ssm_v_heads: u32,
@@ -235,6 +246,10 @@ impl ModelConfig {
             conv_taps: 0,
             no_rope_step: 0,
             attention_gate: false,
+            gate_proj: false,
+            embedding_norm: false,
+            post_norm_epsilon: 0.0,
+            logit_scale: 1.0,
             ssm_state: 0,
             ssm_k_heads: 0,
             ssm_v_heads: 0,
@@ -332,6 +347,15 @@ impl ModelConfig {
 
     pub fn has_ngram(&self) -> bool {
         self.ngram_heads != 0
+    }
+
+    /// The post-attention and post-FFN norms' epsilon.
+    pub fn post_eps(&self) -> f32 {
+        if self.post_norm_epsilon != 0.0 {
+            self.post_norm_epsilon
+        } else {
+            self.rms_epsilon
+        }
     }
 
     pub fn layer_has_rope(&self, layer: usize) -> bool {

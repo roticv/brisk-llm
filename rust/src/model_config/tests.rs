@@ -547,7 +547,7 @@ fn messages_of_the_cpp_parser() {
     assert_error(
         &qwen3().set("general.architecture", Val::Str("gpt2")),
         "model: unsupported architecture 'gpt2'; qwen3, qwen2, llama, gemma3, gemma4, bitnet, phi3, lfm2, smollm3, \
-         qwen35, qwen4exp and inkling2_loop are supported",
+         qwen35, qwen4exp, inkling2_loop and muse-glimmer are supported",
     );
     assert_error(
         &qwen3().unset("general.architecture"),
