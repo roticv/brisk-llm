@@ -169,6 +169,9 @@ struct AttentionParams {
     // a row of mask_stride per token) and then its incomplete block, numbered
     // 0.. in that order and split kSmallChunk at a time; 0: positions as they are.
     uint listed;
+    // The small kernel's splits start here (a multiple of 8 no later than the
+    // window start of the batch's first token; 0 without a window).
+    uint base;
 };
 
 // Whether sparse attention hides position `pos` from token t of the batch
@@ -2062,9 +2065,13 @@ kernel void attention(device const float* q [[buffer(0)]], device const half* k_
     const uint t0 = block * p.block_tokens;
     const uint tokens = min(p.block_tokens, p.n - t0);
     const uint queries = tokens * group;
-    // This threadgroup's positions: [pos0, visible_last), a slice of what the block's last token sees.
-    const uint pos0 = split * p.chunk;
-    const uint visible_last = min(max(p.position0 + t0 + tokens, p.span_end), pos0 + p.chunk);
+    // This threadgroup's positions: [pos0, visible_last), a slice of what the block's last token sees,
+    // from the window start of its first token on (8-aligned; a sliding layer's earlier positions
+    // have no weight for any of its tokens).
+    const uint first_own = p.position0 + t0 + 1;
+    const uint window_start = (p.window != 0 && first_own > p.window) ? (first_own - p.window) / 8 * 8 : 0u;
+    const uint pos0 = max(split * p.chunk, window_start);
+    const uint visible_last = min(max(p.position0 + t0 + tokens, p.span_end), split * p.chunk + p.chunk);
     device const half* keys = k_cache + (ulong)kv * p.max_context * p.head_dim;
     device const half* values = v_cache + (ulong)kv * p.max_context * p.head_dim;
     // Score rows are indexed from pos0 so a split uses only `chunk` columns. Each
@@ -2089,9 +2096,10 @@ kernel void attention(device const float* q [[buffer(0)]], device const half* k_
     // computed too; they are never read.
     for (uint pos = pos0 + sg * 8; pos < visible_last; pos += 32) {
         simdgroup_float8x8 acc0(0.0f), acc1(0.0f);
+        device const half* krows = keys + pos * p.head_dim;  // 8 rows
         for (uint d = 0; d < p.head_dim; d += 8) {
             simdgroup_half8x8 kb, q0, q1;
-            simdgroup_load(kb, keys + pos * p.head_dim + d, p.head_dim, ulong2(0, 0), true);  // transposed: [d][pos]
+            simdgroup_load(kb, krows + d, p.head_dim, ulong2(0, 0), true);  // transposed: [d][pos]
             simdgroup_load(q0, qs + d, kAttnDim);
             simdgroup_multiply_accumulate(acc0, q0, kb, acc0);
             if (kMaxQueries == 16) {
@@ -2161,8 +2169,9 @@ kernel void attention(device const float* q [[buffer(0)]], device const half* k_
                 if (kMaxQueries == 16) {
                     simdgroup_load(pb[1], sch + 8 * row_stride + pos, row_stride);
                 }
+                device const half* vrows = values + pos * p.head_dim + d0;
                 for (uint j = 0; j < 4; ++j) {
-                    simdgroup_load(vb[j], values + pos * p.head_dim + d0 + j * 8, p.head_dim);
+                    simdgroup_load(vb[j], vrows + j * 8, p.head_dim);
                 }
                 for (uint i = 0; i < (kMaxQueries == 16 ? 2u : 1u); ++i) {
                     for (uint j = 0; j < 4; ++j) {
@@ -2212,7 +2221,7 @@ kernel void attention(device const float* q [[buffer(0)]], device const half* k_
 // positions; the lanes hold 4 dimensions each, so a key or value row is one
 // coalesced 512-byte read serving every query head of the group. Writes the
 // same partials as the batched kernel for attention_combine.
-constant uint kSmallChunk = 128;  // positions per split (the host dispatches ceil(visible / kSmallChunk) splits)
+constant uint kSmallChunk = 128;  // positions per split (the host dispatches ceil((visible - base) / kSmallChunk))
 // Query heads per key/value head the small kernel handles: 8 with 128-wide
 // heads, 4 with 256-wide ones (the per-simdgroup sums must fit threadgroup memory).
 constant uint kD4 = kAttnDim / 128;  // float4s per lane
@@ -2256,7 +2265,7 @@ kernel void attention_small_t(device const float* q [[buffer(0)]], device const 
                           : lblocks * p.qsa_block + (i - lcount);
     };
     const uint count_all = listed ? lcount + (visible - lblocks * p.qsa_block) : visible;
-    const uint pos0 = split * kSmallChunk, end = min(count_all, pos0 + kSmallChunk);
+    const uint pos0 = p.base + split * kSmallChunk, end = min(count_all, pos0 + kSmallChunk);
     const uint first = listed ? pos0 : max(pos0, start);  // first index this split scores
     device const KV* keys = kv_row(k_cache, (ulong)kv * p.max_context, p.head_dim);
     device const KV* values = kv_row(v_cache, (ulong)kv * p.max_context, p.head_dim);

@@ -102,6 +102,9 @@ pub struct AttentionParams {
     pub span_end: u32,
     /// The small kernel walks each token's listed blocks (qsa_list), then its incomplete block.
     pub listed: u32,
+    /// The small kernel's splits start here: the window start of the batch's first token,
+    /// a multiple of 8 (0 without a window).
+    pub base: u32,
 }
 
 /// --kv q8: kv_widen_q8's range (positions below `end` of every kv head).

@@ -2933,9 +2933,17 @@ impl Session {
         // SMALL_CHUNK that a second kernel merges. Batches use the tiled kernel.
         let visible = self.position + n;
         let small = n <= SMALL_BATCH;
+        // A sliding layer: no token of the batch sees a position before its first
+        // token's window start (8-aligned), so the small kernel's splits start there.
+        let window = if slides { c.sliding_window as usize } else { 0 };
+        let base = if window != 0 && self.position + 1 > window {
+            (self.position + 1 - window) / 8 * 8
+        } else {
+            0
+        };
         let (mut splits, mut chunk) = (1u32, self.max_context.div_ceil(8) as u32 * 8);
         if small {
-            splits = visible.div_ceil(SMALL_CHUNK) as u32;
+            splits = (visible - base).div_ceil(SMALL_CHUNK) as u32;
             chunk = SMALL_CHUNK as u32;
         }
         // BitNet normalises the attention output first, which rewrites the half copy.
@@ -3001,7 +3009,7 @@ impl Session {
             splits,
             chunk,
             block_tokens: block_tokens_l as u32,
-            window: if slides { c.sliding_window } else { 0 },
+            window: window as u32,
             head_blocks: head_blocks as u32,
             heads: batched_heads as u32,
             qsa_blocks,
@@ -3013,6 +3021,7 @@ impl Session {
                 0
             },
             listed: listed as u32,
+            base: base as u32,
         };
         if small {
             p.pipeline(&self.k.attention_small_by_kind[kind]);
