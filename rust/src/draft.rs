@@ -1,8 +1,9 @@
 //! Speculative decoding's drafter, as `generate`, `agent` and `serve` set it up
 //! from `--draft` (`lookup`, a smaller model of the same vocabulary, Qwen4's
-//! prediction head, or `none`) and `--draft-tokens`. Without `--draft`, a Qwen4
-//! model's prediction head is taken when it lies beside the model (as `brisk
-//! pull` puts it) and fits in memory.
+//! prediction head, a DFlash-2 drafter, or `none`) and `--draft-tokens`.
+//! Without `--draft`, a Qwen4 model's prediction head, or on the GPU a Muse
+//! Glimmer model's DFlash-2 drafter, is taken when it lies beside the model
+//! (mtp-*.gguf, dflash-*.gguf) and fits in memory.
 
 use std::sync::Arc;
 
@@ -55,7 +56,8 @@ pub struct Head {
 
 /// The facts the default depends on.
 pub struct Facts {
-    /// The model is Qwen4 (the only one with a prediction head).
+    /// The model has a default drafter of its kind (Qwen4's prediction head, Muse
+    /// Glimmer's DFlash-2 drafter on the GPU).
     pub qwen4: bool,
     pub head: Option<Head>,
     /// The session's memory without the head, and the machine's (None: no check).
@@ -112,9 +114,14 @@ pub fn resolve(
     context: usize,
     kv: KvType,
 ) -> Option<String> {
-    let qwen4 = c.architecture == Architecture::Qwen4;
+    let dflash = c.architecture == Architecture::Glimmer && gpu;
+    let qwen4 = c.architecture == Architecture::Qwen4 || dflash;
     let looks = spec.is_empty() && qwen4; // only then do the files and memory matter
-    let head = if looks { find_head(model_path, c) } else { None };
+    let head = match (looks, dflash) {
+        (false, _) => None,
+        (true, false) => find_head(model_path, c),
+        (true, true) => find_dflash(model_path, c, context),
+    };
     let check = looks && head.is_some() && std::env::var_os("BRISK_NO_MEMORY_CHECK").is_none();
     let facts = Facts {
         qwen4,
@@ -130,10 +137,15 @@ pub fn resolve(
     let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
     let say = |text: String| crate::cio::write_err(format!("draft: {text}\n").as_bytes());
     match &choice {
-        Choice::Head(path) => say(format!("the prediction head {} (--draft none: without it)", name(path))),
+        Choice::Head(path) => say(format!(
+            "the {} {} (--draft none: without it)",
+            if dflash { "DFlash-2 drafter" } else { "prediction head" },
+            name(path)
+        )),
         Choice::HeadSkippedForMemory { path, bytes, total } => say(format!(
-            "not using the prediction head {}: with its {} the session would need {}, and {} is free \
+            "not using the {} {}: with its {} the session would need {}, and {} is free \
              (--draft {path} takes it anyway)",
+            if dflash { "DFlash-2 drafter" } else { "prediction head" },
             name(path),
             gb(*bytes),
             gb(*total),
@@ -193,6 +205,34 @@ fn find_head(model_path: &str, c: &ModelConfig) -> Option<Head> {
         let h = model::parse_config(files.gguf()).ok()?;
         let bytes = std::fs::metadata(&path).ok()?.len() as usize + HEAD_EXTRA;
         head_matches(c, &h).then_some(Head { path, bytes })
+    })
+}
+
+/// A DFlash-2 drafter for the model at `model_path` in its directory: the first
+/// dflash-*.gguf, by name, whose drafter matches the model (its vocabulary and
+/// width, and layers the model has); what it takes for `context` positions.
+fn find_dflash(model_path: &str, c: &ModelConfig, context: usize) -> Option<Head> {
+    let dir = match model_path.rfind('/') {
+        Some(slash) => &model_path[..slash],
+        None => ".",
+    };
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("dflash-") && n.ends_with(".gguf"))
+        .collect();
+    names.sort();
+    names.into_iter().map(|n| format!("{dir}/{n}")).find_map(|path| {
+        let files = open_files(&path).ok()?;
+        let d = model::parse_config(files.gguf()).ok()?;
+        let matches = d.architecture == Architecture::DFlash
+            && d.vocab_size == c.vocab_size
+            && d.embedding_dim == c.embedding_dim
+            && d.dflash.target_layers.iter().all(|&l| l < c.layer_count);
+        matches.then(|| Head {
+            bytes: bytes(&path, context),
+            path,
+        })
     })
 }
 
