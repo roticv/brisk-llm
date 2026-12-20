@@ -53,9 +53,10 @@ fn gpu_encoders_of_gemma4_and_inkling_match_the_cpu() {
         return;
     }
     for (kind, w, h) in [
-        (ProjectorKind::Gemma4V, 24, 18),   // 12 x 9 patches, 4 x 3 tokens
-        (ProjectorKind::Gemma4UV, 30, 12),  // 5 x 2 tokens
-        (ProjectorKind::Inkling2V, 12, 20), // 6 x 10 patches (positions resized), 3 x 5 tokens
+        (ProjectorKind::Gemma4V, 24, 18),     // 12 x 9 patches, 4 x 3 tokens
+        (ProjectorKind::Gemma4UV, 30, 12),    // 5 x 2 tokens
+        (ProjectorKind::Inkling2V, 12, 20),   // 6 x 10 patches (positions resized), 3 x 5 tokens
+        (ProjectorKind::MuseGlimmer, 16, 12), // 8 x 6 patches in 3 x 3 windows, 4 x 3 tokens
     ] {
         for half in [false, true] {
             let model = Arc::new(brisk_engine::vit::test_model(kind, half, 11));

@@ -56,6 +56,9 @@ const GEMMA4_MAX_TOKENS: u64 = 1120;
 pub const BIDIRECTIONAL_MAX_TOKENS: u64 = 512;
 /// Inkling's image tokens at most (llama.cpp's limit).
 const INKLING_MAX_TOKENS: u64 = 4096;
+/// Muse Glimmer's image cap in merged tokens: llama.cpp's default for it (32 x
+/// 32: 64 x 64 patches, 896 x 896 pixels; the model takes up to 4,096).
+const GLIMMER_MAX_TOKENS: u64 = 1024;
 
 /// Bounds on the audio encoder's sizes (gemma4a's files: 128 mel bins,
 /// convolutions of 128 and 32 channels, a depthwise kernel of 5).
@@ -78,6 +81,9 @@ pub struct Projector {
     /// The audio encoder, or why there is none to use (the file has none, its
     /// type is not supported, or it is broken).
     pub audio: std::result::Result<Audio, String>,
+    /// The memory it takes beside the model, for the memory check: its file
+    /// (mapped, read in on first use) and the tensors the loader widened.
+    pub bytes: usize,
 }
 
 /// A projector's audio encoder.
@@ -133,9 +139,11 @@ pub fn parse_config(file: &Gguf) -> Result<(VisionConfig, Preprocess)> {
         Some(b"gemma4v") => ProjectorKind::Gemma4V,
         Some(b"gemma4uv") => ProjectorKind::Gemma4UV,
         Some(b"inkling2v") => ProjectorKind::Inkling2V,
+        Some(b"muse-glimmer-1.5") => ProjectorKind::MuseGlimmer,
         Some(other) => {
             return fail(format!(
-                "projector type '{}' is not supported (qwen3vl_merger, gemma4v, gemma4uv and inkling2v are)",
+                "projector type '{}' is not supported (qwen3vl_merger, gemma4v, gemma4uv, inkling2v and \
+                 muse-glimmer-1.5 are)",
                 String::from_utf8_lossy(other)
             ));
         }
@@ -145,6 +153,7 @@ pub fn parse_config(file: &Gguf) -> Result<(VisionConfig, Preprocess)> {
         ProjectorKind::Qwen3VlMerger => parse_qwen(file),
         ProjectorKind::Gemma4V | ProjectorKind::Gemma4UV => parse_gemma4(file, kind),
         ProjectorKind::Inkling2V => parse_inkling(file),
+        ProjectorKind::MuseGlimmer => parse_muse_glimmer(file),
     }
 }
 
@@ -272,6 +281,7 @@ fn parse_qwen(file: &Gguf) -> Result<(VisionConfig, Preprocess)> {
         std,
         round_half_even: true,
         pad: false,
+        glimmer: false,
     };
     Ok((config, preprocess))
 }
@@ -347,6 +357,7 @@ fn parse_gemma4(file: &Gguf, kind: ProjectorKind) -> Result<(VisionConfig, Prepr
         std,
         round_half_even: false,
         pad: false,
+        glimmer: false,
     };
     Ok((config, preprocess))
 }
@@ -388,6 +399,51 @@ fn parse_inkling(file: &Gguf) -> Result<(VisionConfig, Preprocess)> {
         std,
         round_half_even: false,
         pad: true,
+        glimmer: false,
+    };
+    Ok((config, preprocess))
+}
+
+fn parse_muse_glimmer(file: &Gguf) -> Result<(VisionConfig, Preprocess)> {
+    let (embd, heads, ff, layers) = vit_shape(file)?;
+    let patch = require_patch(file)?;
+    // (llama.cpp's default when the file does not say)
+    let merge = file.get_u32("clip.vision.spatial_merge_size").unwrap_or(2);
+    if merge != 2 {
+        return fail("spatial_merge_size must be 2");
+    }
+    let output_dim = require_output(file)?;
+    let eps = require_eps(file)?;
+    let (mean, std) = mean_std(file)?;
+    // the positions' side is also the attention windows' side
+    let side = square_positions(file)?;
+    let unit = u64::from(patch) * u64::from(merge);
+    let max_pixels = GLIMMER_MAX_TOKENS * unit * unit;
+    if max_pixels > MAX_BUDGET_PIXELS {
+        return fail("the image pixel budget is out of range");
+    }
+    let config = VisionConfig {
+        kind: ProjectorKind::MuseGlimmer,
+        embedding_dim: embd,
+        head_count: heads,
+        feed_forward_dim: ff,
+        layer_count: layers,
+        eps,
+        patch_size: patch,
+        merge,
+        output_dim,
+        position_side: side,
+        rope_base: 10000.0,
+    };
+    let preprocess = Preprocess {
+        align: unit as usize,
+        min_pixels: 0,
+        max_pixels: max_pixels as usize,
+        mean,
+        std,
+        round_half_even: false,
+        pad: false,
+        glimmer: true,
     };
     Ok((config, preprocess))
 }
@@ -574,7 +630,9 @@ pub fn load(path: &str) -> Result<Projector> {
     let files = Arc::new(ModelFiles::open(path)?);
     let keep_alive = Arc::clone(&files) as Arc<dyn std::any::Any + Send + Sync>;
     // SAFETY: the index's bytes are `files`' mappings, which keep_alive holds.
-    unsafe { load_parsed(files.gguf(), keep_alive) }
+    let mut p = unsafe { load_parsed(files.gguf(), keep_alive) }?;
+    p.bytes += std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+    Ok(p)
 }
 
 /// Loads and checks a parsed projector file.
@@ -594,8 +652,10 @@ pub unsafe fn load_parsed(file: &Gguf, keep_alive: Arc<dyn std::any::Any + Send 
         ProjectorKind::Gemma4V => load_gemma4v(&mut l, config)?,
         ProjectorKind::Gemma4UV => load_gemma4uv(&mut l, config)?,
         ProjectorKind::Inkling2V => load_inkling(&mut l, config)?,
+        ProjectorKind::MuseGlimmer => load_muse_glimmer(&mut l, config)?,
     };
     model.owned = std::mem::take(&mut l.owned);
+    let widened: usize = model.owned.iter().map(|v| v.len() * 4).sum();
     model.keep_alive = Some(keep_alive);
     let name = file
         .get_str("general.name")
@@ -606,6 +666,7 @@ pub unsafe fn load_parsed(file: &Gguf, keep_alive: Arc<dyn std::any::Any + Send 
         ProjectorKind::Qwen3VlMerger => ("<|vision_start|>", "<|vision_end|>"),
         ProjectorKind::Gemma4V | ProjectorKind::Gemma4UV => ("<|image>", "<image|>"),
         ProjectorKind::Inkling2V => ("<|content_image|>", ""),
+        ProjectorKind::MuseGlimmer => ("<|image_start|>", "<|image_end|>"),
     };
     // SAFETY: as this function's own contract.
     let audio = match unsafe { load_audio(file, keep_alive_of(&model)) } {
@@ -624,6 +685,7 @@ pub unsafe fn load_parsed(file: &Gguf, keep_alive: Arc<dyn std::any::Any + Send 
         image_end,
         name,
         audio,
+        bytes: widened,
     })
 }
 
@@ -861,6 +923,7 @@ fn bare(config: VisionConfig) -> VisionModel {
         post_ln_weight: Floats::EMPTY,
         post_ln_bias: Floats::EMPTY,
         merger_in: Linear::NONE,
+        merger_mid: Linear::NONE,
         merger_out: Linear::NONE,
         owned: Vec::new(),
         keep_alive: None,
@@ -945,6 +1008,69 @@ fn load_gemma4uv(l: &mut Loader, config: VisionConfig) -> Result<VisionModel> {
         );
     }
     m.merger_out = l.linear("mm.input_projection", m.config.output_dim as usize, embd, false)?;
+    Ok(m)
+}
+
+/// Muse Glimmer: the two temporal patch kernels summed (a still image is two
+/// identical frames), the positions, the ViT's LayerNorms and blocks, and the
+/// three-layer adapter (mm.0, mm.1, mm.2).
+fn load_muse_glimmer(l: &mut Loader, config: VisionConfig) -> Result<VisionModel> {
+    let embd = config.embedding_dim as usize;
+    let ff = config.feed_forward_dim as usize;
+    let p = config.patch_size as usize;
+    let side = config.position_side as usize;
+    let merged = config.merged_dim();
+    let out_dim = config.output_dim as usize;
+    let mut m = bare(config);
+    let k0 = patch_kernel(l, "v.patch_embd.weight", p, embd)?;
+    let k1 = patch_kernel(l, "v.patch_embd.weight.1", p, embd)?;
+    let (Weight::F32(a), Weight::F32(b)) = (k0.weight, k1.weight) else {
+        return fail("the patch kernels are not float");
+    };
+    let sum: Box<[f32]> = a.as_slice().iter().zip(b.as_slice()).map(|(x, y)| x + y).collect();
+    m.patch = Linear {
+        weight: Weight::F32(l.own(sum)),
+        ..k0
+    };
+    m.position = {
+        let t = l.tensor("v.position_embd.weight")?;
+        if t.dims != [embd as u64, (side * side) as u64] {
+            return fail("tensor 'v.position_embd.weight' has an unexpected shape");
+        }
+        l.floats(t, side * side * embd)?
+    };
+    m.pre_ln_weight = l.vector("v.pre_ln.weight", embd)?;
+    m.pre_ln_bias = l.vector("v.pre_ln.bias", embd)?;
+    m.post_ln_weight = l.vector("v.post_ln.weight", embd)?;
+    m.post_ln_bias = l.vector("v.post_ln.bias", embd)?;
+    for i in 0..m.config.layer_count {
+        let n = |s: &str| format!("v.blk.{i}.{s}");
+        m.layers.push(VisionLayer {
+            ln1_weight: l.vector(&n("ln1.weight"), embd)?,
+            ln1_bias: l.vector(&n("ln1.bias"), embd)?,
+            q: l.linear(&n("attn_q"), embd, embd, true)?,
+            k: l.linear(&n("attn_k"), embd, embd, true)?,
+            v: l.linear(&n("attn_v"), embd, embd, true)?,
+            out: l.linear(&n("attn_out"), embd, embd, true)?,
+            ln2_weight: l.vector(&n("ln2.weight"), embd)?,
+            ln2_bias: l.vector(&n("ln2.bias"), embd)?,
+            up: l.linear(&n("ffn_up"), ff, embd, true)?,
+            down: l.linear(&n("ffn_down"), embd, ff, true)?,
+            ..VisionLayer::empty()
+        });
+    }
+    let width = |l: &Loader, name: &str, cols: usize| -> Result<usize> {
+        let t = l.tensor(name)?;
+        if t.dims.len() != 2 || t.dims[0] != cols as u64 || t.dims[1] == 0 || t.dims[1] > u64::from(MAX_VISION_FF) {
+            return fail(format!("tensor '{name}' has an unexpected shape"));
+        }
+        Ok(t.dims[1] as usize)
+    };
+    let h0 = width(l, "mm.0.weight", merged)?;
+    let h1 = width(l, "mm.1.weight", h0)?;
+    m.merger_in = l.linear("mm.0", h0, merged, false)?;
+    m.merger_mid = l.linear("mm.1", h1, h0, false)?;
+    m.merger_out = l.linear("mm.2", out_dim, h1, false)?;
     Ok(m)
 }
 
@@ -1112,6 +1238,11 @@ impl Projector {
             ProjectorKind::Inkling2V => {
                 if c.architecture != Architecture::Inkling2 || c.mtp {
                     return fail("an inkling2v projector is for Inkling 2 models");
+                }
+            }
+            ProjectorKind::MuseGlimmer => {
+                if c.architecture != Architecture::Glimmer {
+                    return fail("a muse-glimmer-1.5 projector is for Muse Glimmer models");
                 }
             }
         }

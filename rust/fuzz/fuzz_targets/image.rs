@@ -29,6 +29,7 @@ fuzz_target!(|data: &[u8]| {
             std: [0.5; 3],
             round_half_even: even,
             pad,
+            glimmer: false,
         };
         let (planes, w, h) = image::preprocess(&img, &p);
         assert!(w % align == 0 && h % align == 0 && w * h <= p.max_pixels && planes.len() == 3 * w * h);

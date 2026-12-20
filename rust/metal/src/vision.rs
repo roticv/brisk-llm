@@ -202,7 +202,7 @@ fn attention_blocks(d: usize) -> Option<(usize, usize, usize)> {
 
 struct Kernels {
     /// The matrix product for F32, F16 and Q8_0 weights.
-    gemm: [Retained<Pipeline>; 3],
+    gemm: [Retained<Pipeline>; 4],
     attention: Retained<Pipeline>,
     kv_half: Retained<Pipeline>,
     layer_norm: Retained<Pipeline>,
@@ -216,6 +216,7 @@ struct Kernels {
     mul_rows: Retained<Pipeline>,
     pool: Retained<Pipeline>,
     merge: Retained<Pipeline>,
+    merge_channels: Retained<Pipeline>,
 }
 
 /// The GPU encoder of one projector's model.
@@ -229,6 +230,8 @@ pub struct VisionEncoder {
     post_w: Option<Buf>,
     post_b: Option<Buf>,
     merger_in: Option<GpuLinear>,
+    /// Muse Glimmer: the adapter's middle layer.
+    merger_mid: Option<GpuLinear>,
     merger_out: GpuLinear,
     /// Inkling's pre-block LayerNorm.
     pre_ln: Option<(Buf, Buf)>,
@@ -276,7 +279,7 @@ impl VisionEncoder {
                 .map_err(|e| fail(format!("pipeline for vit_gemm: {}", describe(&e))))
         };
         let k = Kernels {
-            gemm: [gemm(0)?, gemm(1)?, gemm(2)?],
+            gemm: [gemm(0)?, gemm(1)?, gemm(2)?, gemm(3)?],
             attention: {
                 // specialised for this model's heads (a placeholder size when the flash kernel does not take them)
                 let (qb, kb, _) = attention_blocks(model.config.head_dim()).unwrap_or((32, 16, 0));
@@ -315,6 +318,7 @@ impl VisionEncoder {
             mul_rows: pipeline("vit_mul_rows")?,
             pool: pipeline("vit_pool")?,
             merge: pipeline("vit_merge")?,
+            merge_channels: pipeline("vit_merge_channels")?,
         };
         let floats = |v: &Floats| copy(&device, v.as_ptr().cast(), v.len() * 4);
         let maybe = |v: &Floats| -> Result<Option<Buf>> { if v.is_empty() { Ok(None) } else { floats(v).map(Some) } };
@@ -325,9 +329,12 @@ impl VisionEncoder {
                 Weight::Quant(m) if m.format == WeightFormat::Q8_0 => {
                     (copy(&device, m.bytes.as_ptr(), m.rows * m.row_bytes())?, 2, l.cols / 32)
                 }
+                Weight::Quant(m) if m.format == WeightFormat::Q4_1 => {
+                    (copy(&device, m.bytes.as_ptr(), m.rows * m.row_bytes())?, 3, l.cols / 32)
+                }
                 Weight::Quant(m) => {
                     return Err(fail(format!(
-                        "the GPU encoder takes F32, F16 and Q8_0 weights, not {:?}",
+                        "the GPU encoder takes F32, F16, Q8_0 and Q4_1 weights, not {:?}",
                         m.format
                     )));
                 }
@@ -402,6 +409,7 @@ impl VisionEncoder {
             post_w: maybe(&model.post_ln_weight)?,
             post_b: maybe(&model.post_ln_bias)?,
             merger_in: opt_linear(&model.merger_in)?,
+            merger_mid: opt_linear(&model.merger_mid)?,
             merger_out: linear(&model.merger_out)?,
             pre_ln: pair(&model.pre_ln_weight, &model.pre_ln_bias)?,
             patch_norms,
@@ -604,6 +612,7 @@ impl ImageEncoder for VisionEncoder {
             ProjectorKind::Qwen3VlMerger => self.encode_qwen(pixels),
             ProjectorKind::Gemma4V | ProjectorKind::Inkling2V => self.encode_vit(pixels),
             ProjectorKind::Gemma4UV => self.encode_uv(pixels),
+            ProjectorKind::MuseGlimmer => self.encode_glimmer(pixels),
         }
     }
 }
@@ -822,7 +831,17 @@ impl VisionEncoder {
 
     /// One block of Gemma 4 (RMS norms, mode 1 rotation, unscaled scores) or Inkling (LayerNorms, mode 2).
     #[allow(clippy::too_many_arguments)]
-    fn vit_block(&self, e: &Encoder, l: &GpuLayer, b: &BlockBuffers, n: usize, gemma: bool) {
+    /// With `windows` (Muse Glimmer's window layers), attention runs within each
+    /// (first row, count) of consecutive rows instead of over all n.
+    fn vit_block(
+        &self,
+        e: &Encoder,
+        l: &GpuLayer,
+        b: &BlockBuffers,
+        n: usize,
+        gemma: bool,
+        windows: &[(usize, usize)],
+    ) {
         let c = &self.model.config;
         let embd = c.embedding_dim as usize;
         let heads = c.head_count as usize;
@@ -898,21 +917,26 @@ impl VisionEncoder {
             qb: qb as u32,
             kb: kb as u32,
         };
-        e.setComputePipelineState(&self.k.kv_half);
-        set(e, &b.qkv, 0, 0);
-        set(e, &b.k_half, 0, 1);
-        set(e, &b.v_half, 0, 2);
-        bytes(e, &ap, 3);
-        threads(e, n * embd);
-        e.setComputePipelineState(&self.k.attention);
-        set(e, &b.qkv, 0, 0);
-        set(e, &b.attended, 0, 1);
-        bytes(e, &ap, 2);
-        set(e, &b.k_half, 0, 3);
-        set(e, &b.v_half, 0, 4);
-        // SAFETY: a length the kernel's carving needs, within the device's limit (32 KB).
-        unsafe { e.setThreadgroupMemoryLength_atIndex(mem, 0) };
-        groups(e, n.div_ceil(qb), heads, 1, qb * 4);
+        let all = [(0usize, n)];
+        for &(first, count) in if windows.is_empty() { &all[..] } else { windows } {
+            // (k and v as halves, [head][key][d]: each window's own region of count rows)
+            let wp = AttnParams { n: count as u32, ..ap };
+            e.setComputePipelineState(&self.k.kv_half);
+            set(e, &b.qkv, first * 3 * embd * 4, 0);
+            set(e, &b.k_half, first * embd * 2, 1);
+            set(e, &b.v_half, first * embd * 2, 2);
+            bytes(e, &wp, 3);
+            threads(e, count * embd);
+            e.setComputePipelineState(&self.k.attention);
+            set(e, &b.qkv, first * 3 * embd * 4, 0);
+            set(e, &b.attended, first * embd * 4, 1);
+            bytes(e, &wp, 2);
+            set(e, &b.k_half, first * embd * 2, 3);
+            set(e, &b.v_half, first * embd * 2, 4);
+            // SAFETY: a length the kernel's carving needs, within the device's limit (32 KB).
+            unsafe { e.setThreadgroupMemoryLength_atIndex(mem, 0) };
+            groups(e, count.div_ceil(qb), heads, 1, qb * 4);
+        }
         self.linear(e, &l.out, At(&b.attended, 0), n, At(&b.projected, 0), embd);
         if let Some(s) = &l.ls1 {
             self.mul_rows(e, &b.projected, s, embd, n * embd);
@@ -1040,7 +1064,7 @@ impl VisionEncoder {
                 self.layer_norm_dim(e, At(&x0, 0), At(&b.hidden, 0), w, bias, rows, embd, c.eps);
             }
             for l in &self.layers {
-                self.vit_block(e, l, &b, rows, gemma);
+                self.vit_block(e, l, &b, rows, gemma, &[]);
             }
             if gemma {
                 e.setComputePipelineState(&self.k.pool);
@@ -1085,6 +1109,113 @@ impl VisionEncoder {
                 self.unary(e, &self.k.gelu_erf, &hidden2, out_rows * m_in.rows);
                 self.linear(e, &self.merger_out, At(&hidden2, 0), out_rows, At(&result, 0), out_dim);
             }
+        })?;
+        Ok(Embeddings {
+            data: Self::read(&result, out_rows * out_dim),
+            width: px / k,
+            height: py / k,
+            dim: out_dim,
+            bidirectional: c.bidirectional(),
+        })
+    }
+
+    /// muse-glimmer-1.5: the patches and their positions in the window order, the
+    /// ViT (window attention but on the global layers), the final LayerNorm, the
+    /// channel merge read back in raster order, and the three-layer MLP.
+    fn encode_glimmer(&mut self, pixels: &Pixels) -> Result<Embeddings> {
+        let model = Arc::clone(&self.model);
+        let c = &model.config;
+        let g = vit::gather_muse_glimmer(&model, pixels)?;
+        let (px, py) = (g.px, g.py);
+        let n = px * py;
+        let embd = c.embedding_dim as usize;
+        let ff = c.feed_forward_dim as usize;
+        // The patches and the positions in the window order (both per token, so the
+        // projection and the sum run in that order too); `rows` maps a raster index
+        // to its row in it.
+        let patch_dim = g.patches.len() / n;
+        let mut patches = vec![0.0f32; n * patch_dim];
+        let mut positions = vec![0.0f32; n * embd];
+        let mut rows = vec![0u32; n];
+        for (i, &t) in g.order.iter().enumerate() {
+            let t = t as usize;
+            patches[i * patch_dim..(i + 1) * patch_dim].copy_from_slice(&g.patches[t * patch_dim..(t + 1) * patch_dim]);
+            positions[i * embd..(i + 1) * embd].copy_from_slice(&g.adds[0][t * embd..(t + 1) * embd]);
+            rows[t] = i as u32;
+        }
+        drop(g.patches);
+        let patches_b = copy(&self.device, patches.as_ptr().cast(), patches.len() * 4)?;
+        let positions_b = copy(&self.device, positions.as_ptr().cast(), positions.len() * 4)?;
+        let rows_b = copy(&self.device, rows.as_ptr().cast(), rows.len() * 4)?;
+        drop((patches, positions));
+        let b = BlockBuffers {
+            hidden: self.make(n * embd * 4)?,
+            normed: self.make(n * embd * 4)?,
+            qkv: self.make(n * 3 * embd * 4)?,
+            attended: self.make(n * embd * 4)?,
+            projected: self.make(n * embd * 4)?,
+            up: self.make(n * ff * 4)?,
+            gate: self.make(16)?,
+            k_half: self.make(n * embd * 2)?,
+            v_half: self.make(n * embd * 2)?,
+            angles: copy(&self.device, g.angles.as_ptr().cast(), g.angles.len() * 4)?,
+        };
+        let k = c.merge as usize;
+        let out_rows = (px / k) * (py / k);
+        let out_dim = c.output_dim as usize;
+        let merged = self.make(out_rows * c.merged_dim() * 4)?;
+        let (m_in, m_mid) = match (&self.merger_in, &self.merger_mid) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return Err(fail("vision: the Muse Glimmer adapter is incomplete")),
+        };
+        let h0 = self.make(out_rows * m_in.rows * 4)?;
+        let h1 = self.make(out_rows * m_mid.rows * 4)?;
+        let result = self.make(out_rows * out_dim * 4)?;
+        let x0 = self.make(n * embd * 4)?;
+        let (pre_w, pre_b) = self
+            .pre_ln
+            .as_ref()
+            .ok_or_else(|| fail("vision: no pre-block LayerNorm"))?;
+        let (post_w, post_b) = match (&self.post_w, &self.post_b) {
+            (Some(w), Some(bias)) => (w, bias),
+            _ => return Err(fail("vision: no final LayerNorm")),
+        };
+        let layers = self.layers.len();
+        self.run(n, |e| {
+            self.linear(e, &self.patch, At(&patches_b, 0), n, At(&x0, 0), embd);
+            self.add_at(e, At(&x0, 0), &positions_b, n * embd);
+            self.layer_norm_dim(e, At(&x0, 0), At(&b.hidden, 0), pre_w, pre_b, n, embd, c.eps);
+            for (i, l) in self.layers.iter().enumerate() {
+                let windows: &[(usize, usize)] = if vit::glimmer_global(i, layers) {
+                    &[]
+                } else {
+                    &g.windows
+                };
+                self.vit_block(e, l, &b, n, false, windows);
+            }
+            self.layer_norm_dim(e, At(&b.hidden, 0), At(&b.normed, 0), post_w, post_b, n, embd, c.eps);
+            e.setComputePipelineState(&self.k.merge_channels);
+            set(e, &b.normed, 0, 0);
+            set(e, &merged, 0, 1);
+            bytes(
+                e,
+                &PoolParams {
+                    px: px as u32,
+                    py: py as u32,
+                    k: k as u32,
+                    dim: embd as u32,
+                    scale: 1.0,
+                    has_std: 0,
+                },
+                2,
+            );
+            set(e, &rows_b, 0, 3);
+            threads(e, out_rows * c.merged_dim());
+            self.linear(e, m_in, At(&merged, 0), out_rows, At(&h0, 0), m_in.rows);
+            self.unary(e, &self.k.gelu_erf, &h0, out_rows * m_in.rows);
+            self.linear(e, m_mid, At(&h0, 0), out_rows, At(&h1, 0), m_mid.rows);
+            self.unary(e, &self.k.gelu_erf, &h1, out_rows * m_mid.rows);
+            self.linear(e, &self.merger_out, At(&h1, 0), out_rows, At(&result, 0), out_dim);
         })?;
         Ok(Embeddings {
             data: Self::read(&result, out_rows * out_dim),

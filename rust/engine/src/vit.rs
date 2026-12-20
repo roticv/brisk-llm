@@ -26,6 +26,17 @@
 //!   dropped, each 2 x 2 block of patches concatenated (rows of the block,
 //!   then columns) and projected by a two-layer exact-erf GELU MLP.
 //!
+//! - **muse-glimmer-1.5**: 14 x 14 patches projected by the two temporal
+//!   kernels summed (a still image is two identical frames), plus the learned
+//!   32 x 32 positions resized as Inkling's; the patches regrouped into 32 x 32
+//!   windows (window by window, each in raster order); a LayerNorm; pre-norm
+//!   blocks with biased q/k/v, 2D rotary positions as Inkling's (column + 1,
+//!   row + 1), attention within each window except on every fourth layer and
+//!   the last (all patches), an exact-erf GELU MLP; a final LayerNorm. The
+//!   patches back in raster order, each 2 x 2 block concatenated channel by
+//!   channel (the four patches' values of a channel together) and projected by
+//!   a three-layer MLP, exact-erf GELU after the first two.
+//!
 //! `gather_*` lay out each kind's inputs (patches, the rows added to them, the
 //! rotary angles), shared with the GPU encoder.
 
@@ -115,6 +126,10 @@ pub struct Gathered {
     /// The patch grid.
     pub px: usize,
     pub py: usize,
+    /// Muse Glimmer: the patches' order in the blocks (raster index of each
+    /// token) and the windows' (first token, count) in it; empty otherwise.
+    pub order: Vec<u32>,
+    pub windows: Vec<(usize, usize)>,
 }
 
 /// The patches of `pixels` in raster order, each value mapped by `f`.
@@ -191,6 +206,8 @@ pub fn gather_gemma4v(model: &VisionModel, pixels: &Pixels) -> Result<Gathered> 
         angles,
         px,
         py,
+        order: Vec::new(),
+        windows: Vec::new(),
     })
 }
 
@@ -205,6 +222,8 @@ pub fn gather_gemma4uv(model: &VisionModel, pixels: &Pixels) -> Result<Gathered>
         angles: Vec::new(),
         px,
         py,
+        order: Vec::new(),
+        windows: Vec::new(),
     })
 }
 
@@ -216,6 +235,28 @@ pub fn gather_inkling2v(model: &VisionModel, pixels: &Pixels) -> Result<Gathered
     let c = &model.config;
     let p = c.patch_size as usize;
     let (px, py) = (pixels.width / p, pixels.height / p);
+    let positions = resized_positions(model, px, py);
+    let mut xs = vec![0u32];
+    let mut ys = vec![0u32];
+    for t in 0..px * py {
+        xs.push((t % px) as u32 + 1);
+        ys.push((t / px) as u32 + 1);
+    }
+    Ok(Gathered {
+        patches: raster_patches(pixels, p, |v| v),
+        adds: vec![positions],
+        angles: angles_2d(&xs, &ys, c.head_dim(), c.rope_base),
+        px,
+        py,
+        order: Vec::new(),
+        windows: Vec::new(),
+    })
+}
+
+/// The learned side x side positions resized to a px x py grid (raster order):
+/// ggml's bilinear interpolation with half-pixel centres.
+fn resized_positions(model: &VisionModel, px: usize, py: usize) -> Vec<f32> {
+    let c = &model.config;
     let embd = c.embedding_dim as usize;
     let side = c.position_side as usize;
     let table = model.position.as_slice();
@@ -250,19 +291,49 @@ pub fn gather_inkling2v(model: &VisionModel, pixels: &Pixels) -> Result<Gathered
             }
         }
     }
-    let mut xs = vec![0u32];
-    let mut ys = vec![0u32];
-    for t in 0..px * py {
-        xs.push((t % px) as u32 + 1);
-        ys.push((t / px) as u32 + 1);
+    positions
+}
+
+/// muse-glimmer-1.5: raw patches and the resized positions (raster order), the
+/// window order of the blocks (side x side windows, row by row; each window's
+/// patches in raster order) and the angles of the tokens in that order (column
+/// + 1, row + 1).
+pub fn gather_muse_glimmer(model: &VisionModel, pixels: &Pixels) -> Result<Gathered> {
+    check_pixels(model, pixels)?;
+    let c = &model.config;
+    let p = c.patch_size as usize;
+    let (px, py) = (pixels.width / p, pixels.height / p);
+    let win = c.position_side as usize;
+    let mut order = Vec::with_capacity(px * py);
+    let mut windows = Vec::new();
+    for wy in 0..py.div_ceil(win) {
+        for wx in 0..px.div_ceil(win) {
+            let first = order.len();
+            for y in wy * win..((wy + 1) * win).min(py) {
+                for x in wx * win..((wx + 1) * win).min(px) {
+                    order.push((y * px + x) as u32);
+                }
+            }
+            windows.push((first, order.len() - first));
+        }
     }
+    let xs: Vec<u32> = order.iter().map(|&t| t % px as u32 + 1).collect();
+    let ys: Vec<u32> = order.iter().map(|&t| t / px as u32 + 1).collect();
     Ok(Gathered {
         patches: raster_patches(pixels, p, |v| v),
-        adds: vec![positions],
+        adds: vec![resized_positions(model, px, py)],
         angles: angles_2d(&xs, &ys, c.head_dim(), c.rope_base),
         px,
         py,
+        order,
+        windows,
     })
+}
+
+/// Whether Muse Glimmer's layer `l` of `layers` attends over all patches
+/// (every fourth layer and the last) rather than within windows.
+pub fn glimmer_global(l: usize, layers: usize) -> bool {
+    l + 1 == layers || (l + 1) % 4 == 0
 }
 
 /// Gemma 4's 3 x 3 (merge x merge) average pooling of a px x py grid of rows
@@ -300,6 +371,30 @@ pub fn merge_blocks(x: &[f32], px: usize, py: usize, k: usize, embd: usize) -> V
                     let src = ((by * k + dy) * px + bx * k + dx) * embd;
                     let dst = ((by * ox + bx) * k * k + dy * k + dx) * embd;
                     out[dst..dst + embd].copy_from_slice(&x[src..src + embd]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Muse Glimmer's merge: each 2 x 2 block of patches (raster order) into one
+/// row of embd x 4, channel c's four values together (the block's rows in
+/// order, each row's columns in order): out[4 c + 2 dy + dx].
+pub fn merge_channels(x: &[f32], px: usize, py: usize, k: usize, embd: usize) -> Vec<f32> {
+    let (ox, oy) = (px / k, py / k);
+    let kk = k * k;
+    let mut out = vec![0.0f32; ox * oy * kk * embd];
+    for by in 0..oy {
+        for bx in 0..ox {
+            let dst = &mut out[(by * ox + bx) * kk * embd..][..kk * embd];
+            for dy in 0..k {
+                for dx in 0..k {
+                    let s = dy * k + dx;
+                    let src = &x[((by * k + dy) * px + bx * k + dx) * embd..][..embd];
+                    for (c, &v) in src.iter().enumerate() {
+                        dst[c * kk + s] = v;
+                    }
                 }
             }
         }
@@ -389,6 +484,7 @@ impl Encoder {
         n: usize,
         angles: &[f32],
         mode: RopeMode,
+        windows: &[(usize, usize)],
         s: &mut BlockScratch,
     ) {
         let c = &model.config;
@@ -440,7 +536,22 @@ impl Encoder {
             });
         }
         let scale = if gemma { 1.0 } else { 1.0 / (d as f32).sqrt() };
-        self.attention(&s.qkv, n, embd, heads, scale, &mut s.vt, &mut s.attended);
+        if windows.is_empty() {
+            self.attention(&s.qkv, n, embd, heads, scale, &mut s.vt, &mut s.attended);
+        } else {
+            // each window's tokens are consecutive rows: attention within each
+            for &(first, count) in windows {
+                self.attention(
+                    &s.qkv[first * 3 * embd..(first + count) * 3 * embd],
+                    count,
+                    embd,
+                    heads,
+                    scale,
+                    &mut s.vt,
+                    &mut s.attended[first * embd..(first + count) * embd],
+                );
+            }
+        }
         self.linear(&layer.out, &s.attended, n, &mut s.projected);
         if !layer.ls1.is_empty() {
             self.scale_rows(&mut s.projected, n, embd, &layer.ls1);
@@ -494,7 +605,16 @@ impl Encoder {
         }
         let mut s = BlockScratch::new(n, embd, c.feed_forward_dim as usize, true);
         for layer in &model.layers {
-            self.vit_block(model, layer, &mut hidden, n, &g.angles, RopeMode::NeoxHalves, &mut s);
+            self.vit_block(
+                model,
+                layer,
+                &mut hidden,
+                n,
+                &g.angles,
+                RopeMode::NeoxHalves,
+                &[],
+                &mut s,
+            );
         }
         drop(s);
         let k = c.merge as usize;
@@ -593,6 +713,7 @@ impl Encoder {
                 n + 1,
                 &g.angles,
                 RopeMode::NormalHalves,
+                &[],
                 &mut s,
             );
         }
@@ -607,6 +728,92 @@ impl Encoder {
         let out_dim = c.output_dim as usize;
         let mut data = vec![0.0f32; rows * out_dim];
         self.linear(&model.merger_out, &mid, rows, &mut data);
+        Ok(Embeddings {
+            data,
+            width: px / k,
+            height: py / k,
+            dim: out_dim,
+            bidirectional: c.bidirectional(),
+        })
+    }
+}
+
+impl Encoder {
+    pub(crate) fn encode_muse_glimmer(&self, model: &VisionModel, pixels: &Pixels) -> Result<Embeddings> {
+        let c = &model.config;
+        let g = gather_muse_glimmer(model, pixels)?;
+        let (px, py) = (g.px, g.py);
+        let n = px * py;
+        let embd = c.embedding_dim as usize;
+        let mut x = vec![0.0f32; n * embd];
+        self.linear(&model.patch, &g.patches, n, &mut x);
+        drop(g.patches);
+        for add in &g.adds {
+            self.add_into(&mut x, add);
+        }
+        // into the window order, then the LayerNorm (row by row: the two commute)
+        let mut ordered = vec![0.0f32; n * embd];
+        for (i, &t) in g.order.iter().enumerate() {
+            let t = t as usize;
+            ordered[i * embd..(i + 1) * embd].copy_from_slice(&x[t * embd..(t + 1) * embd]);
+        }
+        let mut hidden = x;
+        self.layer_norm(
+            &ordered,
+            n,
+            embd,
+            &model.pre_ln_weight,
+            &model.pre_ln_bias,
+            c.eps,
+            &mut hidden,
+        );
+        drop(ordered);
+        let mut s = BlockScratch::new(n, embd, c.feed_forward_dim as usize, false);
+        let layers = model.layers.len();
+        for (l, layer) in model.layers.iter().enumerate() {
+            let windows: &[(usize, usize)] = if glimmer_global(l, layers) { &[] } else { &g.windows };
+            self.vit_block(
+                model,
+                layer,
+                &mut hidden,
+                n,
+                &g.angles,
+                RopeMode::NormalHalves,
+                windows,
+                &mut s,
+            );
+        }
+        drop(s);
+        // the final LayerNorm, back into raster order
+        let mut normed = vec![0.0f32; n * embd];
+        self.layer_norm(
+            &hidden,
+            n,
+            embd,
+            &model.post_ln_weight,
+            &model.post_ln_bias,
+            c.eps,
+            &mut normed,
+        );
+        for (i, &t) in g.order.iter().enumerate() {
+            let t = t as usize;
+            hidden[t * embd..(t + 1) * embd].copy_from_slice(&normed[i * embd..(i + 1) * embd]);
+        }
+        drop(normed);
+        let k = c.merge as usize;
+        let merged = merge_channels(&hidden, px, py, k, embd);
+        drop(hidden);
+        let rows = (px / k) * (py / k);
+        let mut a = vec![0.0f32; rows * model.merger_in.rows];
+        self.linear(&model.merger_in, &merged, rows, &mut a);
+        drop(merged);
+        self.gelu_erf_all(&mut a);
+        let mut b = vec![0.0f32; rows * model.merger_mid.rows];
+        self.linear(&model.merger_mid, &a, rows, &mut b);
+        self.gelu_erf_all(&mut b);
+        let out_dim = c.output_dim as usize;
+        let mut data = vec![0.0f32; rows * out_dim];
+        self.linear(&model.merger_out, &b, rows, &mut data);
         Ok(Embeddings {
             data,
             width: px / k,
@@ -710,6 +917,9 @@ pub fn test_model(kind: crate::vision::ProjectorKind, half: bool, seed: u64) -> 
     let (patch, merge, side, layers, base, eps) = match kind {
         ProjectorKind::Gemma4V => (2u32, 3u32, 40u32, 2u32, 100.0f32, 1e-6f32),
         ProjectorKind::Gemma4UV => (6, 1, 10, 0, 100.0, 1e-6),
+        // Muse Glimmer: 3 x 3-patch windows; five layers, so window layers, a fourth
+        // (global) and a last (global) one
+        ProjectorKind::MuseGlimmer => (2, 2, 3, 5, 10000.0, 1e-5),
         _ => (2, 2, 3, 2, 10000.0, 1e-5),
     };
     let config = VisionConfig {
@@ -752,6 +962,7 @@ pub fn test_model(kind: crate::vision::ProjectorKind, half: bool, seed: u64) -> 
         post_ln_weight: Floats::EMPTY,
         post_ln_bias: Floats::EMPTY,
         merger_in: Linear::NONE,
+        merger_mid: Linear::NONE,
         merger_out: Linear::NONE,
         owned: Vec::new(),
         keep_alive: None,
@@ -759,7 +970,7 @@ pub fn test_model(kind: crate::vision::ProjectorKind, half: bool, seed: u64) -> 
     };
     let side = side as usize;
     m.position = match kind {
-        ProjectorKind::Inkling2V => g.floats(side * side * embd, 1.0, 0.0),
+        ProjectorKind::Inkling2V | ProjectorKind::MuseGlimmer => g.floats(side * side * embd, 1.0, 0.0),
         _ => g.floats(2 * side * embd, 1.0, 0.0),
     };
     if kind == ProjectorKind::Gemma4UV {
@@ -772,8 +983,14 @@ pub fn test_model(kind: crate::vision::ProjectorKind, half: bool, seed: u64) -> 
     }
     if kind == ProjectorKind::Inkling2V {
         m.class = g.floats(embd, 1.0, 0.0);
+    }
+    if matches!(kind, ProjectorKind::Inkling2V | ProjectorKind::MuseGlimmer) {
         m.pre_ln_weight = g.floats(embd, 0.5, 1.0);
         m.pre_ln_bias = g.floats(embd, 0.2, 0.0);
+    }
+    if kind == ProjectorKind::MuseGlimmer {
+        m.post_ln_weight = g.floats(embd, 0.5, 1.0);
+        m.post_ln_bias = g.floats(embd, 0.2, 0.0);
     }
     if gemma {
         m.std_bias = g.floats(embd, 0.2, 0.0);
@@ -800,14 +1017,20 @@ pub fn test_model(kind: crate::vision::ProjectorKind, half: bool, seed: u64) -> 
         } else {
             l.ln1_bias = g.floats(embd, 0.2, 0.0);
             l.ln2_bias = g.floats(embd, 0.2, 0.0);
-            l.ls1 = g.floats(embd, 0.5, 1.0);
-            l.ls2 = g.floats(embd, 0.5, 1.0);
+            if kind == ProjectorKind::Inkling2V {
+                l.ls1 = g.floats(embd, 0.5, 1.0);
+                l.ls2 = g.floats(embd, 0.5, 1.0);
+            }
         }
         m.layers.push(l);
     }
     if kind == ProjectorKind::Inkling2V {
         m.merger_in = g.linear(32, embd * 4, false, None);
         m.merger_out = g.linear(8, 32, false, None);
+    } else if kind == ProjectorKind::MuseGlimmer {
+        m.merger_in = g.linear(32, embd * 4, false, None);
+        m.merger_mid = g.linear(24, 32, false, None);
+        m.merger_out = g.linear(8, 24, false, None);
     } else {
         m.merger_out = g.linear(8, embd, false, None);
     }
@@ -911,8 +1134,10 @@ mod tests {
         v
     }
 
-    /// The ViT blocks, plainly: tokens at (x, y) for the rotation.
-    fn blocks(m: &VisionModel, hs: &mut [Vec<f64>], pos: &[(f64, f64)], gemma: bool) {
+    /// The ViT blocks, plainly: tokens at (x, y) for the rotation. With `window`
+    /// (Muse Glimmer's side), a token attends only to those of its own window
+    /// (positions (x - 1, y - 1) divided by it) except on the global layers.
+    fn blocks(m: &VisionModel, hs: &mut [Vec<f64>], pos: &[(f64, f64)], gemma: bool, window: Option<usize>) {
         let c = &m.config;
         let (embd, heads) = (c.embedding_dim as usize, c.head_count as usize);
         let d = embd / heads;
@@ -923,7 +1148,12 @@ mod tests {
             RopeMode::NormalHalves
         };
         let n = hs.len();
-        for l in &m.layers {
+        let cell = |t: usize, win: usize| {
+            let (x, y) = pos[t];
+            ((x as usize - 1) / win, (y as usize - 1) / win)
+        };
+        for (li, l) in m.layers.iter().enumerate() {
+            let windowed = window.filter(|_| !glimmer_global(li, m.layers.len()));
             let norm = |x: &[f64], w: &Floats, b: &Floats| {
                 if gemma {
                     rms(x, w.as_slice(), eps)
@@ -955,7 +1185,10 @@ mod tests {
             for hh in 0..heads {
                 for i in 0..n {
                     let s: Vec<f64> = (0..n)
-                        .map(|j| (0..d).map(|r| q[i][hh * d + r] * k[j][hh * d + r]).sum::<f64>() * scale)
+                        .map(|j| match windowed {
+                            Some(win) if cell(i, win) != cell(j, win) => f64::NEG_INFINITY,
+                            _ => (0..d).map(|r| q[i][hh * d + r] * k[j][hh * d + r]).sum::<f64>() * scale,
+                        })
                         .collect();
                     let mx = s.iter().cloned().fold(f64::MIN, f64::max);
                     let e: Vec<f64> = s.iter().map(|v| (v - mx).exp()).collect();
@@ -1025,7 +1258,7 @@ mod tests {
                         pos.push((x as f64, y as f64));
                     }
                 }
-                blocks(m, &mut hs, &pos, true);
+                blocks(m, &mut hs, &pos, true, None);
                 for by in 0..gy / k {
                     for bx in 0..gx / k {
                         let mut v = vec![0.0; embd];
@@ -1058,6 +1291,51 @@ mod tests {
                     }
                 }
             }
+            ProjectorKind::MuseGlimmer => {
+                let mut hs = Vec::new();
+                let mut pos = Vec::new();
+                for y in 0..gy {
+                    for x in 0..gx {
+                        let mut e = apply(&m.patch, &patch_vec(px, w, h, p, x, y, |v| v));
+                        let fy = ((y as f64 + 0.5) * side as f64 / gy as f64 - 0.5).max(0.0);
+                        let fx = ((x as f64 + 0.5) * side as f64 / gx as f64 - 0.5).max(0.0);
+                        let (y0, x0) = (fy.floor() as usize, fx.floor() as usize);
+                        let (y1, x1) = ((y0 + 1).min(side - 1), (x0 + 1).min(side - 1));
+                        let (dy, dx) = (fy - y0 as f64, fx - x0 as f64);
+                        for i in 0..embd {
+                            let t = |yy: usize, xx: usize| table[(yy * side + xx) * embd + i] as f64;
+                            e[i] += t(y0, x0) * (1.0 - dx) * (1.0 - dy)
+                                + t(y0, x1) * dx * (1.0 - dy)
+                                + t(y1, x0) * (1.0 - dx) * dy
+                                + t(y1, x1) * dx * dy;
+                        }
+                        hs.push(layer_norm(&e, &m.pre_ln_weight, &m.pre_ln_bias, eps));
+                        pos.push((x as f64 + 1.0, y as f64 + 1.0));
+                    }
+                }
+                blocks(m, &mut hs, &pos, false, Some(side));
+                let hs: Vec<Vec<f64>> = hs
+                    .iter()
+                    .map(|e| layer_norm(e, &m.post_ln_weight, &m.post_ln_bias, eps))
+                    .collect();
+                for by in 0..gy / k {
+                    for bx in 0..gx / k {
+                        // channel by channel: the block's k^2 values of each channel together
+                        let mut cat = vec![0.0; embd * k * k];
+                        for dy in 0..k {
+                            for dx in 0..k {
+                                let t = (by * k + dy) * gx + bx * k + dx;
+                                for (ch, &v) in hs[t].iter().enumerate() {
+                                    cat[ch * k * k + dy * k + dx] = v;
+                                }
+                            }
+                        }
+                        let a: Vec<f64> = apply(&m.merger_in, &cat).into_iter().map(gelu_erf64).collect();
+                        let b: Vec<f64> = apply(&m.merger_mid, &a).into_iter().map(gelu_erf64).collect();
+                        out.extend(apply(&m.merger_out, &b));
+                    }
+                }
+            }
             _ => {
                 let mut hs = vec![m.class.as_slice().iter().map(|&v| v as f64).collect::<Vec<f64>>()];
                 let mut pos = vec![(0.0, 0.0)];
@@ -1085,7 +1363,7 @@ mod tests {
                     .iter()
                     .map(|e| layer_norm(e, &m.pre_ln_weight, &m.pre_ln_bias, eps))
                     .collect();
-                blocks(m, &mut hs, &pos, false);
+                blocks(m, &mut hs, &pos, false, None);
                 for by in 0..gy / k {
                     for bx in 0..gx / k {
                         let mut cat = Vec::new();
@@ -1123,10 +1401,12 @@ mod tests {
             (ProjectorKind::Gemma4V, 12, 12, 2, 2),
             (ProjectorKind::Gemma4UV, 18, 12, 3, 2),
             (ProjectorKind::Inkling2V, 8, 12, 2, 3),
+            // 8 x 6 patches in 3 x 3 windows (the last column and row partial), merged to 4 x 3
+            (ProjectorKind::MuseGlimmer, 16, 12, 4, 3),
         ] {
             for half in [false, true] {
                 let m = test_model(kind, half, 7);
-                let range = if kind == ProjectorKind::Inkling2V {
+                let range = if matches!(kind, ProjectorKind::Inkling2V | ProjectorKind::MuseGlimmer) {
                     (-1.0, 1.0)
                 } else {
                     (0.0, 1.0)
@@ -1142,7 +1422,10 @@ mod tests {
                     let got = Encoder::new(threads).encode(&m, &p).unwrap();
                     assert_eq!((got.width, got.height, got.dim), (tw, th, 8), "{kind:?}");
                     // (a gemma4v whose output is not E2B's or E4B's width is bidirectional)
-                    assert_eq!(got.bidirectional, kind != ProjectorKind::Inkling2V);
+                    assert_eq!(
+                        got.bidirectional,
+                        !matches!(kind, ProjectorKind::Inkling2V | ProjectorKind::MuseGlimmer)
+                    );
                     for (i, (&g, &r)) in got.data.iter().zip(&want).enumerate() {
                         assert!(
                             (g as f64 - r).abs() < 3e-4 * (1.0 + r.abs()),

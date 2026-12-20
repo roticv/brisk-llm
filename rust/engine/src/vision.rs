@@ -40,6 +40,11 @@ pub enum ProjectorKind {
     /// Inkling 2: a ViT with a class token, learned positions resized to the
     /// patch grid and 2D rotary positions; 2 x 2 patches merged and projected.
     Inkling2V,
+    /// Muse Glimmer 1.5: a ViT with learned positions resized to the patch
+    /// grid, 2D rotary positions and attention within 32 x 32-patch windows
+    /// (all patches on every fourth layer and the last); 2 x 2 patches merged
+    /// and projected by a three-layer MLP.
+    MuseGlimmer,
 }
 
 impl ProjectorKind {
@@ -50,6 +55,7 @@ impl ProjectorKind {
             ProjectorKind::Gemma4V => "gemma4v",
             ProjectorKind::Gemma4UV => "gemma4uv",
             ProjectorKind::Inkling2V => "inkling2v",
+            ProjectorKind::MuseGlimmer => "muse-glimmer-1.5",
         }
     }
 }
@@ -226,8 +232,10 @@ pub struct VisionModel {
     pub post_ln_weight: Floats,
     pub post_ln_bias: Floats,
     /// The projector: Qwen's and Inkling's two-layer GELU MLP over merged
-    /// patches; Gemma 4's single projection is `merger_out` (merger_in NONE).
+    /// patches; Gemma 4's single projection is `merger_out` (merger_in NONE);
+    /// Muse Glimmer's three layers have `merger_mid` between them (NONE otherwise).
     pub merger_in: Linear,
+    pub merger_mid: Linear,
     pub merger_out: Linear,
     pub owned: Vec<Box<[f32]>>,
     pub keep_alive: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -541,6 +549,7 @@ impl Encoder {
             ProjectorKind::Gemma4V => self.encode_gemma4v(model, pixels),
             ProjectorKind::Gemma4UV => self.encode_gemma4uv(model, pixels),
             ProjectorKind::Inkling2V => self.encode_inkling2v(model, pixels),
+            ProjectorKind::MuseGlimmer => self.encode_muse_glimmer(model, pixels),
         }
     }
 
@@ -956,6 +965,7 @@ pub fn test_model(half: bool, seed: u64) -> VisionModel {
         post_ln_weight,
         post_ln_bias,
         merger_in,
+        merger_mid: Linear::NONE,
         merger_out,
         owned: g.owned,
         keep_alive: Some(Arc::new(g.halves)),

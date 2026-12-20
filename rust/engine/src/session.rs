@@ -1250,6 +1250,14 @@ impl Session {
             // SAFETY: eval_image's rows, n of embd floats for this batch.
             let rows = unsafe { std::slice::from_raw_parts(self.input_rows, n * embd) };
             self.hidden[..n * embd].copy_from_slice(rows);
+            if c.embedding_norm {
+                // Muse Glimmer normalises an image's rows as it does token embeddings
+                for t in 0..n {
+                    let p = self.hidden[t * embd..].as_mut_ptr();
+                    // SAFETY: normalised in place, a row of embd floats.
+                    unsafe { rms_norm_raw(p, embd, &[], c.rms_epsilon, p) };
+                }
+            }
         } else {
             for t in 0..n {
                 let h = &mut self.hidden[t * embd..(t + 1) * embd];
@@ -1595,7 +1603,13 @@ impl Engine for Session {
         let embd = c.embedding_dim as usize;
         let n = image.width * image.height;
         let mrope = matches!(c.architecture, Architecture::Qwen35 | Architecture::Qwen4);
-        if !(mrope || matches!(c.architecture, Architecture::Gemma4 | Architecture::Inkling2)) || c.mtp {
+        if !(mrope
+            || matches!(
+                c.architecture,
+                Architecture::Gemma4 | Architecture::Inkling2 | Architecture::Glimmer
+            ))
+            || c.mtp
+        {
             return fail("this model does not take image input");
         }
         if mrope && c.rope_sections.iter().all(|&s| s == 0) {

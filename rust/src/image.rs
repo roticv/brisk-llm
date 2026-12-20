@@ -146,6 +146,9 @@ pub struct Preprocess {
     /// right) to whole merged patches with the raw value -1, and normalised
     /// on the 0-255 scale: (v - 255 mean) / (255 std).
     pub pad: bool,
+    /// Muse Glimmer: stretched (Lanczos) to the grid of merged patches whose
+    /// shape is nearest the image's, of at most max_pixels / align^2 of them.
+    pub glimmer: bool,
 }
 
 /// The resized size: each side rounded to a multiple of `align` (halves to
@@ -153,6 +156,9 @@ pub struct Preprocess {
 /// floored (over) or ceiled (under) to multiples. llama.cpp's
 /// `calc_size_preserved_ratio`, in its float arithmetic.
 pub fn target_size(width: usize, height: usize, p: &Preprocess) -> (usize, usize) {
+    if p.glimmer {
+        return glimmer_grid(width, height, p.align, p.max_pixels / (p.align * p.align));
+    }
     if p.pad {
         let (w, h) = content_size(width, height, p);
         return (w.next_multiple_of(p.align), h.next_multiple_of(p.align));
@@ -169,6 +175,44 @@ pub fn content_size(width: usize, height: usize, p: &Preprocess) -> (usize, usiz
     } else {
         (width, height)
     }
+}
+
+/// Muse Glimmer's size (llama.cpp's `muse_glimmer_grid_size`, after
+/// transformers' get_aspect_ratio_preserving_size): of the grids at the floor
+/// and ceiling of the image's size in `unit` cells (scaled down to at most
+/// `max_tokens` cells), the one within the cap whose height / width is nearest
+/// the image's, the larger on a tie.
+fn glimmer_grid(width: usize, height: usize, unit: usize, max_tokens: usize) -> (usize, usize) {
+    let mut nph = height as f64 / unit as f64;
+    let mut npw = width as f64 / unit as f64;
+    let ratio = if nph > 0.0 { npw / nph } else { 1.0 };
+    if nph * npw > max_tokens as f64 {
+        nph = (max_tokens as f64 / ratio).sqrt();
+        npw = nph * ratio;
+    }
+    let target = height as f64 / width as f64;
+    let mut best: Option<(i64, i64, f64)> = None;
+    for h in [nph.floor() as i64, nph.ceil() as i64] {
+        for w in [npw.floor() as i64, npw.ceil() as i64] {
+            if h < 1 || w < 1 || h * w > max_tokens as i64 {
+                continue;
+            }
+            let d = (h as f64 / w as f64 - target).abs();
+            let better = match best {
+                None => true,
+                Some((bh, bw, bd)) => d < bd || (d == bd && h * w > bh * bw),
+            };
+            if better {
+                best = Some((h, w, d));
+            }
+        }
+    }
+    let (h, w) = match best {
+        Some((h, w, _)) => (h, w),
+        // no candidate under the cap: rounded and clamped
+        None => ((nph.round() as i64).max(1), (npw.round() as i64).max(1)),
+    };
+    (w as usize * unit, h as usize * unit)
 }
 
 /// llama.cpp's `calc_size_preserved_ratio` (no longest edge).
@@ -204,6 +248,46 @@ fn calc_size(
 /// Pillow's resampling filters, by their support (llama.cpp's `resize_pillow`).
 const PRECISION_BITS: u32 = 32 - 8 - 2;
 
+/// The resampling filters (Pillow's, as llama.cpp's `resize_pillow`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    Bicubic,
+    Lanczos,
+}
+
+impl Filter {
+    fn support(self) -> f64 {
+        match self {
+            Filter::Bicubic => 2.0,
+            Filter::Lanczos => 3.0,
+        }
+    }
+
+    fn weight(self, x: f64) -> f64 {
+        match self {
+            Filter::Bicubic => bicubic(x),
+            Filter::Lanczos => lanczos(x),
+        }
+    }
+}
+
+/// Lanczos-3: sinc(x) sinc(x / 3) on [-3, 3).
+fn lanczos(x: f64) -> f64 {
+    let sinc = |v: f64| {
+        if v == 0.0 {
+            1.0
+        } else {
+            let pv = v * std::f64::consts::PI;
+            pv.sin() / pv
+        }
+    };
+    if (-3.0..3.0).contains(&x) {
+        sinc(x) * sinc(x / 3.0)
+    } else {
+        0.0
+    }
+}
+
 fn bicubic(x: f64) -> f64 {
     let a = -0.5;
     let x = x.abs();
@@ -218,10 +302,10 @@ fn bicubic(x: f64) -> f64 {
 
 /// Per output pixel: the first input pixel, the count, and the fixed-point
 /// weights (ksize per output).
-fn weights(in_size: usize, out_size: usize) -> (Vec<(usize, usize)>, Vec<i32>, usize) {
+fn weights(in_size: usize, out_size: usize, filter: Filter) -> (Vec<(usize, usize)>, Vec<i32>, usize) {
     let scale = in_size as f64 / out_size as f64;
     let filterscale = scale.max(1.0);
-    let support = 2.0 * filterscale;
+    let support = filter.support() * filterscale;
     let ksize = support.ceil() as usize * 2 + 1;
     let mut bounds = Vec::with_capacity(out_size);
     let mut pre = vec![0.0f64; out_size * ksize];
@@ -233,7 +317,7 @@ fn weights(in_size: usize, out_size: usize) -> (Vec<(usize, usize)>, Vec<i32>, u
         let count = xmax.saturating_sub(xmin);
         let mut ww = 0.0;
         for x in 0..count {
-            let w = bicubic((x as f64 + xmin as f64 - center + 0.5) * ss);
+            let w = filter.weight((x as f64 + xmin as f64 - center + 0.5) * ss);
             pre[xx * ksize + x] = w;
             ww += w;
         }
@@ -258,9 +342,14 @@ fn clip8(v: i64) -> u8 {
 
 /// A Pillow-compatible bicubic resize (horizontal pass, then vertical, 8-bit between).
 pub fn resize(img: &Rgb, width: usize, height: usize) -> Rgb {
+    resize_with(img, width, height, Filter::Bicubic)
+}
+
+/// A Pillow-compatible resize with `filter` (horizontal pass, then vertical, 8-bit between).
+pub fn resize_with(img: &Rgb, width: usize, height: usize, filter: Filter) -> Rgb {
     let mut cur = img.clone();
     if width != img.width {
-        let (bounds, kk, ksize) = weights(img.width, width);
+        let (bounds, kk, ksize) = weights(img.width, width, filter);
         let mut out = vec![0u8; width * img.height * 3];
         for y in 0..img.height {
             let src = &cur.data[y * img.width * 3..(y + 1) * img.width * 3];
@@ -285,7 +374,7 @@ pub fn resize(img: &Rgb, width: usize, height: usize) -> Rgb {
         };
     }
     if height != img.height {
-        let (bounds, kk, ksize) = weights(img.height, height);
+        let (bounds, kk, ksize) = weights(img.height, height, filter);
         let row = cur.width * 3;
         let mut out = vec![0u8; row * height];
         let mut acc = vec![0i64; row];
@@ -329,7 +418,8 @@ pub fn preprocess(img: &Rgb, p: &Preprocess) -> (Vec<f32>, usize, usize) {
         return pad(img, p);
     }
     let (w, h) = target_size(img.width, img.height, p);
-    let resized = resize(img, w, h);
+    let filter = if p.glimmer { Filter::Lanczos } else { Filter::Bicubic };
+    let resized = resize_with(img, w, h, filter);
     (normalize(&resized, p), w, h)
 }
 
@@ -376,6 +466,7 @@ mod tests {
             std: [0.5; 3],
             round_half_even: true,
             pad: false,
+            glimmer: false,
         }
     }
 
@@ -430,6 +521,7 @@ mod tests {
             max_pixels: 4096 * 1600,
             round_half_even: false,
             pad: true,
+            glimmer: false,
             ..qwen()
         };
         assert_eq!(target_size(320, 240, &ink), (320, 240));
@@ -448,6 +540,7 @@ mod tests {
             max_pixels: 1 << 20,
             round_half_even: false,
             pad: true,
+            glimmer: false,
             ..qwen()
         };
         let img = Rgb {
@@ -588,5 +681,42 @@ mod tests {
             }
         }
         !c
+    }
+
+    #[test]
+    fn glimmer_grids_are_llama_cpps() {
+        // (image, llama.cpp's resized size): 28-pixel cells, at most 1,024 of them
+        let p = Preprocess {
+            align: 28,
+            min_pixels: 0,
+            max_pixels: 1024 * 28 * 28,
+            mean: [0.5; 3],
+            std: [0.5; 3],
+            round_half_even: false,
+            pad: false,
+            glimmer: true,
+        };
+        for ((w, h), want) in [
+            ((640, 360), (644, 364)),
+            ((320, 240), (336, 252)),
+            ((2600, 1800), (1064, 728)),
+            ((160, 400), (168, 420)),
+        ] {
+            assert_eq!(target_size(w, h, &p), want, "{w} x {h}");
+        }
+    }
+
+    #[test]
+    fn lanczos_keeps_a_flat_image_flat() {
+        let img = Rgb {
+            width: 37,
+            height: 23,
+            data: vec![123; 37 * 23 * 3],
+        };
+        for (w, h) in [(28, 56), (84, 28), (37, 23)] {
+            let out = resize_with(&img, w, h, Filter::Lanczos);
+            assert_eq!((out.width, out.height), (w, h));
+            assert!(out.data.iter().all(|&v| v == 123), "{w} x {h}");
+        }
     }
 }

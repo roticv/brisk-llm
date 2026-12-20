@@ -4016,12 +4016,12 @@ impl Session {
             p.bytes(&embd32, 3);
             p.bytes(&c.embedding_scale, 4);
             p.threads_2d(embd / 32, n, 32);
-            if c.embedding_norm {
-                // Muse Glimmer: the embeddings RMS-normalised (no weight), in place, as floats
-                // (a batch's norms otherwise write only their half copy, for the tiles).
-                self.encode_norm(p, x, &self.embedding_ones, x_a, n, embd, 0, 0, true);
-            }
         } // else eval_batch copied the image's rows into x
+        if c.embedding_norm {
+            // Muse Glimmer: the embeddings, or an image's rows, RMS-normalised (no weight), in
+            // place, as floats (a batch's norms otherwise write only their half copy, for the tiles).
+            self.encode_norm(p, x, &self.embedding_ones, x_a, n, embd, 0, 0, true);
+        }
 
         if c.ple_dim != 0 {
             // Per-layer embedding inputs (Gemma 4): the projected input embedding, scaled and
@@ -4944,7 +4944,13 @@ impl Engine for Session {
         let embd = c.embedding_dim as usize;
         let n = image.width * image.height;
         let mrope = self.s.rope_pos.is_some();
-        if !(mrope || matches!(c.architecture, Architecture::Gemma4 | Architecture::Inkling2)) || c.mtp {
+        if !(mrope
+            || matches!(
+                c.architecture,
+                Architecture::Gemma4 | Architecture::Inkling2 | Architecture::Glimmer
+            ))
+            || c.mtp
+        {
             return Err(fail("this model does not take image input"));
         }
         if n == 0 || image.rows.len() != n * embd {

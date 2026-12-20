@@ -9,12 +9,12 @@ using namespace metal;
 
 // c[i * ldc + r] (+)= alpha * sum_k a[i * lda + k] * w(r, k) + bias[r], for i < n, r < rows, over
 // `batches` independent products (grid z) whose operands are batch_* elements apart.
-// w(r, k): w[r * ldw + k] (rows), or w[k * ldw + r] (transposed); F32, F16, or Q8_0 rows
+// w(r, k): w[r * ldw + k] (rows), or w[k * ldw + r] (transposed); F32, F16, or Q8_0 / Q4_1 rows
 // of k / 32 blocks (ldw in blocks; not transposed).
 struct GemmParams {
     uint n, rows, k;
     uint lda, ldw, ldc;
-    uint w_kind;  // 0 F32, 1 F16, 2 Q8_0
+    uint w_kind;  // 0 F32, 1 F16, 2 Q8_0, 3 Q4_1
     uint w_transposed;
     uint has_bias;
     uint accumulate;
@@ -29,7 +29,7 @@ constant uint BM = 64;  // rows of a (tokens) per threadgroup
 constant uint BN = 64;  // rows of w (outputs) per threadgroup
 constant uint BK = 32;
 
-// The weights' type, fixed per pipeline: 0 F32, 1 F16, 2 Q8_0.
+// The weights' type, fixed per pipeline: 0 F32, 1 F16, 2 Q8_0, 3 Q4_1 (ldw in blocks for both).
 constant uint W_KIND [[function_constant(0)]];
 
 struct BlockQ8_0 {
@@ -37,11 +37,24 @@ struct BlockQ8_0 {
     char qs[32];
 };
 
+// 32 values: d q + m, the low nibbles values 0-15, the high ones 16-31.
+struct BlockQ4_1 {
+    half d;
+    half m;
+    uchar qs[16];
+};
+
 inline float weight_at(device const uchar* w, constant GemmParams& p, uint r, uint k) {
     if (W_KIND == 2) {
         device const BlockQ8_0* row = (device const BlockQ8_0*)w + (ulong)r * p.ldw;
         device const BlockQ8_0& b = row[k / 32];
         return float(b.d) * float(b.qs[k % 32]);
+    }
+    if (W_KIND == 3) {
+        device const BlockQ4_1& b = ((device const BlockQ4_1*)w + (ulong)r * p.ldw)[k / 32];
+        const uint j = k % 32;
+        const uint q = j < 16 ? (b.qs[j] & 0xF) : (b.qs[j - 16] >> 4);
+        return float(b.d) * float(q) + float(b.m);
     }
     const ulong at = p.w_transposed ? (ulong)k * p.ldw + r : (ulong)r * p.ldw + k;
     if (W_KIND == 1) {
@@ -65,7 +78,11 @@ kernel void vit_gemm(device const float* a [[buffer(0)]], device const uchar* w 
     const uint i0 = tg.y * BM, r0 = tg.x * BN;
     a += (ulong)tg.z * p.batch_a;
     c += (ulong)tg.z * p.batch_c;
-    device const uchar* wb = w + (ulong)tg.z * p.batch_w * (W_KIND == 0 ? 4 : W_KIND == 1 ? 2 : sizeof(BlockQ8_0));
+    device const uchar* wb = w + (ulong)tg.z * p.batch_w *
+                                         (W_KIND == 0   ? 4
+                                          : W_KIND == 1 ? 2
+                                          : W_KIND == 2 ? sizeof(BlockQ8_0)
+                                                        : sizeof(BlockQ4_1));
     const uint si = (sg / 2) * 32, sr = (sg % 2) * 32;
     simdgroup_float8x8 acc[4][4];
     for (uint x = 0; x < 4; ++x) {
@@ -75,7 +92,7 @@ kernel void vit_gemm(device const float* a [[buffer(0)]], device const uchar* w 
     }
     const uint lr = tid / 2, lk = (tid % 2) * 16;  // the row and the 16 k this thread loads
     const bool vec_a = p.lda % 4 == 0;
-    const bool vec_w = !p.w_transposed && (W_KIND == 2 || p.ldw % 4 == 0);
+    const bool vec_w = !p.w_transposed && (W_KIND >= 2 || p.ldw % 4 == 0);
     for (uint k0 = 0; k0 < p.k; k0 += BK) {
         {
             const uint gi = i0 + lr, gk = k0 + lk;
@@ -110,6 +127,14 @@ kernel void vit_gemm(device const float* a [[buffer(0)]], device const uchar* w 
                     const float d = float(b.d);
                     for (uint q = 0; q < 16; ++q) {
                         bs[(lk + q) * BN + lr] = half(d * float(b.qs[gk % 32 + q]));
+                    }
+                } else if (W_KIND == 3) {
+                    // this thread's 16 values: the block's low nibbles (gk % 32 == 0) or its high ones
+                    device const BlockQ4_1& b = ((device const BlockQ4_1*)wb)[(ulong)gr * p.ldw + gk / 32];
+                    const float d = float(b.d), m = float(b.m);
+                    const uint shift = gk % 32 == 0 ? 0 : 4;
+                    for (uint q = 0; q < 16; ++q) {
+                        bs[(lk + q) * BN + lr] = half(d * float((b.qs[q] >> shift) & 0xF) + m);
                     }
                 } else if (W_KIND == 1) {
                     device const half4* src = (device const half4*)((device const half*)wb + (ulong)gr * p.ldw + gk);
@@ -588,6 +613,23 @@ kernel void vit_pool(device const float* x [[buffer(0)]], device float* out [[bu
         v = (v - bias[e]) * std_scale[e];
     }
     out[gid] = v;
+}
+
+// Muse Glimmer's merge: each k x k block of a px x py grid (raster order)
+// into one row of dim x k^2, channel c's k^2 values together (block rows in
+// order, each row's columns in order); the grid's rows are read through
+// `rows` (raster index -> row of x: the blocks ran in window order).
+kernel void vit_merge_channels(device const float* x [[buffer(0)]], device float* out [[buffer(1)]],
+                               constant PoolParams& p [[buffer(2)]], device const uint* rows [[buffer(3)]],
+                               uint gid [[thread_position_in_grid]]) {
+    const uint ox = p.px / p.k, oy = p.py / p.k, kk = p.k * p.k;
+    if (gid >= ox * oy * kk * p.dim) {
+        return;
+    }
+    const uint part = gid % kk, c = (gid / kk) % p.dim, o = gid / (kk * p.dim);
+    const uint bx = o % ox, by = o / ox, dy = part / p.k, dx = part % p.k;
+    const uint raster = (by * p.k + dy) * p.px + bx * p.k + dx;
+    out[gid] = x[(ulong)rows[raster] * p.dim + c];
 }
 
 // Inkling's merge: each k x k block of a px x py grid of rows concatenated
