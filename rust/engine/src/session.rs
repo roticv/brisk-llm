@@ -31,11 +31,12 @@ pub const SNAPSHOT_STEPS: usize = 8;
 /// Checkpoints of the recurrent states kept (`Engine::checkpoint`): the newest.
 pub const CHECKPOINTS: usize = 4;
 
-/// Whether sliding caches of `ring` positions, at `current`, still hold the
-/// `window` positions before `position` (they hold the latest `ring`): Inkling's
-/// checkpoint there is usable.
-pub fn ink_window_held(position: usize, current: usize, window: usize, ring: usize) -> bool {
-    position.saturating_sub(window) >= current.saturating_sub(ring)
+/// Whether sliding caches of `ring` positions still hold the `window` positions
+/// before `position`, `top` positions having been written since the session last
+/// started over (the rings hold the latest `ring` of them; a rollback does not
+/// lower `top`): a checkpoint there is usable.
+pub fn ink_window_held(position: usize, top: usize, window: usize, ring: usize) -> bool {
+    position.saturating_sub(window) >= top.saturating_sub(ring)
 }
 
 /// A matrix and the rows its product goes to (stride: the matrix's rows).
@@ -1746,5 +1747,25 @@ impl Engine for Session {
 
     fn profile(&self) -> Option<Profile> {
         Some(self.profile)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ink_window_held;
+
+    #[test]
+    fn a_checkpoint_is_held_while_the_rings_keep_its_window() {
+        // Inkling on the GPU: a 1,024-position window in rings of 1,536.
+        let (window, ring) = (1024, 1536);
+        // 1,625 positions written; a checkpoint at 1,192 still has its window (rows from 168 on).
+        assert!(ink_window_held(1192, 1625, window, ring));
+        // One at 888 does not: rows 0-88 were overwritten by 1,536-1,624, even when a
+        // rollback to 1,192 and a few tokens left the session at 1,217 (the old check
+        // compared against that and took the checkpoint).
+        assert!(!ink_window_held(888, 1625, window, ring));
+        assert!(ink_window_held(888, 1217, window, ring));
+        // Before the rings wrap every checkpoint is held.
+        assert!(ink_window_held(100, 1536, window, ring));
     }
 }

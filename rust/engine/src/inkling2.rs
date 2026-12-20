@@ -67,6 +67,9 @@ pub(crate) struct State {
     hist: usize,
     /// Positions a sliding slot's cache holds (a ring), and a full slot's.
     ring: usize,
+    /// The positions written since the session last started over: the rings
+    /// hold the latest `ring` of them, which bounds how far back a rollback goes.
+    top: usize,
     full: usize,
     /// Channels of a slot's convolutions: K, V, the attention output, the MoE output.
     channels: usize,
@@ -135,6 +138,7 @@ impl State {
             hist: taps - 1 + SNAPSHOT_STEPS,
             // A batch writes its keys before attending: the window plus a batch.
             ring: max_context.min(c.sliding_window as usize + MAX_BATCH),
+            top: 0,
             full: max_context,
             channels: 2 * kvdim + 2 * embd,
             keys: (0..slots).map(|_| Vec::new()).collect(),
@@ -186,6 +190,7 @@ impl State {
         for h in &mut self.conv {
             h.fill(0.0);
         }
+        self.top = 0;
     }
 
     /// A completed-block buffer (grown on first use).
@@ -968,6 +973,9 @@ impl Session {
             return fail("inkling2: the session has no state");
         };
         let result = self.inkling_forward(&mut st, tokens, all_logits);
+        if result.is_ok() {
+            st.top = st.top.max(self.position + tokens.len());
+        }
         self.inkling = Some(st);
         result?;
         self.position += tokens.len();
@@ -1094,11 +1102,12 @@ impl Session {
         }
         if self.position - position > SNAPSHOT_STEPS || position == 0 {
             let window = self.model.config.sliding_window as usize;
-            let current = self.position;
             if let Some(st) = self.inkling.as_mut() {
-                let ring = st.ring;
+                // (judged from the highest position written, not the current one: after an
+                // earlier rollback the rings still hold rows written past it)
+                let (ring, top) = (st.ring, st.top);
                 let usable = self.checkpoints.iter().rev().find(|c| {
-                    c.position <= position && c.position > 0 && ink_window_held(c.position, current, window, ring)
+                    c.position <= position && c.position > 0 && ink_window_held(c.position, top, window, ring)
                 });
                 if let Some(c) = usable {
                     st.conv.clone_from(&c.state);

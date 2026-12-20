@@ -518,12 +518,14 @@ impl Session {
             let c = &self.model.config;
             let window = c.sliding_window as usize;
             let ring = self.max_context.min(window + MAX_BATCH);
-            let current = self.position;
+            // (judged from the highest position written, not the current one: after an
+            // earlier rollback the rings still hold rows written past it)
+            let top = self.ring_top;
             let usable = self
                 .checkpoints
                 .iter()
                 .rev()
-                .find(|(at, _)| *at <= position && *at > 0 && ink_window_held(*at, current, window, ring));
+                .find(|(at, _)| *at <= position && *at > 0 && ink_window_held(*at, top, window, ring));
             if let Some((at, saved)) = usable {
                 let history = &self.ink().history;
                 // SAFETY: the checkpoint holds the buffer's bytes, taken from it (no command
@@ -536,6 +538,7 @@ impl Session {
             // SAFETY: the buffer's own contents (no command buffer is in flight between batches).
             unsafe { std::ptr::write_bytes(contents::<u8>(history), 0, length(history)) };
             self.position = 0;
+            self.ring_top = 0;
             return;
         }
         self.position = position;
