@@ -118,7 +118,8 @@ impl Engine {
         let (kv, draft) = {
             let c = model::parse_config(file).map_err(fail)?;
             let n = context_for(&c);
-            let drafter = crate::draft::bytes(draft, n);
+            // (the projector, if any, counted beside a drafter)
+            let drafter = crate::draft::bytes(draft, n) + self.projector.as_ref().map_or(0, |p| p.bytes);
             let kv = resolve_kv(file, &c, gpu, n, kv, drafter, "serve").map_err(fail)?;
             (kv, crate::draft::resolve(draft, &self.path, file, &c, gpu, n, kv))
         };

@@ -137,6 +137,8 @@ pub fn serve(options: Options, metal: Option<MetalBackend>) -> Result<(), Fail> 
         }
         Some(Arc::new(p))
     };
+    // (before load: its memory check counts the projector)
+    engine.projector = projector.clone();
     let context = engine.load(
         options.threads,
         options.gpu,
@@ -146,7 +148,6 @@ pub fn serve(options: Options, metal: Option<MetalBackend>) -> Result<(), Fail> 
         options.draft_tokens,
         projector.is_some(),
     )?;
-    engine.projector = projector.clone();
     let name = if options.name.is_empty() {
         basename_of(&options.model_path)
     } else {

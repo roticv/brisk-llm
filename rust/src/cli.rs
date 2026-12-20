@@ -720,7 +720,8 @@ fn cmd_generate(o: &GenerateOptions, metal: Option<MetalBackend>) -> Result<i32>
 
     // Room for the prompt, the answer, and a round of speculative guesses.
     let max_context = prompt_len + o.max_tokens + if o.draft_tokens != 0 { o.draft_tokens } else { 5 } + 1;
-    let drafter = crate::draft::bytes(&o.draft, max_context);
+    // (the projector, if any, counted beside a drafter: both take memory beside the model)
+    let drafter = crate::draft::bytes(&o.draft, max_context) + projector.as_ref().map_or(0, |p| p.bytes);
     let kv = resolve_kv(file, &config, o.gpu, max_context, o.kv, drafter, "generate").or_fail()?;
     let draft_spec = crate::draft::resolve(&o.draft, &o.model_path, file, &config, o.gpu, max_context, kv);
     let model = Arc::new(model::load(&files, !o.gpu).or_fail()?);
