@@ -186,9 +186,24 @@ pub fn estimate_memory_kv(
         let batch = 512;
         e.scratch += batch * (4 * embd + 2 * qdim + 2 * kvdim + ff) * f;
         e.scratch += batch * (embd + qdim + ff) * 2; // half copies
-        // the attention scores buffer: 256 threadgroups x 16 rows (scores + probabilities)
-        e.scratch += 256 * 16 * context * 6;
-        e.scratch += 8 * c.head_count as usize * context.div_ceil(128) * (c.head_dim as usize + 2) * f; // partials
+        // the attention scores buffer: 256 threadgroups (or one token block's over every
+        // split of the context, if more) x 16 rows (scores + probabilities) of at most
+        // 4096 positions (SCORE_CHUNK)
+        let splits = context.div_ceil(4096);
+        let groups = (0..layers)
+            .filter(|&l| c.layer_is_attention(l))
+            .map(|l| {
+                let rows = if c.head_dim_of(l) > 256 { 8 } else { 16 };
+                let group = (c.head_count / c.kv_head_count_of(l).max(1)) as usize;
+                c.kv_head_count_of(l) as usize * group.div_ceil(group.min(rows)) * splits
+            })
+            .max()
+            .unwrap_or(0)
+            .max(256);
+        e.scratch += groups * 16 * context.min(4096) * 6;
+        // partials: the small kernel's, or the batched kernel's 16 rows a threadgroup
+        e.scratch +=
+            (8 * c.head_count as usize * context.div_ceil(128)).max(groups * 16) * (c.head_dim as usize + 2) * f;
         e.scratch += 64 * vocab * f;
         if c.ple_dim != 0 {
             e.scratch += batch * c.ple_dim as usize * layers * f * 3;

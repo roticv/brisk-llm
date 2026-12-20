@@ -105,6 +105,8 @@ pub struct AttentionParams {
     /// The small kernel's splits start here: the window start of the batch's first token,
     /// a multiple of 8 (0 without a window).
     pub base: u32,
+    /// The batched kernel: positions between a threadgroup's score rows (SCORE_CHUNK).
+    pub score_stride: u32,
 }
 
 /// --kv q8: kv_widen_q8's range (positions below `end` of every kv head).

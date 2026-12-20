@@ -172,6 +172,9 @@ struct AttentionParams {
     // The small kernel's splits start here (a multiple of 8 no later than the
     // window start of the batch's first token; 0 without a window).
     uint base;
+    // The batched kernel: a threadgroup's score rows are this many positions
+    // apart (they hold the positions from its first, at most this many).
+    uint score_stride;
 };
 
 // Whether sparse attention hides position `pos` from token t of the batch
@@ -2198,11 +2201,11 @@ kernel void attention(device const float* q [[buffer(0)]], device const half* k_
     const uint visible_last = min(max(p.position0 + t0 + tokens, p.span_end), split * p.chunk + p.chunk);
     device const half* keys = k_cache + (ulong)kv * p.max_context * p.head_dim;
     device const half* values = v_cache + (ulong)kv * p.max_context * p.head_dim;
-    // Score rows are indexed from pos0 so a split uses only `chunk` columns (one
-    // split: at most max_context, which a ring's window and batch fit). Each
+    // Score rows are indexed from pos0, score_stride apart: a split holds at most
+    // SCORE_CHUNK positions (the host splits longer spans). Each
     // threadgroup's region holds the float scores, then the probabilities as
     // halves for the value pass (6 bytes per entry).
-    const uint row_stride = p.splits > 1 ? p.chunk : p.max_context;
+    const uint row_stride = p.score_stride;
     device uchar* region = (device uchar*)scores + (ulong)tg * kMaxQueries * row_stride * 6;
     device float* sc = (device float*)region - pos0;
     device half* sch = (device half*)(region + (ulong)kMaxQueries * row_stride * 4) - pos0;

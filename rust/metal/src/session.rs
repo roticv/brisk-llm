@@ -61,6 +61,10 @@ const TERNARY_ROWS: usize = 8;
 const MAX_BATCH: usize = 512;
 /// Threadgroups per batched-attention dispatch, at most.
 const ATTENTION_GROUPS: usize = 256;
+/// The most positions a batched-attention threadgroup scores: a longer span is
+/// split into chunks of this many, their partial sums merged by attention_combine,
+/// so the scores buffer is sized by this rather than by the context.
+const SCORE_CHUNK: usize = 4096;
 
 /// A tensor on the GPU: a buffer and a byte offset into it.
 #[derive(Clone)]
@@ -1927,14 +1931,24 @@ impl Session {
         // as many of a kv head's query heads as fit (several threadgroups per kv head
         // when the group is larger) and as many tokens as fill the rows; the small
         // kernel takes 8 / (head size / 128) heads per threadgroup. Each threadgroup
-        // scores its 16 rows over the whole context, so a batch's attention is
-        // dispatched in token chunks of at most ATTENTION_GROUPS threadgroups and
-        // the scores buffer is sized for one dispatch: 16 x context x 6 bytes per
-        // threadgroup (float scores, half probabilities), 200 MB at 8192 tokens.
-        s.scores = self.make(ATTENTION_GROUPS * 16 * max_context * 6)?;
-        // Partials: SMALL_BATCH tokens x heads x splits, each head_dim + 2 floats.
+        // scores its 16 rows over at most SCORE_CHUNK positions (a longer span is
+        // split, the splits' partial sums merged), so a batch's attention is
+        // dispatched in token chunks of at most ATTENTION_GROUPS threadgroups (or one
+        // token block's splits, if more) and the scores buffer is sized for one
+        // dispatch: 16 x SCORE_CHUNK x 6 bytes per threadgroup (float scores, half
+        // probabilities), 100 MB.
+        let groups = score_groups(c, max_context);
+        s.scores = self.make(groups * 16 * SCORE_CHUNK.min(max_context.div_ceil(8) * 8) * 6)?;
+        // Partials: the small kernel's SMALL_BATCH tokens x heads x splits, or the batched
+        // kernel's 16 query rows a threadgroup; each head_dim + 2 floats.
+        let widest_head = (0..self.layers.len())
+            .map(|l| c.head_dim_of(l) as usize)
+            .max()
+            .unwrap_or(0);
         s.partial = self.make(
-            SMALL_BATCH * c.head_count as usize * max_context.div_ceil(SMALL_CHUNK) * (c.head_dim as usize + 2) * 4,
+            (SMALL_BATCH * c.head_count as usize * max_context.div_ceil(SMALL_CHUNK)).max(groups * 16)
+                * (widest_head.max(c.head_dim as usize) + 2)
+                * 4,
         )?;
         s.logits = self.make(MAX_SCORED_TOKENS * c.vocab_size as usize * 4)?;
         if self.dense_small_tiles() {
@@ -3068,6 +3082,7 @@ impl Session {
             },
             listed: listed as u32,
             base: base as u32,
+            score_stride: SCORE_CHUNK as u32,
         };
         if small {
             p.pipeline(&self.k.attention_small_by_kind[kind]);
@@ -3103,8 +3118,18 @@ impl Session {
                 }
                 None => (s.k_cache.as_deref(), s.v_cache.as_deref(), cache_layer),
             };
-            // Token chunks of at most ATTENTION_GROUPS threadgroups, each reusing the scores buffer.
-            let per_block = kv_head_count * head_blocks;
+            // A threadgroup scores at most SCORE_CHUNK positions: a sliding layer's
+            // block spans its window and tokens (and a bidirectional image's batch);
+            // a longer span is split, the splits' partial sums merged below.
+            let fits = visible <= SCORE_CHUNK || (slides && window + n + 32 <= SCORE_CHUNK);
+            let (bsplits, bchunk) = if fits {
+                (1, chunk as usize)
+            } else {
+                (visible.div_ceil(SCORE_CHUNK), SCORE_CHUNK)
+            };
+            // Token chunks of at most ATTENTION_GROUPS threadgroups (or one token block's
+            // splits), each reusing the scores buffer.
+            let per_block = kv_head_count * head_blocks * bsplits;
             let chunk_tokens = 1.max(ATTENTION_GROUPS / per_block) * block_tokens_l;
             let mut t0 = 0;
             while t0 < n {
@@ -3112,11 +3137,17 @@ impl Session {
                 let mut cp = ap;
                 cp.n = chunk_n as u32;
                 cp.position0 = (self.position + t0) as u32;
+                cp.splits = bsplits as u32;
+                cp.chunk = bchunk as u32;
                 p.pipeline(&self.k.attention_by_kind[kind]);
                 p.set_at(s.q.as_deref(), t0 * qdim * 4, 0);
                 p.set_at(k_rows, rows_at, 1);
                 p.set_at(v_rows, rows_at, 2);
-                p.set_at(s.attended.as_deref(), t0 * qdim * 4, 3);
+                if bsplits > 1 {
+                    p.set_b(s.partial.as_deref(), 3);
+                } else {
+                    p.set_at(s.attended.as_deref(), t0 * qdim * 4, 3);
+                }
                 p.set_b(s.scores.as_deref(), 4);
                 p.bytes(&cp, 5);
                 p.set_at(s.attended_h.as_deref(), t0 * qdim * 2, 6);
@@ -3126,6 +3157,14 @@ impl Session {
                     p.set_b(s.scores.as_deref(), 7);
                 }
                 p.groups(chunk_n.div_ceil(block_tokens_l) * per_block, 128);
+                if bsplits > 1 {
+                    p.pipeline(&self.k.attention_combine);
+                    p.set_b(s.partial.as_deref(), 0);
+                    p.set_at(s.attended.as_deref(), t0 * qdim * 4, 1);
+                    p.bytes(&cp, 2);
+                    p.set_at(s.attended_h.as_deref(), t0 * qdim * 2, 3);
+                    p.groups((chunk_n * c.head_count as usize).div_ceil(4), 128);
+                }
                 t0 += chunk_tokens;
             }
         }
@@ -5092,4 +5131,16 @@ impl Engine for Session {
     fn set_hidden_sink(&mut self, sink: Option<HiddenSink>) {
         self.hidden_sink = sink;
     }
+}
+
+/// Threadgroups the scores buffer holds: a dispatch's ATTENTION_GROUPS, or one token
+/// block's threadgroups over every split of the longest span, if more.
+fn score_groups(c: &ModelConfig, max_context: usize) -> usize {
+    let splits = max_context.div_ceil(SCORE_CHUNK);
+    (0..c.layer_count as usize)
+        .filter(|&l| c.layer_is_attention(l))
+        .map(|l| c.kv_head_count_of(l) as usize * Session::batched_shape(c, l).1 * splits)
+        .max()
+        .unwrap_or(0)
+        .max(ATTENTION_GROUPS)
 }
