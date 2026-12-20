@@ -591,9 +591,14 @@ impl<'a> Pass<'a> {
         };
     }
 
-    /// Binds `b` at `offset` to slot `index` (none unbinds it).
+    /// Binds `b` at `offset` to slot `index` (none unbinds it; when validating,
+    /// binds the placeholder instead, as `pipeline` does).
     #[inline]
     fn set_at(&self, b: Option<&Buffer>, offset: usize, index: usize) {
+        let (b, offset) = match (b, self.placeholder) {
+            (None, Some(placeholder)) => (Some(placeholder), 0),
+            _ => (b, offset),
+        };
         // SAFETY: the session's buffers outlive the command buffer (each batch waits for
         // it), and every offset is within its buffer, as the kernels read it.
         unsafe { self.enc.setBuffer_offset_atIndex(b, offset, index) };
