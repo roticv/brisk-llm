@@ -1,8 +1,8 @@
 //! A vision encoder on the GPU (`VisionEncoder`): the same computation as
 //! `brisk_engine::vision`'s and `brisk_engine::vit`'s CPU encoders (Qwen's
-//! merger, Gemma 4's gemma4v and gemma4uv, Inkling's inkling2v), in float with
-//! the weights as the file has them (F32, F16, or Q8_0 dequantised as the
-//! tiles load), the kernels in `src/metal/vision.metal`. The weights are
+//! merger, Gemma 4's gemma4v and gemma4uv, Inkling's inkling2v, Muse Glimmer's), in
+//! float with the weights as the file has them (F32, F16, or Q8_0 and Q4_1 dequantised
+//! as the tiles load), the kernels in `src/metal/vision.metal`. The weights are
 //! copied into GPU buffers once, when the encoder starts; each image is one
 //! command buffer. The patches (and their positions) are gathered on the CPU.
 
@@ -161,9 +161,9 @@ struct PoolParams {
 /// A projection's weights on the GPU.
 pub(crate) struct GpuLinear {
     pub(crate) weight: Retained<Buffer>,
-    /// 0 F32, 1 F16, 2 Q8_0 (as the kernel takes them).
+    /// 0 F32, 1 F16, 2 Q8_0, 3 Q4_1 (as the kernel takes them).
     pub(crate) kind: u32,
-    /// Elements (or Q8_0 blocks) per row.
+    /// Elements (or blocks) per row.
     pub(crate) ldw: u32,
     pub(crate) bias: Option<Retained<Buffer>>,
     pub(crate) rows: usize,
@@ -227,7 +227,7 @@ fn attention_blocks(d: usize) -> Option<(usize, usize, usize)> {
 }
 
 struct Kernels {
-    /// The matrix product for F32, F16 and Q8_0 weights.
+    /// The matrix product for F32, F16, Q8_0 and Q4_1 weights (`gemm_pipelines`).
     gemm: [Retained<Pipeline>; 4],
     attention: Retained<Pipeline>,
     kv_half: Retained<Pipeline>,
@@ -290,21 +290,8 @@ impl VisionEncoder {
                 .newComputePipelineStateWithFunction_error(&function)
                 .map_err(|e| fail(format!("pipeline for {name}: {}", describe(&e))))
         };
-        let gemm = |kind: u32| -> Result<Retained<Pipeline>> {
-            let constants = MTLFunctionConstantValues::new();
-            // SAFETY: `kind` is a live u32, as the constant's type says; Metal copies it.
-            unsafe {
-                constants.setConstantValue_type_atIndex(NonNull::from(&kind).cast::<c_void>(), MTLDataType::UInt, 0)
-            };
-            let function = library
-                .newFunctionWithName_constantValues_error(&NSString::from_str("vit_gemm"), &constants)
-                .map_err(|e| fail(format!("vit_gemm specialisation: {}", describe(&e))))?;
-            device
-                .newComputePipelineStateWithFunction_error(&function)
-                .map_err(|e| fail(format!("pipeline for vit_gemm: {}", describe(&e))))
-        };
         let k = Kernels {
-            gemm: [gemm(0)?, gemm(1)?, gemm(2)?, gemm(3)?],
+            gemm: gemm_pipelines(&device, &library)?,
             attention: {
                 // specialised for this model's heads (a placeholder size when the flash kernel does not take them)
                 let (qb, kb, _) = attention_blocks(model.config.head_dim()).unwrap_or((32, 16, 0));
@@ -453,6 +440,72 @@ impl VisionEncoder {
     }
 }
 
+/// `vit_gemm` specialised for each weight kind (`GpuLinear::kind`).
+fn gemm_pipelines(device: &Device, library: &ProtocolObject<dyn MTLLibrary>) -> Result<[Retained<Pipeline>; 4]> {
+    let gemm = |kind: u32| -> Result<Retained<Pipeline>> {
+        let constants = MTLFunctionConstantValues::new();
+        // SAFETY: `kind` is a live u32, as the constant's type says; Metal copies it.
+        unsafe { constants.setConstantValue_type_atIndex(NonNull::from(&kind).cast::<c_void>(), MTLDataType::UInt, 0) };
+        let function = library
+            .newFunctionWithName_constantValues_error(&NSString::from_str("vit_gemm"), &constants)
+            .map_err(|e| fail(format!("vit_gemm specialisation: {}", describe(&e))))?;
+        device
+            .newComputePipelineStateWithFunction_error(&function)
+            .map_err(|e| fail(format!("pipeline for vit_gemm: {}", describe(&e))))
+    };
+    Ok([gemm(0)?, gemm(1)?, gemm(2)?, gemm(3)?])
+}
+
+/// c (n x rows, stride ldc) = a (n x l.cols) l^T + bias, with what `then` makes of the
+/// operands and results (a clamped projection's input and product clamped), on `gemm`
+/// (`gemm_pipelines`).
+#[allow(clippy::too_many_arguments)]
+fn encode_linear(
+    enc: &Encoder,
+    gemm: &[Retained<Pipeline>; 4],
+    l: &GpuLinear,
+    a: At,
+    n: usize,
+    c: At,
+    ldc: usize,
+    then: Then,
+) {
+    // (offsets in elements, of halves for a half operand)
+    let a_size = if then.half_in { 2 } else { 4 };
+    let c_size = if then.half_out { 2 } else { 4 };
+    enc.setComputePipelineState(&gemm[l.kind as usize]);
+    set(enc, a.0, a.1 * a_size, 0);
+    set(enc, &l.weight, 0, 1);
+    set(enc, c.0, c.1 * c_size, 2);
+    set(enc, l.bias.as_deref().unwrap_or(&l.weight), 0, 3);
+    let mut p = GemmParams::plain(
+        n,
+        l.rows,
+        l.cols,
+        l.cols,
+        l.ldw as usize,
+        ldc,
+        l.kind,
+        0,
+        l.bias.is_some() as u32,
+        1.0,
+        [0, 0, 0],
+    );
+    p.act = then.gelu as u32;
+    p.accumulate = then.add as u32;
+    p.a_half = then.half_in as u32;
+    p.c_half = then.half_out as u32;
+    if let Some(cl) = l.clamp {
+        p.clamp = 1;
+        p.in_lo = cl.in_min;
+        p.in_hi = cl.in_max;
+        p.out_lo = cl.out_min;
+        p.out_hi = cl.out_max;
+    }
+    bytes(enc, &p, 4);
+    groups(enc, l.rows.div_ceil(64), n.div_ceil(64), 1, 128);
+}
+
 pub(crate) fn copy(device: &Device, ptr: *const u8, bytes: usize) -> Result<Retained<Buffer>> {
     let Some(p) = NonNull::new(ptr.cast_mut().cast::<c_void>()) else {
         return Err(fail("an empty weight"));
@@ -515,40 +568,7 @@ impl VisionEncoder {
     /// `linear`, with what becomes of each product: stored, its GELU stored, or added to c.
     #[allow(clippy::too_many_arguments)]
     fn linear_then(&self, enc: &Encoder, l: &GpuLinear, a: At, n: usize, c: At, ldc: usize, then: Then) {
-        // (offsets in elements, of halves for a half operand)
-        let a_size = if then.half_in { 2 } else { 4 };
-        let c_size = if then.half_out { 2 } else { 4 };
-        enc.setComputePipelineState(&self.k.gemm[l.kind as usize]);
-        set(enc, a.0, a.1 * a_size, 0);
-        set(enc, &l.weight, 0, 1);
-        set(enc, c.0, c.1 * c_size, 2);
-        set(enc, l.bias.as_deref().unwrap_or(&l.weight), 0, 3);
-        let mut p = GemmParams::plain(
-            n,
-            l.rows,
-            l.cols,
-            l.cols,
-            l.ldw as usize,
-            ldc,
-            l.kind,
-            0,
-            l.bias.is_some() as u32,
-            1.0,
-            [0, 0, 0],
-        );
-        p.act = then.gelu as u32;
-        p.accumulate = then.add as u32;
-        p.a_half = then.half_in as u32;
-        p.c_half = then.half_out as u32;
-        if let Some(cl) = l.clamp {
-            p.clamp = 1;
-            p.in_lo = cl.in_min;
-            p.in_hi = cl.in_max;
-            p.out_lo = cl.out_min;
-            p.out_hi = cl.out_max;
-        }
-        bytes(enc, &p, 4);
-        groups(enc, l.rows.div_ceil(64), n.div_ceil(64), 1, 128);
+        encode_linear(enc, &self.k.gemm, l, a, n, c, ldc, then);
     }
 
     fn layer_norm(&self, enc: &Encoder, x: &Buffer, out: &Buffer, w: &Buffer, b: &Buffer, n: usize) {
@@ -1473,4 +1493,243 @@ struct BlockBuffers {
     k_half: Buf,
     v_half: Buf,
     angles: Buf,
+}
+
+#[cfg(test)]
+mod tests {
+    //! `vit_gemm` against a double-precision reference, for each weight kind and what
+    //! `Then` asks of the operands and results, on partial and whole tiles.
+
+    use brisk_kernels::half::{float_to_half, half_to_float};
+    use brisk_kernels::{BlockQ4_1, BlockQ8_0, quant};
+
+    use super::*;
+
+    /// A small deterministic generator (splitmix64).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * ((self.next() >> 40) as f32 / (1u64 << 24) as f32)
+        }
+    }
+
+    /// The value the kernel holds for `v` in its half tiles.
+    fn rounded(v: f32) -> f32 {
+        half_to_float(float_to_half(v))
+    }
+
+    /// erf as the kernel approximates it (Abramowitz and Stegun 7.1.26).
+    fn gelu(v: f64) -> f64 {
+        let x = (v * std::f64::consts::FRAC_1_SQRT_2).abs();
+        let t = 1.0 / (1.0 + 0.3275911 * x);
+        let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+        let erf = (1.0 - poly * (-x * x).exp()).copysign(v);
+        0.5 * v * (1.0 + erf)
+    }
+
+    /// Weights of `kind` (0 F32, 1 F16, 2 Q8_0, 3 Q4_1): their bytes, the values the kernel
+    /// multiplies (rounded to half), and the row stride it takes (elements or blocks).
+    fn weights(kind: u32, rows: usize, cols: usize, rng: &mut Rng) -> (Vec<u8>, Vec<f32>, usize) {
+        let count = rows * cols;
+        match kind {
+            0 | 1 => {
+                let values: Vec<f32> = (0..count).map(|_| rng.uniform(-0.2, 0.2)).collect();
+                let bytes = if kind == 0 {
+                    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+                } else {
+                    values.iter().flat_map(|&v| float_to_half(v).to_le_bytes()).collect()
+                };
+                (bytes, values.into_iter().map(rounded).collect(), cols)
+            }
+            _ => {
+                let block_bytes = if kind == 2 {
+                    size_of::<BlockQ8_0>()
+                } else {
+                    size_of::<BlockQ4_1>()
+                };
+                let mut bytes = vec![0u8; count / 32 * block_bytes];
+                for blk in bytes.chunks_exact_mut(block_bytes) {
+                    for b in blk.iter_mut() {
+                        *b = rng.next() as u8;
+                    }
+                    // sane scales: random bytes make inf/NaN halves
+                    blk[..2].copy_from_slice(&float_to_half(rng.uniform(0.002, 0.01)).to_le_bytes());
+                    if kind == 3 {
+                        blk[2..4].copy_from_slice(&float_to_half(rng.uniform(-0.08, 0.0)).to_le_bytes());
+                    }
+                }
+                let mut values = vec![0.0f32; count];
+                // SAFETY: `bytes` holds `count` values' blocks of the kind, `values` count floats;
+                // the blocks have byte alignment 2 at most and a Vec<u8> is at least 8-aligned.
+                unsafe {
+                    if kind == 2 {
+                        quant::dequantize_q8_0(bytes.as_ptr().cast(), values.as_mut_ptr(), count);
+                    } else {
+                        quant::dequantize_q4_1(bytes.as_ptr().cast(), values.as_mut_ptr(), count);
+                    }
+                }
+                (bytes, values.into_iter().map(rounded).collect(), cols / 32)
+            }
+        }
+    }
+
+    /// Runs one product of n x cols activations by rows x cols weights of `kind` with
+    /// `then`, and checks it; `clamp` clamps the input and the product as Gemma 4's do.
+    #[allow(clippy::too_many_arguments)]
+    fn check(
+        device: &Device,
+        queue: &Queue,
+        gemm: &[Retained<Pipeline>; 4],
+        kind: u32,
+        n: usize,
+        rows: usize,
+        cols: usize,
+        then: Then,
+        clamp: Option<Clamp>,
+    ) {
+        let what = format!(
+            "kind {kind}, {n} x {rows} x {cols}, gelu {} add {} half in {} half out {} clamp {}",
+            then.gelu,
+            then.add,
+            then.half_in,
+            then.half_out,
+            clamp.is_some()
+        );
+        let mut rng = Rng((kind as usize * 1009 + n * 31 + rows * 7 + cols) as u64);
+        let a: Vec<f32> = (0..n * cols).map(|_| rng.uniform(-2.0, 2.0)).collect();
+        let (w_bytes, w, ldw) = weights(kind, rows, cols, &mut rng);
+        let bias: Vec<f32> = (0..rows).map(|_| rng.uniform(-0.5, 0.5)).collect();
+        let c0: Vec<f32> = (0..n * rows).map(|_| rng.uniform(-1.0, 1.0)).collect();
+
+        let buffer = |bytes: &[u8]| copy(device, bytes.as_ptr(), bytes.len()).unwrap();
+        let a_bytes: Vec<u8> = if then.half_in {
+            a.iter().flat_map(|&v| float_to_half(v).to_le_bytes()).collect()
+        } else {
+            a.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let a_b = buffer(&a_bytes);
+        let c_b = if then.half_out {
+            buffer(&vec![0u8; n * rows * 2])
+        } else {
+            buffer(&c0.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
+        };
+        let l = GpuLinear {
+            weight: buffer(&w_bytes),
+            kind,
+            ldw: ldw as u32,
+            bias: Some(buffer(&bias.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())),
+            rows,
+            cols,
+            clamp,
+        };
+        autoreleasepool(|_| {
+            let cb = queue.commandBuffer().unwrap();
+            let enc = cb.computeCommandEncoder().unwrap();
+            encode_linear(&enc, gemm, &l, At(&a_b, 0), n, At(&c_b, 0), rows, then);
+            enc.endEncoding();
+            cb.commit();
+            cb.waitUntilCompleted();
+            assert!(cb.error().is_none(), "{what}: the command buffer failed");
+        });
+        let got: Vec<f32> = if then.half_out {
+            let mut h = vec![0u16; n * rows];
+            // SAFETY: the buffer holds n * rows halves, written by the finished command buffer.
+            unsafe { std::ptr::copy_nonoverlapping(c_b.contents().as_ptr().cast::<u16>(), h.as_mut_ptr(), h.len()) };
+            h.into_iter().map(half_to_float).collect()
+        } else {
+            VisionEncoder::read(&c_b, n * rows)
+        };
+
+        for i in 0..n {
+            for r in 0..rows {
+                let mut sum = 0.0f64;
+                let mut size = 0.0f64; // the products' magnitude, for the tolerance
+                for k in 0..cols {
+                    let mut x = a[i * cols + k];
+                    if let Some(cl) = clamp {
+                        x = x.clamp(cl.in_min, cl.in_max);
+                    }
+                    let p = rounded(x) as f64 * w[r * cols + k] as f64;
+                    sum += p;
+                    size += p.abs();
+                }
+                if let Some(cl) = clamp {
+                    sum = sum.clamp(cl.out_min as f64, cl.out_max as f64);
+                }
+                let mut want = sum + bias[r] as f64;
+                if then.gelu {
+                    want = gelu(want);
+                }
+                if then.add {
+                    want += c0[i * rows + r] as f64;
+                }
+                // float sums of half products, and the half output's rounding
+                let tolerance = 1e-5 * (size + 1.0) + if then.half_out { want.abs() / 1024.0 } else { 0.0 };
+                let err = (got[i * rows + r] as f64 - want).abs();
+                assert!(
+                    err <= tolerance,
+                    "{what}: c[{i}][{r}] = {} against {want} (tolerance {tolerance})",
+                    got[i * rows + r]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gemm_matches_the_reference() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            eprintln!("no Metal device: skipped");
+            return;
+        };
+        let queue = device.newCommandQueue().unwrap();
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(VISION_SOURCE), Some(&MTLCompileOptions::new()))
+            .unwrap();
+        let gemm = gemm_pipelines(&device, &library).unwrap();
+        let none = Then::default();
+        let modes = [
+            none,
+            Then { gelu: true, ..none },
+            Then { add: true, ..none },
+            Then { half_in: true, ..none },
+            Then {
+                gelu: true,
+                half_out: true,
+                ..none
+            },
+            Then {
+                add: true,
+                half_in: true,
+                ..none
+            },
+        ];
+        for kind in 0..4 {
+            // a partial tile both ways, and whole tiles (the vector loads throughout)
+            let mut shapes = vec![(70, 72, 96), (128, 128, 64)];
+            if kind < 2 {
+                shapes.push((9, 20, 40)); // a row shorter than a tile's k: the element loads
+            }
+            for &(n, rows, cols) in &shapes {
+                for &then in &modes {
+                    check(&device, &queue, &gemm, kind, n, rows, cols, then, None);
+                }
+            }
+        }
+        let clamp = Clamp {
+            in_min: -1.0,
+            in_max: 1.5,
+            out_min: -0.4,
+            out_max: 0.6,
+        };
+        check(&device, &queue, &gemm, 2, 70, 72, 96, none, Some(clamp));
+    }
 }
