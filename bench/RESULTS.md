@@ -359,6 +359,22 @@ Correctness against llama.cpp (prompt tokens identical in every run; brisk's KV 
 - **Unchanged paths**: every model's text-only output byte-identical to the build before (52fbed5) for the 24 model files in `models/`, CPU and GPU, three prompts each (144 of 144), and Qwen3.5's and Qwen4's image output too (four images, two prompts, both backends: 32 of 32).
 - Also checked: Gemma 4 E4B with its `gemma4v` file (GPU vs Metal: embeddings 0.9999998, logits 0.9999999, greedy 40/40 on two images), and the 12B with unsloth's `mmproj-F16` (the same encoder; 30/30 against llama.cpp on that file).
 
+### Image input: Muse Glimmer 1.5 (M4, 2026-12-19)
+
+Meta's `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (`muse-glimmer-1.5`: a 50-layer ViT of width 1,536 with Q4_1 and Q8_0 weights, window attention, a three-layer BF16 MLP) with `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, against llama.cpp `e922afc6`'s libmtmd (`tests/ref/mtmd_ref` built against it). Prompt: `<|start|>user<|message|><__media__>Describe this image.<|eot|><|start|>assistant`, the same token ids on both sides (the image's rows between `<|image_start|>` and `<|image_end|>`).
+
+| Image | Tokens | Embeddings, brisk GPU vs llama.cpp Metal (cosine, lowest row) | Greedy tokens agreeing | Encode, brisk GPU / llama.cpp Metal |
+|---|---:|---|---:|---|
+| `shapes.png` (320 x 240, one window) | 108 | 0.9999918, 0.999833 | | 0.73 s / |
+| `sunset.jpg` decoded as llama.cpp does it, as PNG (640 x 360, two windows) | 299 | 0.9999538, 0.995792 | 32 of 32 | 2.03 s / 1.95 s |
+| `large.png` (2600 x 1800, capped: 1064 x 728, four windows) | 988 | 0.9999131, 0.990245 | 32 of 32 | 7.23 s / 6.92 s |
+
+- Pixels: Pillow's Lanczos-3, as llama.cpp's `resize_pillow`, to the grid nearest the image's shape (`muse_glimmer_grid_size`, at most 1,024 merged tokens): the RGB of a PNG identical, the encoder's input within llama.cpp's half-precision rounding (0.000243).
+- CPU encoder: against llama.cpp's CPU encoder, cosine 0.9987 on `shapes.png` and 0.973 (lowest row 0.525) on the sunset; llama.cpp's own CPU against its Metal backend on the sunset: 0.970 (lowest row 0.438). The model is sensitive to the 8-bit activations of the CPU's products; its greedy answer with brisk's CPU encoder is llama.cpp Metal's too (32 of 32 on the sunset).
+- The language model normalises an image's rows as its token embeddings (RMS, no weight), as llama.cpp's graph does after `build_inp_embd`; without it the rows go in unnormalised.
+- Answers: "a vertical traffic light with its red, yellow, and green lights all illuminated" (`serve`, an `image_url`, low effort; `generate --chat` at the default effort described it the same way), with the DFlash-2 drafter on (12.1-17.4 tokens/s).
+- Tests: the CPU encoder against a plain double-precision reference (window attention by raster coordinates, 3 x 3 windows, partial at the edges), the GPU encoder against the CPU one (`metal/tests/vision.rs`); the vision GEMM now takes Q4_1 rows.
+
 ### Audio input: Gemma 4 (M4, 2026-12-10)
 
 Files: the same ggml-org projectors (`gemma4a`, 12 conformer blocks x 1024, in `mmproj-gemma-4-E2B-it-Q8_0.gguf` and `...-E4B-...`; `gemma4ua`, a single 640 -> 3840 projection, in `mmproj-gemma-4-12B-it-Q8_0.gguf`) with each model's Q4_0 file. Clips made with macOS `say` and `afconvert` (sentences known in advance): 2.5-5.1 s of speech at 16 kHz s16, 44.1 kHz stereo s16, 22.05 kHz u8, 48 kHz f32 and 8 kHz s16, a 0.4 s "Hi.", 1 s of digital silence, and a 39.7 s story (two 30 s segments: 750 + 242 rows). Prompt: Gemma 4's turn with "Transcribe this audio." after the clip, 60 greedy tokens compared through the end of the turn; brisk's KV cache half precision, the reference's float.
