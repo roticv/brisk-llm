@@ -1,12 +1,48 @@
 # Benchmark results
 
-Raw output is in `bench/results/`. Reproduce with `bench/run_brisk_bench.sh`, `bench/run_llama_bench.sh`, `bench/run_mac_sweep.sh` and `cargo run --release -p brisk-kernels --example membw` (in `rust/`).
+Measurements of brisk against llama.cpp (and, for Muse Glimmer, Meta's own engine) on a MacBook Air M4 (10-core GPU, 32 GB, fanless) and a Raspberry Pi 4 (4 GB). Speeds are tokens per second; "prompt / generation" pairs give prompt processing first. Unless a section says otherwise, engines were run alternately with cool-down pauses (the fanless Air throttles otherwise), plugged in, under `caffeinate -dims`, and the figures are medians of 3.
 
-## Summary (Mac 2026-10-26, Pi 2026-11-04)
+Raw output is in `bench/results/`. Reproduce with `bench/run_brisk_bench.sh`, `bench/run_llama_bench.sh`, `bench/run_mac_sweep.sh` and `cargo run --release -p brisk-kernels --example membw` (in `rust/`); the coding-agent runs with `bench/agent/run.py`.
 
-Every family brisk runs, against llama.cpp `8216c84` on the same files. Tokens/s, prompt (~500 tokens) / generation. The later sections are the history. The Pi table is the first taken without thermal throttling (heat sink, every run started below 55 C); it moved llama.cpp's numbers up more than brisk's, so the Pi comparison here supersedes every earlier one in this file.
+The first section gives the latest standing per model; the sections after it are the measurements behind it, grouped by model, feature and machine, each dated. Earlier figures in a section are kept as the history of how it got there.
 
-### MacBook Air M4
+## Contents
+
+- [Where brisk stands](#where-brisk-stands)
+- [Large models on the M4](#large-models-on-the-m4): [Qwen4-35B-A3B](#qwen4-35b-a3b-q4_k_m), [Muse Glimmer 1.5](#muse-glimmer-15-30b), [Inkling 2 Mini](#inkling-2-mini-nvfp4), [Gemma 4 26B-A4B](#gemma-4-26b-a4b-q4_0)
+- [Features](#features): images, audio, the 8-bit K/V cache, speculative sampling, `serve`, shared kernels
+- [Coding agent](#coding-agent)
+- [Small models on the M4 (October 2026)](#small-models-on-the-m4-october-2026)
+- [Raspberry Pi 4](#raspberry-pi-4)
+
+## Where brisk stands
+
+### Large models on the M4's GPU
+
+Latest figures against llama.cpp Metal; the date and section hold the conditions.
+
+| Model | Measured | Prompt, brisk / llama.cpp | Generation, brisk / llama.cpp | With a drafter, brisk / llama.cpp |
+|---|---|---:|---:|---:|
+| Qwen4-35B-A3B Q4_K_M | 2026-12-16, 12-18 | ~320 / 343 (497 / 512 tokens) | 25.1 / 24.5; at depth 24,576: 22.6 / 22.8 | prediction head, code answer: 31.0 / 31.1 |
+| Muse Glimmer 1.5 30B INT4-Q4_K | 2026-12-19 | 49-53 / 49-50 (512 tokens) | 6.2 / 6.45 | DFlash-2: 13.1 / 12.8 (Meta's engine: 15.4) |
+| Inkling 2 Mini NVFP4 | 2026-12-09, 12-16 | 184.9 / 146.5 (532 / 512 tokens) | 20.4 / 16.4; at depth ~4,000: 17.2 / 9.0 | |
+| Gemma 4 26B-A4B Q4_0 | 2026-12-17 | 356 / 394-402 | 33.0-33.8 / 35.6-35.8 | |
+
+(Inkling's llama.cpp figures are from 2026-12-09 and its brisk prompt figure from the 2026-12-16 kernel work; the others were measured alternately.)
+
+### Large models on the M4's CPU
+
+| Model | Threads | Prompt, brisk / llama.cpp | Generation, brisk / llama.cpp | Measured |
+|---|---:|---:|---:|---|
+| Qwen4-35B-A3B Q4_K_M | 4 | 56.9 / 66.9 | 17.7 / 11.3 | 2026-12-08 |
+| Qwen4-35B-A3B Q4_K_M | 10 | 89.0 / 72.9 | 21.7 / 7.2 | 2026-12-08 |
+| Inkling 2 Mini NVFP4 | 4 | 36.8 / 25.4 | 14.5 / 12.9 | 2026-12-09 |
+| Inkling 2 Mini NVFP4 | 10 | 60.9 / 40.8 | 19.3 / 12.4 | 2026-12-09 |
+| Gemma 4 26B-A4B Q4_0 | 10 | 154-163 / 128-130 | 31-32 / 26-28 | 2026-12-17 |
+
+### Small models on the M4 (2026-10-26)
+
+Every family brisk runs, against llama.cpp `8216c84` on the same files; prompt (~500 tokens) / generation.
 
 The first seven rows are one sweep (`bench/run_mac_sweep.sh`, single runs with `--warmup`, llama-bench alongside) taken on battery power, which held both engines about 10% below the plugged-in figures elsewhere in this file; the rows below the line are the plugged-in measurements of 23-24 October (the Phase 7 and Gemma sections), after the same kernels. Mistral 7B is omitted: its llama-bench CPU run did not finish.
 
@@ -29,7 +65,29 @@ The first seven rows are one sweep (`bench/run_mac_sweep.sh`, single runs with `
 
 Reading: generation is at the memory-bandwidth ceiling for both engines on both backends, so the two are within a few percent either way (brisk ahead on the K-quant files on the GPU since the Q4_K gemv rewrite, on BitNet by 11% on the GPU and 2x on the CPU, behind by 10% on Qwen3-0.6B's GPU generation and on the Q4_K_M Gemma 3, whose Q5_0/Q8_0 tensors have no tuned GPU gemv). Prompt processing on the GPU is 3-9% behind llama.cpp's tile on the small models and level on the rest; on the CPU at 4 threads brisk is 10-30% ahead on the K-quant files, level on Llama and Phi, and 6-12% behind on the Q4_0 and LFM2 files.
 
-### Qwen4-35B-A3B Q4_K_M on the M4 (2026-12-05)
+### Raspberry Pi 4
+
+Every family brisk runs, 4 threads, 2026-11-04 (the first table taken without thermal throttling): prompt processing 1.2-1.7x llama.cpp on every file, generation level (both at the memory-bandwidth ceiling). The table is in [Raspberry Pi 4](#pi-all-families-2026-11-04-steady-state-after-the-heat-sink).
+
+### Coding agent (`brisk agent`)
+
+The five harder tasks in `bench/agent/tasks`, seed 1, each model at its publisher's sampling; details in [Coding agent](#coding-agent).
+
+| Task | Qwen4 + prediction head | Inkling 2 Mini | Gemma 4 26B-A4B, thinking on | Muse Glimmer 1.5, high effort + DFlash-2 |
+|---|---|---|---|---|
+| cache-bugs | pass (189 s) | pass (429 s) | pass (975 s) | pass (1,755 s) |
+| calc-spec | pass (665 s; 526 s with the reasoning budget) | fail | pass after the agent fixes (1,147 s) | pass (2,376 s) |
+| rust-intervals | pass (1,173 s) | pass (1,711 s, context full) | pass (607 s) | pass (1,760 s) |
+| crash-trace | pass (183 s) | pass (407 s) | fail | pass (882 s) |
+| close-pairs | pass after the task text was clarified (721 s with the budget) | pass with the reasoning budget (1,767 s) | pass (723 s) | pass (4,718 s) |
+| passed | 5/5 | 4/5 | 4/5 | 5/5, all at the first attempt |
+| generation, tokens/s | 20.9 | 16.1 | 27-33 | 4.5-7.1 |
+
+## Large models on the M4
+
+### Qwen4-35B-A3B Q4_K_M
+
+#### CPU (2026-12-05)
 
 brisk `54370a9` (`bench/run_brisk_bench.sh`, medians of 3) against llama.cpp `230c2d5d` (llama-bench, means of 3), 20 s cool-down between runs, plugged in, machine otherwise idle. brisk has no GPU path for this model yet.
 
@@ -44,7 +102,7 @@ brisk `54370a9` (`bench/run_brisk_bench.sh`, medians of 3) against llama.cpp `23
 
 Reading: brisk generates 24% faster than llama.cpp's CPU path at 4 threads and leads by more at 10, where llama.cpp's run-to-run spread was wide and its rate fell below its own 4-thread figure; brisk at 10 threads reaches 85% of llama.cpp's Metal generation. Prompt processing is 26% behind at 4 threads and 7% at 10: each expert sees only the few batch tokens routed to it, so the grouped expert matmuls run in small tiles. The generation ceiling from 3.2 GB read per token is about 37 tokens/s.
 
-### Qwen4-35B-A3B Q4_K_M on the M4's GPU (2026-12-05)
+#### GPU (2026-12-05)
 
 brisk `c50f1d3` (medians of 3) against llama.cpp `230c2d5d` Metal (llama-bench, means of 3), 20-45 s cool-downs, the whole run under `caffeinate -dims` (an earlier attempt without it, with apps open, gave runs of 5 tokens/s and a 1,024 s llama.cpp run: on this 32 GB machine the model needs the memory, and sleep stops the clock's subject but not the clock). The prediction head is ggml-org's `mtp-Qwen4-35B-A3B-Q8_0.gguf`; the code answer is the chat prompt "Write a Python function that checks whether a string is a palindrome, then rewrite it to ignore case and spaces.", reasoning off, 160 tokens. Raw: `bench/results/MacBook-Air-qwen4-gpu-c50f1d3.md`.
 
@@ -62,7 +120,7 @@ Reading: prompt processing is level at 512 tokens and ahead at long context (att
 
 Faster one-token gemvs (2026-12-06, on top of `f3297ee`; brisk only, medians of 3, `caffeinate -dims`, Chrome using about half a core throughout): generation 20.8 to 22.7 tokens/s, at depth 4,872 17.4 to 19.5 (2 runs), the code answer with the head 27.0 to 29.3, the 497-token prompt 294.4 (unchanged within noise). From short-row gemvs (`matmul_short`: 256- and 512-column rows, a lane per row sub-block; the mixers' up and the experts' down projections), routing that writes the expert assignments directly for a few tokens (no sort or gather), the columns of few-row gemvs split over four simdgroups, and the mixers' down and inject in one dispatch. llama.cpp was not re-run: against its figures above, generation is 3% behind (was 11%) and 3% behind at depth (was 13%), the head 1% behind (was 9%).
 
-### Qwen4-35B-A3B Q4_K_M on the M4, re-measured (2026-12-08)
+#### CPU and GPU re-measured (2026-12-08)
 
 brisk `a74877c` (before) and the working tree after it (after) against llama.cpp `230c2d5d`, all three alternating in each round, medians of 3 (the head's prompts: 5), 20 s pauses, `caffeinate -dims`, Chrome open (about 0.4 of a core). Depth is now 4,096 for both (a 4,098-token prefix of `bench/long4872.txt` for brisk; llama-bench `-d 4096` fills its cache with 4,096 random tokens and generates after them). The head's prompts: the code answer as before (160 tokens), "Once" (128, plain text), and the chat prompts "请介绍一下中国的长城的历史。" and "Расскажите кратко об истории России." (128). llama.cpp's CPU runs use `-nopo 1`: by default llama-bench offloads large-batch operations to the GPU even with `-ngl 0`. Raw: `bench/results/MacBook-Air-qwen4-2026-12-08.md` (every comparison of the day, including the experiments in the roadmap's Qwen4 entry).
 
@@ -82,7 +140,7 @@ brisk `a74877c` (before) and the working tree after it (after) against llama.cpp
 
 Reading: the CPU's prompt processing gained 19-24% from an i8mm kernel for the experts' Q4_K rows as stored (bit-identical to the dot-product kernel it replaces): 15% behind llama.cpp at 4 threads (was 26-38%), 22% ahead at 10; its generation 8-9% from reading the BF16 mixers as BF16 instead of a widened float copy (also bit-identical; 0.35 GB less memory). On the GPU, generation at depth gained 7% from scoring the sparse-attention blocks in many threadgroups and skipping the hidden positions' keys and values (bit-identical); the prediction head 3-6% from scoring only the first 131,072 token ids while the generated text stays among them, and from taking the first token from the prompt's logits. One-token generation and the prompt did not move: llama.cpp leads by 5% and 9%. The CPU generation numbers are taken without llama.cpp runs in between: its CPU path copies the experts into 18 GB of repacked memory, which evicts brisk's mapped experts, and a brisk run right after one measured 8.3 tokens/s, paging them back from disk. llama.cpp's own CPU figures varied by 20-40% with the machine's temperature (83 at 4 threads in a cool morning run with op offload, 58-62 later).
 
-### Qwen4-35B-A3B Q4_K_M on the M4's GPU, re-measured (2026-12-16)
+#### GPU re-measured, and the prompt's time by section (2026-12-16)
 
 brisk `517cd72` against llama.cpp `230c2d5d` (the 2026-12-08 baseline) and `e31e6819` (master, 2026-12-16), all three alternating in each round, medians of 3, 20 s pauses, `caffeinate -dims`; the items and prompts as on 2026-12-08 (brisk's plain runs with `--draft none`, as the head is now the default). Raw: `bench/results/MacBook-Air-qwen4-2026-12-16.md`.
 
@@ -106,29 +164,7 @@ The experts by matrix (497 tokens): gate 0.200 s, up 0.202, down 0.207, each 13-
 
 The dense projections by matrix: the DeltaNet q|k|v|z projection 0.267 s (llama.cpp's `linear_attn_qkvz` 0.2785), the attention projections 0.069 (0.062), and the DeltaNet alpha and beta rows 0.026 against llama.cpp's 0.003: 32 rows each, they took the one-token gemv over the batch, each token's 2,048-wide input read again (as the mixers' inject did). The file stores them as one tensor (`ssm_beta_alpha`, 64 rows): a batch now multiplies them in one tile dispatch, alpha's rows stored to their own buffer (`split`), the BF16 rows quantised into one buffer at load. They now take the tile's half-precision input: the prompt logits move (cosine 0.9954, the same top token) and perplexity on prompt512 1.4877 to 1.4889 but on the 4,872-token text 4.4041 to 4.3876 (llama.cpp 4.3983): rounding, not a loss. Qwen3.5 (separate alpha and beta) bit-identical, generation unchanged. Prompt, alternating, medians of 3: 315.9 to 319.7 tokens/s. The mixers' norm (0.062 s in the profile, 0.031 in llama.cpp's) turned out to be mostly the profiler's own per-section wait: dispatching it twice costs 0.02 s a prompt (320.9 to 317.0 tokens/s), and float4 loads or a simdgroup per row changed nothing. The profiles' small sections are inflated on both sides, so their differences overstate the gaps; what is left against llama.cpp master is about 0.1 s of a 1.55 s prompt (320 against 343 tokens/s).
 
-### Muse Glimmer 1.5 30B and its DFlash-2 drafter on the M4's GPU (2026-12-19)
-
-Meta's INT4-Q4_K files (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 15.7 GB, and `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 1.9 GB). Correctness against llama.cpp master (`e922afc6`): on `tests/compare_logits.py`'s 8 prompts the prompt ids and top tokens match (logits within 1.04, mean 0.08-0.19); perplexity on prompt512 CPU 1.3828, GPU 1.3852, llama.cpp 1.3844; `tests/compare_chat.py`'s requests render as llama.cpp's Jinja does. With the drafter, greedy output is exactly plain greedy decoding's, and the guesses accepted are llama.cpp's (221 of 560 against its 221 of 555 on this prompt).
-
-A 300-token greedy answer (a coding question, the chat template's default effort), brisk and llama.cpp alternating, 60 s cool-downs, medians of 3 (raw: `bench/results/MacBook-Air-glimmer-2026-12-19.md`); Meta's `muse-inference` 0.1.0rc5 (its own Metal build of the INT4 model, `metal-int4-text`) through its server, the same message, the prompt cached, 3 runs:
-
-| tokens/s | brisk | llama.cpp | muse-inference |
-|---|---:|---:|---:|
-| plain | 5.6 | 6.0 | 6.3 |
-| with the DFlash-2 drafter (7 guesses a round) | 8.9 (13.1 with the Q4_K 8-token tile, below; llama.cpp 12.8 in that run) | 11.5 | 15.4 |
-| prompt, 512 tokens (2026-12-18) | 49-53 | 49-50 | |
-
-The drafter takes 1.6x in brisk, 1.9x in llama.cpp, 2.5x in Meta's engine. A brisk round (3.8 tokens) is the target's 8-token verification (0.29 s, as llama.cpp's; a token alone 0.15 s), the drafter's block (about 45 ms), its injection (5 ms) and the selector's walk on the CPU (3-8 ms). The verification took 2.05 s on the multi-token gemv, 0.52 s on the 32-token grouped tile, 0.33 s on an 8-token tile (`matmul_mm8`) and 0.29 s once its simdgroups stopped sharing barriers; kernels after llama.cpp's mul_mv_ext (a straight port included) measured 0.88-1.15 s. In `brisk agent` (glimmer-low, sampled), `fix-wordfreq` took 128 s with the drafter against 251 s without.
-
-A Q4_K 8-token tile (2026-12-19, later): timed per round (80 rounds of the answer above), the verification took 337 ms, the drafter's block 46 ms and the selector 3 ms, and the verification's GPU time was 324 ms, 310 of them in the matrix multiplies, which read Q4_K weights at 30-60 GB/s on the 8-token tile against about 100 for a single token's gemv, at about the same time for 1, 4 or 8 tokens (fewer guesses a round did not help: 3 guesses 8.0-8.1 tokens/s, 4 8.7-9.0, 5 9.0-9.3, 6 9.8-9.9, 7 9.4-9.7). `matmul_mm8_q4k` loads a row's half of a whole 256-column super-block in a few wide reads and fetches the next while multiplying, stages 64 columns of weights per synchronisation, and reads the tokens' activations as matrices from device memory; `metal/examples/mm8_bench.rs` on Glimmer's shapes, 8 tokens: gate/up 0.99 ms against 1.35, down 1.07 against 1.52, q 0.24 against 0.35, the output projection 9.8 against 12.7 (outputs identical to matmul_mm8's; `metal/tests/matmul.rs` checks both against a float reference). A round: verification 247 ms, the drafter's block 35 ms (it uses the tile too). The same 300 tokens, identical text and guesses: 9.6-9.7 tokens/s before, 13.2 after (alternating, 75 s cool-downs). Again against llama.cpp `e922afc6` (the benchmark above, medians of 3, all three runs within 0.1): brisk plain 6.0, llama.cpp plain 6.6; brisk with the drafter 13.1, llama.cpp 12.8 (the Air ran faster than in the first run: llama.cpp 11.5 then).
-
-Glimmer without the drafter (2026-12-19, later): its single-token multiplies already ran llama.cpp's Q4_K algorithm (`matmul_k`, after mul_mv_q4_K) at 93-98 GB/s, against 100-104 for a straight port of llama.cpp's kernel on the same shapes (`metal/examples/glimmer_gemv.rs`, the weights cold): `matmul_k` serves every K-quant format and up to 8 tokens, so it carries 8 sums a row and the other formats' path. Compiled for one token of Q4_K (function constant 8, taken when every matrix of a one-token dispatch is Q4_K): gate/up 101 GB/s, down 101, q 103, k 57 against 31-48. Generation, 200 tokens, alternating, 60 s cool-downs: 6.3, 6.3, 6.3 before, 6.5, 6.4, 6.4 after, the text identical; against llama.cpp (300 tokens, the benchmark above, medians of 3): brisk 6.2, llama.cpp 6.45. Qwen4 unchanged (128 tokens greedy: identical text, 23.4 against 23.2-23.6). A concurrent encoder with a barrier before every dispatch measured as the serial one (6.3), and without any barriers (wrong output, a bound) 5.9-6.6: the kernels' sum (about 154 ms a token from the standalone times) is the token's time, so little is lost between dispatches.
-
-The batched attention's scores buffer (2026-12-19): each threadgroup scored its 16 query rows over the whole context, so the buffer was 256 threadgroups x 16 x context x 6 bytes, 805 MB at 32,768 tokens. A threadgroup now scores at most 4,096 positions (`SCORE_CHUNK`): a longer span is split, each split writing its partial sums (the kernel's existing partial output) and `attention_combine` merging them; a sliding layer's block spans its window and tokens and is never split. The GPU's scratch at 32,768 tokens: Glimmer 0.31 GB against 0.96 (the session 15.41 GB against 16.06), Qwen4 0.41 against 1.07. Perplexity on README.md, GPU, before / after: Gemma 3 1B 27.8473 / 27.8475, Qwen3-1.7B 17.8953 / 17.8957, Qwen4 4.6486 / 4.6417, Glimmer 4.8890 / 4.8888; Qwen4's greedy generation after README with `--kv q8` identical; Glimmer's prompt of 4,795 tokens 45.9, 44.4 / 45.0, 45.6 tokens/s.
-
-Glimmer's sliding layers keep a ring (2026-12-19): on the GPU each of the 39 sliding layers' K/V caches holds the window and a batch (2,560 positions, position p at row p mod 2,560) instead of the context, and the attention kernels skip the positions before a batch's window start (any sliding model, Gemma's included). The GPU cache at 32,768 tokens: 0.50 GB against 1.62 GB (the session 16.06 GB against 17.19 GB). A rollback further back than the rings hold (the window before it overwritten) starts the session over, as recurrent models do and as llama.cpp's sliding-window cache does; the server and the agent then evaluate the prompt again. Checks against the build before: GPU perplexity on README.md (9,204 tokens, the ring wrapping 3.6 times) 4.8874 against 4.8873; greedy generation after a 4,795-token prompt identical, plain and with the drafter; Gemma 3 1B (window 512, no ring) perplexity 27.9199 against 27.9205 and its generation identical; `serve` (context 8,192) with a prompt, another sharing its first 2,000 tokens (rolled back too far: started over, 67 s), the first again (2,000 kept), and one sharing all 4,795 (kept: 7.3 s against 128 s fresh): all four answers identical to a fresh server's. Speed, alternating, 90 s cool-downs, tokens/s before / after: prompt 4,795 tokens 47.1, 47.3 / 47.1, 47.4; 9,205 tokens 39.1, 39.6 / 41.4, 41.9; generation unchanged (4.5-4.6 at 4.8k, 4.1-4.2 at 9.2k: bound by the weights). Qwen4 (no window, its kernels' row lookup the one change) on the same 4,795 characters' 5,001 tokens: generation identical; prompt 262.8, 266.6 against 265.4, 267.7 (a first version computed a block's ring row inside the inner loops: 254 against 258-262).
-
-### Qwen4 generation at agent depths (2026-12-18)
+#### Generation at agent depths (2026-12-18)
 
 The agent works at 10,000-25,000 tokens of context, so generation was measured there: brisk against llama.cpp `e31e6819` on the same real text (brisk's sources cut to 16,383 and 24,576 tokens; `llama-completion`, as `llama-bench -d` fills the cache with random tokens, which changes what Qwen4's sparse attention selects), 64 tokens, alternating, `caffeinate -dims`, 120 s cool-downs (a first run with 20 s pauses throttled the Air: the same item varied 15-19). Raw: `bench/results/MacBook-Air-qwen4-depth-2026-12-18.md`.
 
@@ -139,7 +175,123 @@ The agent works at 10,000-25,000 tokens of context, so generation was measured t
 
 brisk lost 11 ms a token more than llama.cpp at 24k, in three parts that grew with the context though Qwen4's sparse layers read only 2,048 positions (512 blocks of 4): the one-token attention ran a split per 128 positions (192 at 24k), each checking the selection position by position, and the merge read all of their partials; the indexer scored each block summary with one thread reading 128 floats in turn; the selection re-read its scores from memory on each of its 33 passes past 4,096 blocks. Now `qsa_list` writes each token's kept blocks in order and the attention walks that list and the incomplete block (17 splits at any depth), a simdgroup scores each block, and the selection holds 8,192 blocks' scores in registers. Greedy text unchanged at depths 512, 4,382 and 24,576, with the prediction head (1 and 3 guesses) and with `--kv q8`; at 24k, old / new: plain 18.5 / 22.4, head 21.9 / 25.8, 3 guesses 17.8 / 21.4, q8 17.9 / 21.4. Prompt speed unchanged. Left: the prompt at depth (brisk 24,576 tokens at about 190 tokens/s; llama.cpp's runs took 25-30 s less).
 
-### Gemma 4 26B-A4B Q4_0 on the M4 (2026-12-17)
+### Muse Glimmer 1.5 30B
+
+Meta's INT4-Q4_K files: `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.7 GB) and its DFlash-2 drafter `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (1.9 GB). The Q4_K file holds the model's trained INT4 weights (asymmetric, group size 256) exactly: every super-block has sub-scale 1 and one sub-minimum, the zero point.
+
+#### Correctness (2026-12-19)
+
+Against llama.cpp master (`e922afc6`):
+
+- `tests/compare_logits.py`'s 8 prompts: the prompt ids and top tokens match (logits within 1.04, mean 0.08-0.19).
+- Perplexity on prompt512: brisk CPU 1.3828, GPU 1.3852, llama.cpp 1.3844.
+- `tests/compare_chat.py`'s requests render as llama.cpp's Jinja does.
+- With the drafter, greedy output is exactly plain greedy decoding's, and the guesses accepted are llama.cpp's (221 of 560 against its 221 of 555 on the answer below).
+
+#### Speed against llama.cpp and Meta's engine (2026-12-19)
+
+A 300-token greedy answer to a coding question (the chat template's default effort), brisk and llama.cpp alternating, 60 s cool-downs, medians of 3 (raw: `bench/results/MacBook-Air-glimmer-2026-12-19.md`). Meta's `muse-inference` 0.1.0rc5 (its own Metal build of the INT4 model, `metal-int4-text`) through its server, the same message, the prompt cached, 3 runs.
+
+| Run | brisk plain | llama.cpp plain | brisk + DFlash-2 (7 guesses a round) | llama.cpp + DFlash-2 |
+|---|---:|---:|---:|---:|
+| first | 5.6 | 6.0 | 8.9 | 11.5 |
+| after the Q4_K 8-token tile (below) | 6.0 | 6.6 | 13.1 | 12.8 |
+| after the one-token Q4_K gemv (below) | 6.2 | 6.45 | | |
+
+Meta's engine: 6.3 plain, 15.4 with its drafter. In the first run the drafter took brisk 1.6x, llama.cpp 1.9x, Meta's engine 2.5x. Prompt processing, 512 tokens (2026-12-18): brisk 49-53, llama.cpp 49-50. The Air ran faster in the later runs than in the first (llama.cpp with the drafter 11.5, then 12.8, unchanged), so compare within a row. In `brisk agent` (glimmer-low, sampled), `fix-wordfreq` took 128 s with the drafter against 251 s without.
+
+#### A drafted round
+
+In the first run a round (3.8 tokens) was the target's 8-token verification (0.29 s measured alone, as llama.cpp's; a token alone 0.15 s), the drafter's block (about 45 ms), its injection (5 ms) and the selector's walk on the CPU (3-8 ms). The verification took 2.05 s on the multi-token gemv, 0.52 s on the 32-token grouped tile, 0.33 s on an 8-token tile (`matmul_mm8`) and 0.29 s once its simdgroups stopped sharing barriers; kernels after llama.cpp's `mul_mv_ext` (a straight port included) measured 0.88-1.15 s.
+
+Timed inside generation (80 rounds of the answer above):
+
+| Per round | Before the Q4_K tile | After |
+|---|---:|---:|
+| verification | 337 ms (GPU 324 ms, 310 of them in the matrix multiplies) | 247 ms |
+| drafter's block | 46 ms | 35 ms (it uses the tile too) |
+| selector | 3 ms | 3 ms |
+
+Fewer guesses a round did not help, before the tile: 3 guesses 8.0-8.1 tokens/s, 4 8.7-9.0, 5 9.0-9.3, 6 9.8-9.9, 7 9.4-9.7. The 8-token tile read Q4_K weights at 30-60 GB/s against about 100 for a single token's gemv, at about the same time for 1, 4 or 8 tokens.
+
+#### The Q4_K 8-token tile (2026-12-19)
+
+`matmul_mm8_q4k` loads a row's half of a whole 256-column super-block in a few wide reads and fetches the next while multiplying, stages 64 columns of weights per synchronisation, and reads the tokens' activations as matrices from device memory. Its outputs are identical to `matmul_mm8`'s; `metal/tests/matmul.rs` checks both against a float reference.
+
+`metal/examples/mm8_bench.rs` on Glimmer's shapes, 8 tokens:
+
+| Matrix | `matmul_mm8` | `matmul_mm8_q4k` |
+|---|---:|---:|
+| gate / up, 19968 x 6656 | 1.35 ms | 0.99 ms |
+| down, 6656 x 19968 | 1.52 ms | 1.07 ms |
+| q, 4096 x 6656 | 0.35 ms | 0.24 ms |
+| output, 202048 x 6656 | 12.7 ms | 9.8 ms |
+
+The 300-token answer with the drafter, identical text and guesses: 9.6-9.7 tokens/s before, 13.2 after (alternating, 75 s cool-downs).
+
+#### The one-token Q4_K gemv (2026-12-19)
+
+Glimmer's single-token multiplies already ran llama.cpp's Q4_K algorithm (`matmul_k`, after `mul_mv_q4_K`) at 93-98 GB/s, against 100-104 for a straight port of llama.cpp's kernel on the same shapes (`metal/examples/glimmer_gemv.rs`, the weights cold). `matmul_k` serves every K-quant format and up to 8 tokens, so it carries 8 sums a row and the other formats' path. Compiled for one token of Q4_K (function constant 8, taken when every matrix of a one-token dispatch is Q4_K): gate/up 101 GB/s, down 101, q 103, k 57 (from 31-48).
+
+- Generation, 200 tokens, alternating, 60 s cool-downs: 6.3, 6.3, 6.3 before; 6.5, 6.4, 6.4 after; the text identical.
+- Against llama.cpp (the 300-token benchmark, medians of 3): brisk 6.2, llama.cpp 6.45.
+- Qwen4 unchanged (128 tokens greedy: identical text, 23.4 against 23.2-23.6).
+- A concurrent encoder with a barrier before every dispatch measured as the serial one (6.3), and without any barriers (wrong output, a bound) 5.9-6.6: the kernels' sum (about 154 ms a token from the standalone times) is the token's time, so little is lost between dispatches.
+
+#### Sliding-window ring (2026-12-19)
+
+On the GPU each of the 39 sliding layers' K/V caches holds the window and a batch (2,560 positions, position p at row p mod 2,560) instead of the context, and the attention kernels skip the positions before a batch's window start (any sliding model, Gemma's included). The GPU cache at 32,768 tokens: 0.50 GB against 1.62 GB (the session 16.06 GB against 17.19 GB). A rollback further back than the rings hold (the window before it overwritten) starts the session over, as recurrent models do and as llama.cpp's sliding-window cache does; the server and the agent then evaluate the prompt again.
+
+Checks against the build before:
+
+- GPU perplexity on README.md (9,204 tokens, the ring wrapping 3.6 times): 4.8874 against 4.8873.
+- Greedy generation after a 4,795-token prompt: identical, plain and with the drafter.
+- Gemma 3 1B (window 512, no ring): perplexity 27.9199 against 27.9205, generation identical.
+- `serve` (context 8,192) with a prompt, another sharing its first 2,000 tokens (rolled back too far: started over, 67 s), the first again (2,000 kept), and one sharing all 4,795 (kept: 7.3 s against 128 s fresh): all four answers identical to a fresh server's.
+
+Speed, alternating, 90 s cool-downs, before / after:
+
+| | Before | After |
+|---|---|---|
+| prompt, 4,795 tokens | 47.1, 47.3 | 47.1, 47.4 |
+| prompt, 9,205 tokens | 39.1, 39.6 | 41.4, 41.9 |
+| generation at 4.8k / 9.2k | 4.5-4.6 / 4.1-4.2 | unchanged (bound by the weights) |
+
+Qwen4 (no window, its kernels' row lookup the one change) on the same 4,795 characters' 5,001 tokens: generation identical; prompt 262.8, 266.6 against 265.4, 267.7 (a first version computed a block's ring row inside the inner loops: 254 against 258-262).
+
+### Inkling 2 Mini NVFP4
+
+#### CPU (2026-12-09)
+
+brisk (working tree after `271849e`) against llama.cpp `230c2d5d` (llama-bench `-ngl 0 -nopo 1`, so its prompt stays on the CPU), alternating in each round, medians of 3, 20 s pauses, `caffeinate -dims`, plugged in. brisk's prompt is `bench/prompt512.txt` (532 tokens), its generation 128 tokens from "Once"; llama-bench pp512 / tg128. The file is ggml-org's `Inkling-2-Mini-NVFP4.gguf` (17.6 GB: NVFP4 experts in layers 0-19, Q8_0 elsewhere); layers 6-17 run three times per token. (The GPU section below came later.)
+
+| Engine | Threads | Prompt (512) | Generation (128) |
+|---|---:|---:|---:|
+| brisk CPU | 4 | 36.8 (35.8-38.1) | 14.5 (14.4-14.5) |
+| llama.cpp CPU | 4 | 25.4 (25.0-25.4) | 12.9 (12.8-13.2) |
+| brisk CPU | 10 | 60.9 (60.8-61.6) | 19.3 (19.2-19.4) |
+| llama.cpp CPU | 10 | 40.8 (40.5-41.1) | 12.4 (12.2-12.6) |
+
+Reading: brisk's prompt processing is 45-49% ahead and its generation 12% ahead at 4 threads, 56% at 10 (llama.cpp gains nothing from the efficiency cores). The prompt's time is the matrix multiplies (about 85%): the NVFP4 experts through a dot-product tile that unpacks a block once for 4 tokens (a 2x2 `smmla` tile measured at half its speed, 17.9 against 35.7 tokens/s, so the i8mm set uses the dot-product kernels) and the Q8_0 projections through the existing i8mm tiles. Generation reads about 3.8 GB a token (the loop re-reads the core's weights each pass: 1.1 GB of Q8_0 projections, 1.6 GB of NVFP4 and 0.3 GB of Q8_0 experts, 0.2 GB of float loop controllers, the 0.49 GB output), so 14.5 tokens/s is about 55 GB/s. On repetitive text `--draft lookup` (3 guesses a round) takes generation from 19 to 28 tokens/s at 10 threads with the same output. Perplexity: 3.8869 on `tests/perplexity_text.txt` (llama.cpp 3.8929), 2,464 tokens in 64 s at 10 threads.
+
+#### GPU (2026-12-09)
+
+brisk (working tree after `1025f3c`) against llama.cpp `230c2d5d` Metal (llama-bench `-ngl 99`), alternating in each round, medians of 3, 20 s pauses, `caffeinate -dims`, plugged in. brisk's prompt is `bench/prompt512.txt` (532 tokens), its generation 128 tokens from "Once"; at depth, a 4,028-token prompt (`tests/perplexity_text.txt`, `bench/prompt512.txt` and the start of the first again) then 128 tokens, against llama-bench `-d 4096 -n 128`.
+
+| | brisk GPU | llama.cpp Metal |
+|---|---:|---:|
+| Prompt, 532 / 512 tokens | 160.8 (160.0-161.0) | 146.5 (146.3-146.6) |
+| Generation, 128 tokens | 18.3 (17.2-18.4) | 16.4 (16.38-16.42) |
+| Prompt, 4,028 tokens | 155.8 (155.0-157.0) | |
+| Generation at depth 4,028 / 4,096, 128 tokens | 17.2 (17.2-17.2) | 9.04 (9.04-9.06) |
+
+Reading: brisk leads by 10% on the prompt, 12% on generation and 1.9x at depth (its attention reads only the positions a token sees: the 1,024-position window on 40 of the 48 layer evaluations, a lane per position with the relative-position bias computed in place). A generated token is 53.6 ms of GPU time: the experts about 22 ms (1.85 GB, about 82 GB/s, through an NVFP4 gemv after ggml's `kernel_mul_mv_nvfp4_f32`), the loop controllers 1.9 ms (all of a layer's Q, K and V controllers in three dispatches; they were 5.8 ms as five dispatches each), the attention about 1 ms, the rest the Q8_0 projections and output (1.9 GB) and the serial chain of small dispatches of 48 layer evaluations (about 25 each). The prompt's time is mostly the grouped expert tiles (about two thirds); decoding E2M1 by the half-bit trick instead of a table lookup took it from 144 to 160 tokens/s. Correctness: perplexity 3.8856 on `tests/perplexity_text.txt` (llama.cpp Metal 3.8735, CPU 3.8929; brisk CPU 3.8869), one token at a time 3.8834, prompt512 1.4316 (llama.cpp Metal 1.4325); the logits after the eight `compare_logits.py` prompts are closer to llama.cpp Metal's (top token the same on all eight, greedy output identical for 48 tokens on six) than llama.cpp's CPU and Metal backends are to each other.
+
+(The GPU prompt reached 184.9 tokens/s and generation 20.4 in the 2026-12-16 kernel work: see Qwen4's 2026-12-16 section and [the single-token Q8_0 gemv](#a-single-token-q8_0-gemv-after-llamacpps-qwen4-and-inkling-2-2026-12-16).)
+
+### Gemma 4 26B-A4B Q4_0
+
+#### CPU and GPU (2026-12-17)
 
 ggml-org's `gemma-4-26B-A4B-it-Q4_0.gguf` (14.6 GB: 30 layers, each the dense MLP beside 8 of 128 Q4_0 experts) against llama.cpp `e31e6819`, alternating, 15 s pauses, `caffeinate -dims`, two runs each; brisk's prompt `bench/prompt512.txt` (492 tokens), generation 128 tokens from "Once"; llama-bench pp512 / tg128 (`-nopo 1` on the CPU).
 
@@ -156,33 +308,9 @@ Reading: the CPU is ahead, 22% on the prompt and 18% on generation. On the GPU t
 
 A one-token expert path (same day): a few tokens' assignments now take the per-row gemv, from `moe_route`'s direct layout, each row picking its expert: `matmul_q4_0` (llama.cpp's mul_vec_q_n structure) takes an expert id per activation row, gate|up as one paired dispatch with `gelu(gate) * up`, then down. A first version on `matmul_k`'s generic sub-block path (Q4_0 as a further format) ran at 25.3 tokens/s; dispatching the experts twice showed them at about 16 ms a token, near 50 GB/s for their 0.8 GB, so they moved to `matmul_q4_0`. Greedy text the same as the CPU's; every other Q4_0 file's prompt logits and generation bit-identical. GPU, alternating, two runs each: generation 33.0, 33.8 against llama.cpp's 35.6, 35.8 (was 20.0); prompt 356.1, 356.9 against 394.0, 401.9.
 
-### Inkling 2 Mini NVFP4 on the M4's CPU (2026-12-09)
+## Features
 
-brisk (working tree after `271849e`) against llama.cpp `230c2d5d` (llama-bench `-ngl 0 -nopo 1`, so its prompt stays on the CPU), alternating in each round, medians of 3, 20 s pauses, `caffeinate -dims`, plugged in. brisk's prompt is `bench/prompt512.txt` (532 tokens), its generation 128 tokens from "Once"; llama-bench pp512 / tg128. The file is ggml-org's `Inkling-2-Mini-NVFP4.gguf` (17.6 GB: NVFP4 experts in layers 0-19, Q8_0 elsewhere); layers 6-17 run three times per token. (The GPU section below came later.)
-
-| Engine | Threads | Prompt (512) | Generation (128) |
-|---|---:|---:|---:|
-| brisk CPU | 4 | 36.8 (35.8-38.1) | 14.5 (14.4-14.5) |
-| llama.cpp CPU | 4 | 25.4 (25.0-25.4) | 12.9 (12.8-13.2) |
-| brisk CPU | 10 | 60.9 (60.8-61.6) | 19.3 (19.2-19.4) |
-| llama.cpp CPU | 10 | 40.8 (40.5-41.1) | 12.4 (12.2-12.6) |
-
-Reading: brisk's prompt processing is 45-49% ahead and its generation 12% ahead at 4 threads, 56% at 10 (llama.cpp gains nothing from the efficiency cores). The prompt's time is the matrix multiplies (about 85%): the NVFP4 experts through a dot-product tile that unpacks a block once for 4 tokens (a 2x2 `smmla` tile measured at half its speed, 17.9 against 35.7 tokens/s, so the i8mm set uses the dot-product kernels) and the Q8_0 projections through the existing i8mm tiles. Generation reads about 3.8 GB a token (the loop re-reads the core's weights each pass: 1.1 GB of Q8_0 projections, 1.6 GB of NVFP4 and 0.3 GB of Q8_0 experts, 0.2 GB of float loop controllers, the 0.49 GB output), so 14.5 tokens/s is about 55 GB/s. On repetitive text `--draft lookup` (3 guesses a round) takes generation from 19 to 28 tokens/s at 10 threads with the same output. Perplexity: 3.8869 on `tests/perplexity_text.txt` (llama.cpp 3.8929), 2,464 tokens in 64 s at 10 threads.
-
-### Inkling 2 Mini NVFP4 on the M4's GPU (2026-12-09)
-
-brisk (working tree after `1025f3c`) against llama.cpp `230c2d5d` Metal (llama-bench `-ngl 99`), alternating in each round, medians of 3, 20 s pauses, `caffeinate -dims`, plugged in. brisk's prompt is `bench/prompt512.txt` (532 tokens), its generation 128 tokens from "Once"; at depth, a 4,028-token prompt (`tests/perplexity_text.txt`, `bench/prompt512.txt` and the start of the first again) then 128 tokens, against llama-bench `-d 4096 -n 128`.
-
-| | brisk GPU | llama.cpp Metal |
-|---|---:|---:|
-| Prompt, 532 / 512 tokens | 160.8 (160.0-161.0) | 146.5 (146.3-146.6) |
-| Generation, 128 tokens | 18.3 (17.2-18.4) | 16.4 (16.38-16.42) |
-| Prompt, 4,028 tokens | 155.8 (155.0-157.0) | |
-| Generation at depth 4,028 / 4,096, 128 tokens | 17.2 (17.2-17.2) | 9.04 (9.04-9.06) |
-
-Reading: brisk leads by 10% on the prompt, 12% on generation and 1.9x at depth (its attention reads only the positions a token sees: the 1,024-position window on 40 of the 48 layer evaluations, a lane per position with the relative-position bias computed in place). A generated token is 53.6 ms of GPU time: the experts about 22 ms (1.85 GB, about 82 GB/s, through an NVFP4 gemv after ggml's `kernel_mul_mv_nvfp4_f32`), the loop controllers 1.9 ms (all of a layer's Q, K and V controllers in three dispatches; they were 5.8 ms as five dispatches each), the attention about 1 ms, the rest the Q8_0 projections and output (1.9 GB) and the serial chain of small dispatches of 48 layer evaluations (about 25 each). The prompt's time is mostly the grouped expert tiles (about two thirds); decoding E2M1 by the half-bit trick instead of a table lookup took it from 144 to 160 tokens/s. Correctness: perplexity 3.8856 on `tests/perplexity_text.txt` (llama.cpp Metal 3.8735, CPU 3.8929; brisk CPU 3.8869), one token at a time 3.8834, prompt512 1.4316 (llama.cpp Metal 1.4325); the logits after the eight `compare_logits.py` prompts are closer to llama.cpp Metal's (top token the same on all eight, greedy output identical for 48 tokens on six) than llama.cpp's CPU and Metal backends are to each other.
-
-### Image input on the M4 (2026-12-09)
+### Image input (M4, 2026-12-09)
 
 Image encode time (preprocessing and the vision encoder; the language model not included), brisk `encode` against llama.cpp's libmtmd (`tests/ref/mtmd_ref`, `mtmd_encode_chunk` of the image, first encode of the process like brisk's), alternating, 20 s pauses, medians of 3, under `caffeinate -dims`; CPU 4 threads on both. The 220-token image is `tests/images/sunset.jpg` (640 x 360, encoded at 640 x 352: 880 patches); the 4,028-token one `tests/images/large.png` (2600 x 1800, scaled to 2432 x 1696: 16,112 patches).
 
@@ -316,12 +444,6 @@ Inkling, repeat prompt, `-n 600`: no draft 12.8, lookup 10.9 (34%), lookup with 
 
 Inkling's own drafter (DSpark: 3 layers reading the target's hidden states, block 8) is not in brisk; measured in unsloth's llama.cpp (branch `inkling2-dspark-0a9105de4`, Metal, flash attention), the same rendered prompt, 400 tokens at T 1.0 untruncated, 3 seeds: no drafter 16.9 tokens/s; DSpark (Q8_0, 0.50 GB) 2 guesses 16.3 (49-60% accepted), 3 guesses 15.2; the older padded-vocabulary file 13.9 and 13.3. On the M4's GPU a verification batch costs nearly as much as a token and half the guesses fail under sampling, so it gains nothing; not ported. (brisk on the same runs: 14.2, the generate sampler sorting the 200,000 logits for top-k 0; 16.4 greedy. `generate` and `serve` now draw untruncated sampling from the softmax in id order, as the agent does: 17.8, 17.8, 17.7 on seeds 1-3; the same distribution, other text for a seed; greedy and truncated sampling unchanged.)
 
-### A single-token Q8_0 gemv after llama.cpp's: Qwen4 and Inkling 2 on the M4's GPU (2026-12-16)
-
-Run twice in the decode pass, Inkling's Q8_0 projections cost 13.3 ms a token for 1.01 GB (q, gate, rel, sink, k, v: 76 GB/s) and the output projection 4.3 ms for 0.36 GB (84 GB/s); the experts 20.1 ms for 1.72 GB (86 GB/s). llama.cpp's `kernel_mul_mv_q8_0_f32` on the 201024 x 2304 output matrix (too large to stay cached): 4.67 ms, 105 GB/s, against brisk's 5.5. `matmul_q8` takes its shape: a threadgroup per row pair, its 4 simdgroups each with 8 blocks in flight, 4 lanes per block (matmul_k: a simdgroup per row pair, a lane per block). It serves one token's gemv when every matrix of the dispatch is Q8_0 (up to three, with the epilogues). Greedy tokens the same on all 58 runs of the 15 files (CPU and GPU, two prompts); the 10 GPU runs of files with Q8_0 matrices (Qwen4, Inkling, Gemma 4) differ only in rounding (prompt logits' cosine 1.0000000, the same top token).
-
-Generation, `--gpu --temp 0 -n 200`, before / after, two runs each alternating: Inkling 18.3, 18.2 / 20.1, 20.0; Qwen4 22.9, 22.8 / 24.7, 25.4; Gemma 4 E4B 29.8, 29.7 / 30.3, 30.2; Gemma 4 12B 13.3, 13.3 / 13.5, 13.5; Qwen4 with its prediction head unchanged (32.2, 31.6 / 31.9, 32.6: the verification batch is matmul_k's). Tried and dropped: matmul_k's split mode for every Q8_0 matrix (17.6 against 18.2); a concurrent encoder letting the layer's independent projections overlap (+1.5% before the new kernel, nothing after). The NVFP4 expert gemv is llama.cpp's kernel (its `test-backend-ops` on the same shapes: 101 GB/s for gate/up, 79 for down, whose 18 blocks a row leave lanes idle). Then `ink_gemv_nvfp4` took R rows a simdgroup (8 for down, 4 for gate/up) with the lane pairs taking (row, block) units in turn, so none idles: Inkling 20.0, 20.0, 20.1 / 20.4, 20.4, 20.5 (greedy), with lookup drafting 15.9, 15.8 / 16.3, 16.3; greedy tokens unchanged on 4 prompts with and without lookup and on the CPU; 4 simdgroups a threadgroup instead of 2 no faster. What is left in the "norm" profile section is mostly the profile's own per-section command buffers (20 extra dependent dispatches a layer, 960 a token, cost 1 ms): skipping the loop controllers (F32 weights, about 340 MB a token) saves 2.9 ms, the depth mixes 1.6 ms.
-
 ### `brisk serve --draft`: Qwen4's prediction head on the M4's GPU (2026-12-16)
 
 The same requests to `serve --gpu` with and without `--draft models/mtp-Qwen4-35B-A3B-Q8_0.gguf`, temperature 0 (a three-turn conversation reusing its prefix, a streamed answer, max_tokens 3, a stop string, another conversation and back, which rolls the session and the drafter back): all 8 answers identical. Generation, tokens/s, plain / drafted (guesses accepted): 24.4 / 29.7 (103 of 116), 24.4 / 30.2, 24.6 / 27.8, 25.2 / 30.3, 25.4 / 29.5, 25.1 / 30.9, 24.9 / 29.6 (140 of 159); sampled at temperature 1.0, 24.8 / 28.7. Qwen3-1.7B with `lookup` and with Qwen3-0.6B as draft model, GPU and CPU: the 8 greedy answers identical to the plain server's; a 96-token context filled to its end with each drafter (greedy and sampled) without error. `generate` and `agent` (four modes on Qwen3-1.7B: the logged messages) unchanged against the build before.
@@ -345,32 +467,95 @@ Before checkpoints, every request to these models re-evaluated its whole prompt:
 
 Answers at temperature 0: the same as before except where a reused prompt's last tokens, evaluated as their own batch, round differently from the whole prompt's batch (Qwen4's GPU logits differ by up to 0.009 and two answers took another word; Inkling one answer, late in its reasoning; Qwen3.5's CPU two), as reuse does on any model; the same with Qwen4's prediction head, whose guesses kept being accepted. Resuming from a checkpoint against rolling back in place after the same prompt: the logits bit-identical on both backends for Qwen3.5 0.8B, Qwen4 and Inkling (497- and 532-token prompts, 20 to 900 tokens generated in between); Inkling falls back to restarting once its sliding rings no longer hold the checkpoint's window (the CPU after 900 tokens, the GPU's larger rings after 1,100). Generation speed is unchanged (old and new binaries alternating on Inkling: 12.5-15.0 and 11.5-15.4 tokens/s, the machine slower that hour than earlier). The memory estimate now counts the snapshots and checkpoints the sessions hold: Qwen4 at 8,192 tokens on the GPU 20.73 to 21.40 GB.
 
-### Raspberry Pi 4 (4 threads; brisk medians of 3, llama-bench one repetition; every run started below 55 C)
+### A single-token Q8_0 gemv after llama.cpp's: Qwen4 and Inkling 2 (2026-12-16)
 
-| File | brisk | llama.cpp |
+Run twice in the decode pass, Inkling's Q8_0 projections cost 13.3 ms a token for 1.01 GB (q, gate, rel, sink, k, v: 76 GB/s) and the output projection 4.3 ms for 0.36 GB (84 GB/s); the experts 20.1 ms for 1.72 GB (86 GB/s). llama.cpp's `kernel_mul_mv_q8_0_f32` on the 201024 x 2304 output matrix (too large to stay cached): 4.67 ms, 105 GB/s, against brisk's 5.5. `matmul_q8` takes its shape: a threadgroup per row pair, its 4 simdgroups each with 8 blocks in flight, 4 lanes per block (matmul_k: a simdgroup per row pair, a lane per block). It serves one token's gemv when every matrix of the dispatch is Q8_0 (up to three, with the epilogues). Greedy tokens the same on all 58 runs of the 15 files (CPU and GPU, two prompts); the 10 GPU runs of files with Q8_0 matrices (Qwen4, Inkling, Gemma 4) differ only in rounding (prompt logits' cosine 1.0000000, the same top token).
+
+Generation, `--gpu --temp 0 -n 200`, before / after, two runs each alternating: Inkling 18.3, 18.2 / 20.1, 20.0; Qwen4 22.9, 22.8 / 24.7, 25.4; Gemma 4 E4B 29.8, 29.7 / 30.3, 30.2; Gemma 4 12B 13.3, 13.3 / 13.5, 13.5; Qwen4 with its prediction head unchanged (32.2, 31.6 / 31.9, 32.6: the verification batch is matmul_k's). Tried and dropped: matmul_k's split mode for every Q8_0 matrix (17.6 against 18.2); a concurrent encoder letting the layer's independent projections overlap (+1.5% before the new kernel, nothing after). The NVFP4 expert gemv is llama.cpp's kernel (its `test-backend-ops` on the same shapes: 101 GB/s for gate/up, 79 for down, whose 18 blocks a row leave lanes idle). Then `ink_gemv_nvfp4` took R rows a simdgroup (8 for down, 4 for gate/up) with the lane pairs taking (row, block) units in turn, so none idles: Inkling 20.0, 20.0, 20.1 / 20.4, 20.4, 20.5 (greedy), with lookup drafting 15.9, 15.8 / 16.3, 16.3; greedy tokens unchanged on 4 prompts with and without lookup and on the CPU; 4 simdgroups a threadgroup instead of 2 no faster. What is left in the "norm" profile section is mostly the profile's own per-section command buffers (20 extra dependent dispatches a layer, 960 a token, cost 1 ms): skipping the loop controllers (F32 weights, about 340 MB a token) saves 2.9 ms, the depth mixes 1.6 ms.
+
+### The batched attention's scores buffer (2026-12-19)
+
+Each threadgroup scored its 16 query rows over the whole context, so the buffer was 256 threadgroups x 16 x context x 6 bytes, 805 MB at 32,768 tokens. A threadgroup now scores at most 4,096 positions (`SCORE_CHUNK`): a longer span is split, each split writing its partial sums (the kernel's existing partial output) and `attention_combine` merging them; a sliding layer's block spans its window and tokens and is never split.
+
+GPU scratch at 32,768 tokens: Glimmer 0.31 GB against 0.96 (the session 15.41 GB against 16.06), Qwen4 0.41 against 1.07.
+
+| Perplexity on README.md, GPU | Before | After |
 |---|---:|---:|
-| Qwen3-0.6B pure Q4_0 | 30.6 / 10.6 | 18.9 / 10.1 |
-| Qwen3-0.6B Q4_0 | 29.8 / 9.6 | 19.0 / 9.3 |
-| Qwen3-1.7B pure Q4_0 | 11.0 / 3.7 | 6.7 / 3.7 |
-| Qwen3-1.7B Q4_0 | 10.6 / 3.4 | 6.7 / 3.4 |
-| Qwen3-1.7B Q4_K_M | 8.6 / 3.3 | 7.0 / 3.2 |
-| BitNet 2B4T TQ2_0 (e4) | 8.6 / 4.8 | 8.0 / 4.8 |
-| BitNet 2B4T TQ2_0 | 8.6 / 4.4 | 8.0 / 4.4 |
-| Llama-3.2-1B Q4_K_M | 12.7 / 4.5 | 10.8 / 4.5 |
-| Llama-3.2-3B Q4_K_M | 4.3 / 1.8 | 3.4 / 1.8 |
-| Qwen2.5-1.5B Q4_K_M | 9.3 / 3.7 | 7.6 / 3.6 |
-| DeepSeek-R1-Distill-Qwen 1.5B Q4_K_M | 9.2 / 3.7 | 7.6 / 3.7 |
-| SmolLM2-1.7B Q4_K_M | 7.5 / 3.4 | 6.3 / 3.3 |
-| Gemma-3-1B pure Q4_0 | 21.8 / 6.2 | 13.1 / 6.2 |
-| Gemma-3-1B Q4_K_M | 16.3 / 4.5 | 11.1 / 4.4 |
-| LFM2-1.2B Q4_0 | 15.6 / 5.2 | 9.7 / 5.1 |
-| Gemma-4-E2B Q4_0 | 7.3 / 2.3 | 4.5 / 2.3 |
-| SmolLM3-3B Q4_K_M | 4.3 / 1.9 | 3.3 / 1.9 |
-| Qwen3.5-0.8B Q4_0 | 23.1 / 5.8 | 15.1 / 5.3 |
+| Gemma 3 1B | 27.8473 | 27.8475 |
+| Qwen3-1.7B | 17.8953 | 17.8957 |
+| Qwen4 | 4.6486 | 4.6417 |
+| Glimmer | 4.8890 | 4.8888 |
 
-Reading (2026-11-04, steady state at 1500 MHz with the heat sink): brisk is ahead on prompt processing for every file, 1.2-1.7x (the Q4_0 files 1.6x, the K-quant files 1.2-1.5x, BitNet 1.08x), and generation is level — within 2% on every file, both engines at the memory-bandwidth ceiling. The October table's generation lead of 2-9% was llama.cpp's longer runs being thermally throttled; its prompt numbers were depressed too (Gemma 3 Q4_0 11.4 then, 13.1 now), which is why the prompt ratios here are smaller than the 1.2-1.9x stated before.
+Qwen4's greedy generation after README with `--kv q8` identical; Glimmer's prompt of 4,795 tokens 45.9, 44.4 before against 45.0, 45.6 after.
 
-## MacBook Air M4 (4 performance + 6 efficiency cores, 32 GB)
+## Coding agent
+
+### Qwen4 against Inkling on the easy tasks (2026-12-11)
+
+`brisk agent` on the five tasks in `bench/agent/tasks`, run by `python3 bench/agent/run.py --models qwen4,inkling --repeat 2` (and `--models qwen4-draft`): each task's fixture copied to a fresh directory, the agent run with `--yes --gpu --max-steps 40`, the task's hidden tests copied in afterwards and its check run. MacBook Air M4, plugged in, 20 s between runs, brisk built from this tree. Sampling: the publishers' settings (Qwen4 temperature 1.0, top-p 0.95, top-k 20; Inkling temperature 1.0 untruncated), seeds 1 and 2; the reasoning effort the templates' default (high). `qwen4-draft` is Qwen4 with its prediction head (`--draft mtp-Qwen4-35B-A3B-Q8_0.gguf`), greedy, one run.
+
+The tasks: `fix-wordfreq` (two bugs in a word-frequency module, one only stated in a docstring), `add-feature` (a method and its test), `roman-spec` (two functions to a docstring specification, with the invalid inputs to refuse), `refactor-report` (extract a helper from three copies, output unchanged), `rust-ring` (two bugs in a Rust ring buffer).
+
+| model | passed | steps (mean) | generated tokens (mean) | context at the end (mean) | tool calls (failed) | wall s (median / mean) | generation tokens/s |
+|---|---|---|---|---|---|---|---|
+| Qwen4-35B-A3B Q4_K_M | 10/10 | 5.6 | 1,178 | 3,633 | 62 (1) | 59 / 83 | 21.1 |
+| Inkling 2 Mini NVFP4 | 10/10 | 7.6 | 3,874 | 7,079 | 75 (8) | 146 / 321 | 13.6 |
+| Qwen4 + prediction head, greedy | 5/5 | 5.0 | 872 | 3,148 | 28 (0) | 50 / 66 | 25.0 (94% of guesses accepted) |
+
+Per task (steps, generated tokens, seconds; seeds 1 and 2):
+
+| task | Qwen4 | Inkling |
+|---|---|---|
+| add-feature | 5, 740, 63 / 4, 560, 46 | 7, 873, 84 / 9, 1,523, 146 |
+| fix-wordfreq | 4, 622, 46 / 4, 498, 49 | 7, 1,543, 129 / 5, 1,100, 101 |
+| refactor-report | 4, 532, 51 / 4, 491, 49 | 6, 764, 81 / 4, 665, 71 |
+| roman-spec | 9, 2,500, 137 / 12, 4,457, 257 | 10, 10,852, 845 / 10, 17,384, 1,389 |
+| rust-ring | 4, 560, 59 / 6, 815, 74 | 11, 2,117, 202 / 7, 1,914, 166 |
+
+What it shows, with ten runs a model on five small tasks: both models solve all of them, so the tasks do not separate them on success; they separate them on cost. Qwen4 reaches the same result in fewer steps, with a third of the generated tokens and a quarter of the time (Inkling's median run 2.5x Qwen4's, its mean 3.9x). Most of the gap is reasoning: Inkling at its default effort reasons at length (on `roman-spec` 10,000-17,000 tokens, which also takes its context to 14-21k and its generation down to about 13 tokens/s from 17 at short depths), and makes more failed calls (8 against 1: edit_file text that did not match, a command that failed) that it then recovers from. Qwen4 generates faster on this Mac in any case (21 against 17 tokens/s at short depths). Differences between the two seeds of one model are as large as some differences between the models, and the tasks are modest; harder tasks (several files, a failing build, ambiguity) are needed before reading the pass rates as a ranking. The prediction head speeds Qwen4's generation by 18% here (greedy, so its outputs are not the sampled runs').
+
+The cache across steps: what a step evaluates after the first (the tool results and the next header), from the transcripts of the 20 runs above:
+
+| | steps | tokens evaluated per step (median / mean / max) | seconds (median / mean) | a full re-evaluation of the context instead (median / mean, at the first prompt's rate) |
+|---|---|---|---|---|
+| Qwen4 | 46 | 156 / 256 / 1,142 | 1.08 / 1.43 | 10.6 s / 13.0 s |
+| Inkling | 66 | 242 / 264 / 984 | 2.55 / 2.87 | 23.7 s / 37.8 s |
+
+No step re-evaluated anything: the model's own tokens stay in the cache, and in 109 of the 112 steps they were exactly the template's rendering of the parsed turn, so the session held the full render token for token; in the other 3 (all after turns of hundreds to thousands of tokens) the tokens from some point of the turn differ from what re-tokenizing the rendered text gives, and were kept as the model wrote them. At a new user message the cost is the same: the message and the header. Interactive sessions (a pty, the add-feature fixture, a second request after the first answer, `--yes`): Qwen4 evaluated 55 tokens for the second message with 3,078 kept (11 steps, 4,214 tokens in context, both requests done, tests passing, 122 s); Inkling 48 tokens with 5,249 kept (12 steps, 7,928 in context, both done, 339 s; its last steps ran at 5-14 tokens/s and its prefills at 28-80 tokens/s, with 3.9 GB of swap in use on the machine, so that session's speed is not representative). Qwen3-1.7B, whose template drops the reasoning of turns before the last user message, re-evaluated 489 tokens from its first answer on at the second message (0.76 s), where appending would have taken about 30.
+
+The prediction-head runs first failed 3 of 5 with "the prediction head lost step with the target": when the model's end token came as an accepted guess, the agent rolled the session back within the last batch, and the head, which learns of rollbacks only through `observe`, met the next prefill batch out of step. With `observe` after the agent's rollbacks, the rerun above passed 5 of 5.
+
+### The harder tasks (2026-12-16)
+
+Five harder tasks added to `bench/agent/tasks`, each checked to fail its hidden tests as shipped and pass with a reference solution: `cache-bugs` (an LRU and a TTL cache with bugs given only as symptoms; the visible tests pass), `calc-spec` (an expression evaluator to a detailed specification: precedence, right-associative `^`, unary signs, int or float results, errors with positions), `rust-intervals` (a Rust interval set that merges and splits, checked against a model over random operations), `crash-trace` (a report CLI's crash whose fix uncovers two more bugs across three modules, with time zones), `close-pairs` (make an O(n²) count fast for 100,000 points without changing any result). Run by `python3 bench/agent/run.py --models qwen4-draft,inkling --tasks cache-bugs,calc-spec,rust-intervals,crash-trace,close-pairs`, seed 1, sampled with the publishers' settings, 1800 s a run; `qwen4-draft` is Qwen4 with its prediction head (now the default). The runs are in `bench/agent/results/2026-12-16-m4-gpu-hard.*`.
+
+| task | Qwen4 + head (steps, generated, seconds) | Inkling |
+|---|---|---|
+| cache-bugs | pass: 10, 3,533, 189 | pass: 12, 6,032, 429 |
+| calc-spec | pass: 19, 13,066, 665 | fail: turn limit (3, 16,488, 1,030) |
+| rust-intervals | pass: 32, 20,555, 1,173 | pass, context full: 14, 25,561, 1,711 |
+| crash-trace | pass: 12, 3,357, 183 | pass: 10, 5,988, 407 |
+| close-pairs | fail: turn limit (3, 16,478, 892); rerun: pass (timed out at 1,800 s, still checking its own work) | fail: turn limit (3, 16,481, 1,041); rerun: fail, turn limit |
+| passed | 4/5 (5/5 with the rerun) | 3/5 |
+| generation tokens/s | 20.9 (80% of guesses accepted) | 16.1 |
+
+Every failure is the same: the model reasons through one whole turn (16,384 tokens) without writing a file or calling a tool, and the run ends there. Inkling did so on `calc-spec` hand-tracing parses it had already got right, and on `close-pairs` twice, the second time proving that float cell boundaries cannot lose a pair. The first `close-pairs` text asked for 100,000 points in two seconds "for every input", which reads as a worst case (all points equal) that cannot be met, and both models spent their turn on it; the text now says what is timed (uniform points in a 1000 × 1000 square, d = 1) and that dense inputs may stay slow but must give the same results; the hidden tests did not change. Unlike the five easy tasks, these separate the models on success, not only on cost; with one seed each, that is an indication, not a ranking.
+
+A reasoning budget (2026-12-17): a turn still reasoning after 12,288 of its 16,384 tokens has its reasoning closed for it, a short note and the block's end tag in the model's own turn (Qwen's "thinking budget"), and goes on with 4,096 tokens to act; the turn limit ended the run before. The two failing tasks again, seed 1 (`bench/agent/results/2026-12-17-m4-gpu-budget.*`): Qwen4 + head passed both without reaching the budget (`calc-spec` 11 steps, 526 s; `close-pairs` 11 steps, 721 s). Inkling passed `close-pairs`: its third turn reasoned to the budget, took the note and wrote its solution in the same turn (15,766 tokens, 1,254 s), then tested it in 8 more steps (1,767 s in all, 100,000 points in 0.22 s). On `calc-spec` the budget fired too and Inkling acted (a script checking Python's number semantics, not the evaluator), then reasoned at length again and the run reached its 30-minute limit: at about 13-16 tokens/s a budget-length turn is a quarter of an hour, so Inkling's lower reasoning efforts are what is left to try.
+
+#### Gemma 4 26B-A4B (2026-12-17)
+
+Gemma 4 26B-A4B as a coding agent (2026-12-17; `gemma-26b` and `gemma-26b-think` presets, seed 1, `bench/agent/results/2026-12-17-m4-gpu-gemma.*`). With thinking off (its template's default) it passed `fix-wordfreq` in 60 s but declared `cache-bugs` done with the bug left, and on `calc-spec` repeated a `write_file` without its `path` ten times; that run was stopped. With thinking on (`--effort on`): `cache-bugs` pass (975 s), `rust-intervals` pass (607 s, the fastest of the three models), `close-pairs` pass (723 s of the agent's time); `calc-spec` failed with a full context after `edit_file` and `write_file` calls without their path (arguments render sorted by name in Gemma's format, so the path came after a 4,000-character text) and with read_file's line numbers pasted into the new text; `crash-trace` ended after one step: a call with an unclosed string (`path:<|"|>.}`) did not parse, and the agent took the turn for its answer. Two agent faults and a format trap, so the agent changed: a turn whose calls all fail to parse gets a note asking for the call again (at most 3 turns in a row) instead of ending the run; the file tools' path argument is `file_path` (sorting before `new_text`, `old_text` and `text`; `file` measured worse, as Qwen4 wrote `file_path` for it, 2 failed calls a task; `path`, `file` and `content` are still taken); new text or a file's text that carries read_file's line numbers on every line is refused. Qwen4 on the easy tasks after the change: no failed call (`fix-wordfreq` 41 s, `add-feature` 51 s). Gemma again: `calc-spec` pass (12 steps, 1,147 s), `crash-trace` fail (20 steps: it fixed the time zones and the stray logout but not the events out of order). So 4 of 5 for Gemma (thinking on, after the fixes), as Inkling, against Qwen4's 5; it generates fastest (27-33 tokens/s) but reasons at Inkling's length (17,000-42,000 characters a turn on `calc-spec`).
+
+#### Muse Glimmer 1.5 (2026-12-19)
+
+Muse Glimmer 1.5 as a coding agent (2026-12-19; `glimmer-high` preset: `--effort high`, the publisher's sampling, its DFlash-2 drafter; seed 1, 5,400 s a run; `bench/agent/results/2026-12-19-m4-gpu-glimmer.*`): 5 of 5 at the first attempt, with no failed tool call: `cache-bugs` 15 steps, 1,755 s; `calc-spec` 10 steps, 2,376 s; `rust-intervals` 17 steps, 1,760 s; `crash-trace` 18 steps, 882 s; `close-pairs` 14 steps, 4,718 s (it read the task as stated; Qwen4 and Inkling first needed its text clarified, then a reasoning budget). It reasons less than Inkling and Gemma (5,000-21,000 tokens a task) but generates at 4.5-7.1 tokens/s with the drafter (7.1 on `crash-trace` and `rust-intervals`, 11-19k of context; 4.5 on `close-pairs`, 24k), so a task takes 1.5x (`rust-intervals`) to 9x (`cache-bugs`, without the drafter) Qwen4's time. The drafter's guesses were 39% accepted (36,191 of 92,981), as in the plain benchmark; on `cache-bugs` the memory check left it out (19.87 GB needed, 18.90 GB free at the start) and that run generated at 4.2 tokens/s.
+
+## Small models on the M4 (October 2026)
+
+MacBook Air M4 (4 performance + 6 efficiency cores, 32 GB). The phases' measurements of the small models, oldest first; [Where brisk stands](#small-models-on-the-m4-2026-10-26) has the final sweep.
+
+### llama.cpp baseline (2026-10-05)
 
 llama.cpp commit `8216c84` (2026-10-05), 512-token prompt, 128 generated tokens, 5 repetitions, 20 s cool-down between tests. Speeds in tokens/s.
 
@@ -409,7 +594,7 @@ Ceiling = bandwidth / model file size. This is approximate: `membw` is a simple 
 - Prompt processing is compute-bound: Metal is 2.5-4x faster than CPU, and KleidiAI adds only about 10%. There is room for a better CPU path.
 - Beyond that, fewer bits per weight is the remaining lever, as the roadmap assumes.
 
-### brisk on the M4 (current)
+### brisk on the M4's CPU (October)
 
 Idle machine, 20 s pause between runs (as llama-bench's --delay; the fanless Air throttles otherwise, and brisk's compute-heavier kernels suffer more from that than llama.cpp's), prompt = ~500 tokens, generation = 128 tokens from an almost empty context, medians of 5. llama.cpp CPU and Metal numbers are from the baseline runs on the same files. Tokens/s.
 
@@ -551,65 +736,9 @@ For comparison the CPU at 4 threads: fresh 68 plain / 54 with lookup; repeat 163
 
 Measured along the way: a 128x64 tile with 8 simdgroups ran 3x slower (register pressure), as did unrolling the gemv's block loop; halving threadgroup memory per tile changed nothing; block-major 8x8 operand layouts with contiguous `simdgroup_load`s gave +8%; fusing the residual adds and SiLU gate into the matmul epilogues and writing half activations from the producers gave +5%; splitting a single token's attention over position chunks took long-context generation from 68 to 80 tokens/s. A `uint` load at a 2-byte-aligned address inside an 18-byte Q4_0 block is silently rounded down to 4 bytes on this GPU; `metal_test` exists because of it.
 
-## Agent: Qwen4 against Inkling as coding agents (2026-12-11)
+## Raspberry Pi 4
 
-`brisk agent` on the five tasks in `bench/agent/tasks`, run by `python3 bench/agent/run.py --models qwen4,inkling --repeat 2` (and `--models qwen4-draft`): each task's fixture copied to a fresh directory, the agent run with `--yes --gpu --max-steps 40`, the task's hidden tests copied in afterwards and its check run. MacBook Air M4, plugged in, 20 s between runs, brisk built from this tree. Sampling: the publishers' settings (Qwen4 temperature 1.0, top-p 0.95, top-k 20; Inkling temperature 1.0 untruncated), seeds 1 and 2; the reasoning effort the templates' default (high). `qwen4-draft` is Qwen4 with its prediction head (`--draft mtp-Qwen4-35B-A3B-Q8_0.gguf`), greedy, one run.
-
-The tasks: `fix-wordfreq` (two bugs in a word-frequency module, one only stated in a docstring), `add-feature` (a method and its test), `roman-spec` (two functions to a docstring specification, with the invalid inputs to refuse), `refactor-report` (extract a helper from three copies, output unchanged), `rust-ring` (two bugs in a Rust ring buffer).
-
-| model | passed | steps (mean) | generated tokens (mean) | context at the end (mean) | tool calls (failed) | wall s (median / mean) | generation tokens/s |
-|---|---|---|---|---|---|---|---|
-| Qwen4-35B-A3B Q4_K_M | 10/10 | 5.6 | 1,178 | 3,633 | 62 (1) | 59 / 83 | 21.1 |
-| Inkling 2 Mini NVFP4 | 10/10 | 7.6 | 3,874 | 7,079 | 75 (8) | 146 / 321 | 13.6 |
-| Qwen4 + prediction head, greedy | 5/5 | 5.0 | 872 | 3,148 | 28 (0) | 50 / 66 | 25.0 (94% of guesses accepted) |
-
-Per task (steps, generated tokens, seconds; seeds 1 and 2):
-
-| task | Qwen4 | Inkling |
-|---|---|---|
-| add-feature | 5, 740, 63 / 4, 560, 46 | 7, 873, 84 / 9, 1,523, 146 |
-| fix-wordfreq | 4, 622, 46 / 4, 498, 49 | 7, 1,543, 129 / 5, 1,100, 101 |
-| refactor-report | 4, 532, 51 / 4, 491, 49 | 6, 764, 81 / 4, 665, 71 |
-| roman-spec | 9, 2,500, 137 / 12, 4,457, 257 | 10, 10,852, 845 / 10, 17,384, 1,389 |
-| rust-ring | 4, 560, 59 / 6, 815, 74 | 11, 2,117, 202 / 7, 1,914, 166 |
-
-What it shows, with ten runs a model on five small tasks: both models solve all of them, so the tasks do not separate them on success; they separate them on cost. Qwen4 reaches the same result in fewer steps, with a third of the generated tokens and a quarter of the time (Inkling's median run 2.5x Qwen4's, its mean 3.9x). Most of the gap is reasoning: Inkling at its default effort reasons at length (on `roman-spec` 10,000-17,000 tokens, which also takes its context to 14-21k and its generation down to about 13 tokens/s from 17 at short depths), and makes more failed calls (8 against 1: edit_file text that did not match, a command that failed) that it then recovers from. Qwen4 generates faster on this Mac in any case (21 against 17 tokens/s at short depths). Differences between the two seeds of one model are as large as some differences between the models, and the tasks are modest; harder tasks (several files, a failing build, ambiguity) are needed before reading the pass rates as a ranking. The prediction head speeds Qwen4's generation by 18% here (greedy, so its outputs are not the sampled runs').
-
-The cache across steps: what a step evaluates after the first (the tool results and the next header), from the transcripts of the 20 runs above:
-
-| | steps | tokens evaluated per step (median / mean / max) | seconds (median / mean) | a full re-evaluation of the context instead (median / mean, at the first prompt's rate) |
-|---|---|---|---|---|
-| Qwen4 | 46 | 156 / 256 / 1,142 | 1.08 / 1.43 | 10.6 s / 13.0 s |
-| Inkling | 66 | 242 / 264 / 984 | 2.55 / 2.87 | 23.7 s / 37.8 s |
-
-No step re-evaluated anything: the model's own tokens stay in the cache, and in 109 of the 112 steps they were exactly the template's rendering of the parsed turn, so the session held the full render token for token; in the other 3 (all after turns of hundreds to thousands of tokens) the tokens from some point of the turn differ from what re-tokenizing the rendered text gives, and were kept as the model wrote them. At a new user message the cost is the same: the message and the header. Interactive sessions (a pty, the add-feature fixture, a second request after the first answer, `--yes`): Qwen4 evaluated 55 tokens for the second message with 3,078 kept (11 steps, 4,214 tokens in context, both requests done, tests passing, 122 s); Inkling 48 tokens with 5,249 kept (12 steps, 7,928 in context, both done, 339 s; its last steps ran at 5-14 tokens/s and its prefills at 28-80 tokens/s, with 3.9 GB of swap in use on the machine, so that session's speed is not representative). Qwen3-1.7B, whose template drops the reasoning of turns before the last user message, re-evaluated 489 tokens from its first answer on at the second message (0.76 s), where appending would have taken about 30.
-
-The prediction-head runs first failed 3 of 5 with "the prediction head lost step with the target": when the model's end token came as an accepted guess, the agent rolled the session back within the last batch, and the head, which learns of rollbacks only through `observe`, met the next prefill batch out of step. With `observe` after the agent's rollbacks, the rerun above passed 5 of 5.
-
-
-## Agent: harder tasks (2026-12-16)
-
-Five harder tasks added to `bench/agent/tasks`, each checked to fail its hidden tests as shipped and pass with a reference solution: `cache-bugs` (an LRU and a TTL cache with bugs given only as symptoms; the visible tests pass), `calc-spec` (an expression evaluator to a detailed specification: precedence, right-associative `^`, unary signs, int or float results, errors with positions), `rust-intervals` (a Rust interval set that merges and splits, checked against a model over random operations), `crash-trace` (a report CLI's crash whose fix uncovers two more bugs across three modules, with time zones), `close-pairs` (make an O(n²) count fast for 100,000 points without changing any result). Run by `python3 bench/agent/run.py --models qwen4-draft,inkling --tasks cache-bugs,calc-spec,rust-intervals,crash-trace,close-pairs`, seed 1, sampled with the publishers' settings, 1800 s a run; `qwen4-draft` is Qwen4 with its prediction head (now the default). The runs are in `bench/agent/results/2026-12-16-m4-gpu-hard.*`.
-
-| task | Qwen4 + head (steps, generated, seconds) | Inkling |
-|---|---|---|
-| cache-bugs | pass: 10, 3,533, 189 | pass: 12, 6,032, 429 |
-| calc-spec | pass: 19, 13,066, 665 | fail: turn limit (3, 16,488, 1,030) |
-| rust-intervals | pass: 32, 20,555, 1,173 | pass, context full: 14, 25,561, 1,711 |
-| crash-trace | pass: 12, 3,357, 183 | pass: 10, 5,988, 407 |
-| close-pairs | fail: turn limit (3, 16,478, 892); rerun: pass (timed out at 1,800 s, still checking its own work) | fail: turn limit (3, 16,481, 1,041); rerun: fail, turn limit |
-| passed | 4/5 (5/5 with the rerun) | 3/5 |
-| generation tokens/s | 20.9 (80% of guesses accepted) | 16.1 |
-
-Every failure is the same: the model reasons through one whole turn (16,384 tokens) without writing a file or calling a tool, and the run ends there. Inkling did so on `calc-spec` hand-tracing parses it had already got right, and on `close-pairs` twice, the second time proving that float cell boundaries cannot lose a pair. The first `close-pairs` text asked for 100,000 points in two seconds "for every input", which reads as a worst case (all points equal) that cannot be met, and both models spent their turn on it; the text now says what is timed (uniform points in a 1000 × 1000 square, d = 1) and that dense inputs may stay slow but must give the same results; the hidden tests did not change. Unlike the five easy tasks, these separate the models on success, not only on cost; with one seed each, that is an indication, not a ranking.
-
-A reasoning budget (2026-12-17): a turn still reasoning after 12,288 of its 16,384 tokens has its reasoning closed for it, a short note and the block's end tag in the model's own turn (Qwen's "thinking budget"), and goes on with 4,096 tokens to act; the turn limit ended the run before. The two failing tasks again, seed 1 (`bench/agent/results/2026-12-17-m4-gpu-budget.*`): Qwen4 + head passed both without reaching the budget (`calc-spec` 11 steps, 526 s; `close-pairs` 11 steps, 721 s). Inkling passed `close-pairs`: its third turn reasoned to the budget, took the note and wrote its solution in the same turn (15,766 tokens, 1,254 s), then tested it in 8 more steps (1,767 s in all, 100,000 points in 0.22 s). On `calc-spec` the budget fired too and Inkling acted (a script checking Python's number semantics, not the evaluator), then reasoned at length again and the run reached its 30-minute limit: at about 13-16 tokens/s a budget-length turn is a quarter of an hour, so Inkling's lower reasoning efforts are what is left to try.
-
-Gemma 4 26B-A4B as a coding agent (2026-12-17; `gemma-26b` and `gemma-26b-think` presets, seed 1, `bench/agent/results/2026-12-17-m4-gpu-gemma.*`). With thinking off (its template's default) it passed `fix-wordfreq` in 60 s but declared `cache-bugs` done with the bug left, and on `calc-spec` repeated a `write_file` without its `path` ten times; that run was stopped. With thinking on (`--effort on`): `cache-bugs` pass (975 s), `rust-intervals` pass (607 s, the fastest of the three models), `close-pairs` pass (723 s of the agent's time); `calc-spec` failed with a full context after `edit_file` and `write_file` calls without their path (arguments render sorted by name in Gemma's format, so the path came after a 4,000-character text) and with read_file's line numbers pasted into the new text; `crash-trace` ended after one step: a call with an unclosed string (`path:<|"|>.}`) did not parse, and the agent took the turn for its answer. Two agent faults and a format trap, so the agent changed: a turn whose calls all fail to parse gets a note asking for the call again (at most 3 turns in a row) instead of ending the run; the file tools' path argument is `file_path` (sorting before `new_text`, `old_text` and `text`; `file` measured worse, as Qwen4 wrote `file_path` for it, 2 failed calls a task; `path`, `file` and `content` are still taken); new text or a file's text that carries read_file's line numbers on every line is refused. Qwen4 on the easy tasks after the change: no failed call (`fix-wordfreq` 41 s, `add-feature` 51 s). Gemma again: `calc-spec` pass (12 steps, 1,147 s), `crash-trace` fail (20 steps: it fixed the time zones and the stray logout but not the events out of order). So 4 of 5 for Gemma (thinking on, after the fixes), as Inkling, against Qwen4's 5; it generates fastest (27-33 tokens/s) but reasons at Inkling's length (17,000-42,000 characters a turn on `calc-spec`).
-
-Muse Glimmer 1.5 as a coding agent (2026-12-19; `glimmer-high` preset: `--effort high`, the publisher's sampling, its DFlash-2 drafter; seed 1, 5,400 s a run; `bench/agent/results/2026-12-19-m4-gpu-glimmer.*`): 5 of 5 at the first attempt, with no failed tool call: `cache-bugs` 15 steps, 1,755 s; `calc-spec` 10 steps, 2,376 s; `rust-intervals` 17 steps, 1,760 s; `crash-trace` 18 steps, 882 s; `close-pairs` 14 steps, 4,718 s (it read the task as stated; Qwen4 and Inkling first needed its text clarified, then a reasoning budget). It reasons less than Inkling and Gemma (5,000-21,000 tokens a task) but generates at 4.5-7.1 tokens/s with the drafter (7.1 on `crash-trace` and `rust-intervals`, 11-19k of context; 4.5 on `close-pairs`, 24k), so a task takes 1.5x (`rust-intervals`) to 9x (`cache-bugs`, without the drafter) Qwen4's time. The drafter's guesses were 39% accepted (36,191 of 92,981), as in the plain benchmark; on `cache-bugs` the memory check left it out (19.87 GB needed, 18.90 GB free at the start) and that run generated at 4.2 tokens/s.
-
-## Raspberry Pi 4 Model B (4 GB, Cortex-A72 x4, Debian 13, 64-bit)
+### The board (4 GB, Cortex-A72 x4, Debian 13, 64-bit) and its temperature
 
 Thermal note: the board got a heat sink on 2026-11-03. Since then four minutes of 4-thread generation plateau at 74-76 C with the clock steady at 1500 MHz and no throttling (idle 44 C); before it, long runs reached 80-83 C and throttled, so the numbers below taken over several minutes (llama-bench passes in particular) may be a few percent low.
 
