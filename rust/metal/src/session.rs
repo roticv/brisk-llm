@@ -807,6 +807,9 @@ pub struct Session {
     /// the latest `ring` of them, which bounds how far back a rollback can go.
     ring: usize,
     ring_top: usize,
+    /// Positions between a batched-attention threadgroup's score rows: SCORE_CHUNK,
+    /// or the context rounded to 8 when shorter (the scores buffer is sized by it).
+    score_stride: usize,
     /// Every matrix has rows and columns in multiples of 64, as the tiled kernel needs.
     tiles_fit: bool,
 
@@ -953,6 +956,7 @@ impl Session {
             checkpoints: Vec::new(),
             ring: 0,
             ring_top: 0,
+            score_stride: SCORE_CHUNK,
             tiles_fit: false,
             windows: Vec::new(),
             cpu_table,
@@ -1938,7 +1942,8 @@ impl Session {
         // dispatch: 16 x SCORE_CHUNK x 6 bytes per threadgroup (float scores, half
         // probabilities), 100 MB.
         let groups = score_groups(c, max_context);
-        s.scores = self.make(groups * 16 * SCORE_CHUNK.min(max_context.div_ceil(8) * 8) * 6)?;
+        self.score_stride = SCORE_CHUNK.min(max_context.div_ceil(8) * 8);
+        s.scores = self.make(groups * 16 * self.score_stride * 6)?;
         // Partials: the small kernel's SMALL_BATCH tokens x heads x splits, or the batched
         // kernel's 16 query rows a threadgroup; each head_dim + 2 floats.
         let widest_head = (0..self.layers.len())
@@ -3082,7 +3087,7 @@ impl Session {
             },
             listed: listed as u32,
             base: base as u32,
-            score_stride: SCORE_CHUNK as u32,
+            score_stride: self.score_stride as u32,
         };
         if small {
             p.pipeline(&self.k.attention_small_by_kind[kind]);
@@ -3118,14 +3123,16 @@ impl Session {
                 }
                 None => (s.k_cache.as_deref(), s.v_cache.as_deref(), cache_layer),
             };
-            // A threadgroup scores at most SCORE_CHUNK positions: a sliding layer's
-            // block spans its window and tokens (and a bidirectional image's batch);
-            // a longer span is split, the splits' partial sums merged below.
-            let fits = visible <= SCORE_CHUNK || (slides && window + n + 32 <= SCORE_CHUNK);
+            // A threadgroup scores at most score_stride positions (SCORE_CHUNK, or a shorter
+            // context's): a sliding layer's block spans its window and tokens (and a
+            // bidirectional image's batch); a longer span is split, the splits' partial sums
+            // merged below.
+            let stride = self.score_stride;
+            let fits = visible <= stride || (slides && window + n + 32 <= stride);
             let (bsplits, bchunk) = if fits {
                 (1, chunk as usize)
             } else {
-                (visible.div_ceil(SCORE_CHUNK), SCORE_CHUNK)
+                (visible.div_ceil(stride), stride)
             };
             // Token chunks of at most ATTENTION_GROUPS threadgroups (or one token block's
             // splits), each reusing the scores buffer.
