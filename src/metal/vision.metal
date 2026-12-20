@@ -1,6 +1,6 @@
 // Vision encoder kernels (brisk-metal's vision.rs): a float matrix product for
-// every projection and for attention's two products, LayerNorm, RMS norm,
-// GELU (tanh, exact-erf, gated), the residual add, per-channel scales, the 2D
+// every projection and for attention's two products (exact-erf GELU and the residual add
+// fused into it), LayerNorm, RMS norm, GELU (tanh, gated), the residual add, per-channel scales, the 2D
 // rotary positions, a row softmax, and Gemma 4's pooling and Inkling's patch
 // merge. Compiled on its own when a GPU image encoder starts.
 
@@ -11,6 +11,7 @@ using namespace metal;
 // `batches` independent products (grid z) whose operands are batch_* elements apart.
 // w(r, k): w[r * ldw + k] (rows), or w[k * ldw + r] (transposed); F32, F16, or Q8_0 / Q4_1 rows
 // of k / 32 blocks (ldw in blocks; not transposed).
+// With act, the exact-erf GELU of each result; a and c may be half (a_half, c_half).
 struct GemmParams {
     uint n, rows, k;
     uint lda, ldw, ldc;
@@ -23,6 +24,8 @@ struct GemmParams {
     // Gemma 4's clippable projections: a clamped to [in_lo, in_hi], the product to [out_lo, out_hi].
     uint clamp;
     float in_lo, in_hi, out_lo, out_hi;
+    uint act;             // 1: the exact-erf GELU of the product (with its bias), before accumulating
+    uint a_half, c_half;  // a, or c (not accumulated), as half
 };
 
 constant uint BM = 64;  // rows of a (tokens) per threadgroup
@@ -63,6 +66,22 @@ inline float weight_at(device const uchar* w, constant GemmParams& p, uint r, ui
     return ((device const float*)w)[at];
 }
 
+constant float kErfP = 0.3275911f;
+constant float kErfA1 = 0.254829592f;
+constant float kErfA2 = -0.284496736f;
+constant float kErfA3 = 1.421413741f;
+constant float kErfA4 = -1.453152027f;
+constant float kErfA5 = 1.061405429f;
+
+// erf as llama.cpp's Metal kernels approximate it (Abramowitz and Stegun 7.1.26).
+inline float erf_approx(float x) {
+    const float s = sign(x);
+    x = fabs(x);
+    const float t = 1.0f / (1.0f + kErfP * x);
+    const float y = 1.0f - (((((kErfA5 * t + kErfA4) * t) + kErfA3) * t + kErfA2) * t + kErfA1) * t * exp(-x * x);
+    return s * y;
+}
+
 // 128 threads: four simdgroups, each a 32 x 32 quarter of the 64 x 64 tile (4 x 4 blocks of 8 x 8).
 // The tiles are held in half precision (as llama.cpp's Metal matmul does), the sums in float.
 // Each thread loads 16 consecutive k of one row of a and of w per step (vector loads where the
@@ -98,16 +117,22 @@ kernel void vit_gemm(device const float* a [[buffer(0)]], device const uchar* w 
             const uint gi = i0 + lr, gk = k0 + lk;
             threadgroup half* dst = as + lr * BK + lk;
             device const float* src = a + (ulong)gi * p.lda + gk;
-            if (vec_a && gi < p.n && gk + 16 <= p.k) {
+            device const half* src_h = (device const half*)a + (ulong)gi * p.lda + gk;
+            if (p.a_half && vec_a && gi < p.n && gk + 16 <= p.k) {
+                for (uint q = 0; q < 4; ++q) {
+                    *((threadgroup half4*)dst + q) = *((device const half4*)src_h + q);
+                }
+            } else if (p.a_half) {
+                for (uint q = 0; q < 16; ++q) {
+                    dst[q] = gi < p.n && gk + q < p.k ? src_h[q] : 0.0h;
+                }
+            } else if (vec_a && gi < p.n && gk + 16 <= p.k) {
                 for (uint q = 0; q < 4; ++q) {
                     float4 v = *((device const float4*)src + q);
                     if (p.clamp) {
                         v = min(max(v, p.in_lo), p.in_hi);
                     }
-                    dst[4 * q] = half(v.x);
-                    dst[4 * q + 1] = half(v.y);
-                    dst[4 * q + 2] = half(v.z);
-                    dst[4 * q + 3] = half(v.w);
+                    *((threadgroup half4*)dst + q) = half4(v);
                 }
             } else {
                 for (uint q = 0; q < 16; ++q) {
@@ -197,6 +222,13 @@ kernel void vit_gemm(device const float* a [[buffer(0)]], device const uchar* w 
                     if (p.has_bias) {
                         v += bias[gr];
                     }
+                    if (p.act == 1) {
+                        v = 0.5f * v * (1.0f + erf_approx(v * 0.70710678118654752f));
+                    }
+                    if (p.c_half) {
+                        ((device half*)c)[(ulong)gi * p.ldc + gr] = half(v);
+                        continue;
+                    }
                     device float* dst = c + (ulong)gi * p.ldc + gr;
                     *dst = p.accumulate ? *dst + v : v;
                 }
@@ -246,13 +278,14 @@ kernel void vit_attention(device const float* qkv [[buffer(0)]], device float* o
                           uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                           uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {
     const uint d = ATT_D, qb = ATT_QB, kb = ATT_KB, q0 = tg.x * qb, h = tg.y;
-    const uint threads = qb * 4;                                   // qb / 8 simdgroups of 32
-    threadgroup half* qs = (threadgroup half*)mem;                 // [i][c]
-    threadgroup half* kt = qs + qb * d;                            // [j][c]
-    threadgroup half* vs = kt + d * kb;                            // [j][c]
-    threadgroup float* ss = (threadgroup float*)(vs + kb * d);     // scores [i][j]
-    threadgroup half* ps = (threadgroup half*)(ss + qb * kb);      // probabilities [i][j]
-    threadgroup float* diag = (threadgroup float*)(ps + qb * kb);  // per simdgroup an 8 x 8 diagonal
+    const uint threads = qb * 4;  // qb / 8 simdgroups of 32
+    // The queries pass through the start of mem into registers; K and V blocks then reuse it.
+    threadgroup half* qs = (threadgroup half*)mem;                                    // [i][c]
+    threadgroup half* kt = qs;                                                        // [j][c]
+    threadgroup half* vs = kt + d * kb;                                               // [j][c]
+    threadgroup float* ss = (threadgroup float*)(mem + max(qb * d, 2 * kb * d) * 2);  // scores [i][j]
+    threadgroup half* ps = (threadgroup half*)(ss + qb * kb);                         // probabilities [i][j]
+    threadgroup float* diag = (threadgroup float*)(ps + qb * kb);                     // per simdgroup an 8 x 8 diagonal
     device const half* kh_h = kh + (ulong)h * p.n * d;
     device const half* vh_h = vh + (ulong)h * p.n * d;
     for (uint e = tid; e < qb * d; e += threads) {
@@ -268,6 +301,11 @@ kernel void vit_attention(device const float* qkv [[buffer(0)]], device float* o
     }
     const uint r0 = sg * 8;                 // this simdgroup's query rows
     float m_run = -INFINITY, l_run = 0.0f;  // the running max and sum of row r0 + lane / 4
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_half8x8 qa[DMAX / 8];
+    for (uint t = 0; t < d / 8; ++t) {
+        simdgroup_load(qa[t], qs + r0 * d + t * 8, d);
+    }
     for (uint k0 = 0; k0 < p.n; k0 += kb) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint keys = min(kb, p.n - k0);
@@ -284,12 +322,10 @@ kernel void vit_attention(device const float* qkv [[buffer(0)]], device float* o
             s[t] = simdgroup_float8x8(0.0f);
         }
         for (uint c8 = 0; c8 < d; c8 += 8) {
-            simdgroup_half8x8 qa;
-            simdgroup_load(qa, qs + r0 * d + c8, d);
             for (uint t = 0; t < kb / 8; ++t) {
                 simdgroup_half8x8 kk;  // K^T: the 8 keys' columns c8 .. c8 + 8, transposed on load
                 simdgroup_load(kk, kt + t * 8 * d + c8, d, ulong2(0, 0), true);
-                simdgroup_multiply_accumulate(s[t], qa, kk, s[t]);
+                simdgroup_multiply_accumulate(s[t], qa[c8 / 8], kk, s[t]);
             }
         }
         for (uint t = 0; t < kb / 8; ++t) {
@@ -311,9 +347,9 @@ kernel void vit_attention(device const float* qkv [[buffer(0)]], device float* o
             const float alpha = exp(m_run - m_new);
             float sum = 0.0f;
             for (uint q = 0; q < part; ++q) {
-                const float e = c0 + q < keys ? exp(v[q] - m_new) : 0.0f;
-                ps[row * kb + c0 + q] = half(e);
-                sum += e;
+                const half e = half(c0 + q < keys ? exp(v[q] - m_new) : 0.0f);
+                ps[row * kb + c0 + q] = e;
+                sum += float(e);  // as the products weigh it
             }
             sum += simd_shuffle_xor(sum, 1);
             sum += simd_shuffle_xor(sum, 2);
@@ -368,6 +404,7 @@ kernel void vit_attention(device const float* qkv [[buffer(0)]], device float* o
 struct NormParams {
     uint dim;
     float eps;
+    uint half_out;  // vit_layer_norm: out as half
 };
 
 // One threadgroup (256 threads) per row: (x - mean) / sqrt(var + eps) * w + b.
@@ -408,6 +445,13 @@ kernel void vit_layer_norm(device const float* x [[buffer(0)]], device float* ou
         total += partial[g];
     }
     const float scale = rsqrt(total / float(p.dim) + p.eps);
+    if (p.half_out) {
+        device half* o = (device half*)out + (ulong)row * p.dim;
+        for (uint i = tid; i < p.dim; i += 256) {
+            o[i] = half((v[i] - mean) * scale * w[i] + b[i]);
+        }
+        return;
+    }
     device float* o = out + (ulong)row * p.dim;
     for (uint i = tid; i < p.dim; i += 256) {
         o[i] = (v[i] - mean) * scale * w[i] + b[i];
@@ -541,31 +585,6 @@ kernel void vit_rms_norm(device const float* x [[buffer(0)]], device const float
     threadgroup_barrier(mem_flags::mem_device);
     for (uint i = tid; i < p.dim; i += threads) {
         o[i] = p.has_w ? v[i] * scale * w[i] : v[i] * scale;
-    }
-}
-
-constant float kErfP = 0.3275911f;
-constant float kErfA1 = 0.254829592f;
-constant float kErfA2 = -0.284496736f;
-constant float kErfA3 = 1.421413741f;
-constant float kErfA4 = -1.453152027f;
-constant float kErfA5 = 1.061405429f;
-
-// erf as llama.cpp's Metal kernels approximate it (Abramowitz and Stegun 7.1.26).
-inline float erf_approx(float x) {
-    const float s = sign(x);
-    x = fabs(x);
-    const float t = 1.0f / (1.0f + kErfP * x);
-    const float y = 1.0f - (((((kErfA5 * t + kErfA4) * t) + kErfA3) * t + kErfA2) * t + kErfA1) * t * exp(-x * x);
-    return s * y;
-}
-
-// GELU with erf (Inkling), in place.
-kernel void vit_gelu_erf(device float* x [[buffer(0)]], constant uint& count [[buffer(1)]],
-                         uint i [[thread_position_in_grid]]) {
-    if (i < count) {
-        const float v = x[i];
-        x[i] = 0.5f * v * (1.0f + erf_approx(v * 0.70710678118654752f));
     }
 }
 

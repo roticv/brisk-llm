@@ -32,6 +32,20 @@ pub(crate) type Encoder = ProtocolObject<dyn MTLComputeCommandEncoder>;
 
 pub(crate) const VISION_SOURCE: &str = include_str!("../../../src/metal/vision.metal");
 
+/// What a product's operands are and its results become (`VisionEncoder::linear_then`).
+/// A half operand's offset counts halves.
+#[derive(Clone, Copy, Default)]
+struct Then {
+    /// the exact-erf GELU of each result
+    gelu: bool,
+    /// the results added to the output (a residual)
+    add: bool,
+    /// a is half
+    half_in: bool,
+    /// the results stored as half (not with `add`)
+    half_out: bool,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct GemmParams {
@@ -54,6 +68,12 @@ pub(crate) struct GemmParams {
     pub(crate) in_hi: f32,
     pub(crate) out_lo: f32,
     pub(crate) out_hi: f32,
+    /// 1: the exact-erf GELU of each product (with its bias), before accumulating.
+    act: u32,
+    /// 1: a (at its offset in halves) as half.
+    a_half: u32,
+    /// 1: c (at its offset in halves) as half, not accumulated.
+    c_half: u32,
 }
 
 impl GemmParams {
@@ -92,6 +112,9 @@ impl GemmParams {
             in_hi: 0.0,
             out_lo: 0.0,
             out_hi: 0.0,
+            act: 0,
+            a_half: 0,
+            c_half: 0,
         }
     }
 }
@@ -101,6 +124,8 @@ impl GemmParams {
 struct NormParams {
     dim: u32,
     eps: f32,
+    /// 1: the output as half (at its offset in halves)
+    half_out: u32,
 }
 
 #[repr(C)]
@@ -191,7 +216,8 @@ fn attention_blocks(d: usize) -> Option<(usize, usize, usize)> {
         return None;
     }
     for (qb, kb) in [(64, 32), (64, 16), (32, 32), (32, 16)] {
-        let bytes = qb * d * 2 + d * kb * 2 + kb * d * 2 + qb * kb * 4 + qb * kb * 2 + (qb / 8) * 64 * 4 + 2 * qb * 4;
+        // (the queries, then K and V blocks in the same bytes; scores, probabilities, diagonals)
+        let bytes = (qb * d).max(2 * kb * d) * 2 + qb * kb * 4 + qb * kb * 2 + (qb / 8) * 64 * 4 + 2 * qb * 4;
         let bytes = bytes.next_multiple_of(16);
         if bytes <= 32 << 10 {
             return Some((qb, kb, bytes));
@@ -211,7 +237,6 @@ struct Kernels {
     rope: Retained<Pipeline>,
     softmax: Retained<Pipeline>,
     rms: Retained<Pipeline>,
-    gelu_erf: Retained<Pipeline>,
     geglu: Retained<Pipeline>,
     mul_rows: Retained<Pipeline>,
     pool: Retained<Pipeline>,
@@ -313,7 +338,6 @@ impl VisionEncoder {
             rope: pipeline("vit_rope")?,
             softmax: pipeline("vit_softmax")?,
             rms: pipeline("vit_rms_norm")?,
-            gelu_erf: pipeline("vit_gelu_erf")?,
             geglu: pipeline("vit_geglu")?,
             mul_rows: pipeline("vit_mul_rows")?,
             pool: pipeline("vit_pool")?,
@@ -485,10 +509,19 @@ struct At<'a>(&'a Buffer, usize);
 impl VisionEncoder {
     /// c (n x rows, stride ldc) = a (n x l.cols) l^T + bias (a clamped projection's input and product clamped).
     fn linear(&self, enc: &Encoder, l: &GpuLinear, a: At, n: usize, c: At, ldc: usize) {
+        self.linear_then(enc, l, a, n, c, ldc, Then::default());
+    }
+
+    /// `linear`, with what becomes of each product: stored, its GELU stored, or added to c.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_then(&self, enc: &Encoder, l: &GpuLinear, a: At, n: usize, c: At, ldc: usize, then: Then) {
+        // (offsets in elements, of halves for a half operand)
+        let a_size = if then.half_in { 2 } else { 4 };
+        let c_size = if then.half_out { 2 } else { 4 };
         enc.setComputePipelineState(&self.k.gemm[l.kind as usize]);
-        set(enc, a.0, a.1 * 4, 0);
+        set(enc, a.0, a.1 * a_size, 0);
         set(enc, &l.weight, 0, 1);
-        set(enc, c.0, c.1 * 4, 2);
+        set(enc, c.0, c.1 * c_size, 2);
         set(enc, l.bias.as_deref().unwrap_or(&l.weight), 0, 3);
         let mut p = GemmParams::plain(
             n,
@@ -503,6 +536,10 @@ impl VisionEncoder {
             1.0,
             [0, 0, 0],
         );
+        p.act = then.gelu as u32;
+        p.accumulate = then.add as u32;
+        p.a_half = then.half_in as u32;
+        p.c_half = then.half_out as u32;
         if let Some(cl) = l.clamp {
             p.clamp = 1;
             p.in_lo = cl.in_min;
@@ -526,6 +563,7 @@ impl VisionEncoder {
             &NormParams {
                 dim: c.embedding_dim,
                 eps: c.eps,
+                half_out: 0,
             },
             4,
         );
@@ -771,15 +809,35 @@ impl VisionEncoder {
 }
 
 impl VisionEncoder {
-    /// LayerNorm of n rows of `dim` with an explicit epsilon.
+    /// LayerNorm of n rows of `dim` with an explicit epsilon (`half`: the output as half, its
+    /// offset in halves).
     #[allow(clippy::too_many_arguments)]
-    fn layer_norm_dim(&self, enc: &Encoder, x: At, out: At, w: &Buffer, b: &Buffer, n: usize, dim: usize, eps: f32) {
+    fn layer_norm_dim(
+        &self,
+        enc: &Encoder,
+        x: At,
+        out: At,
+        w: &Buffer,
+        b: &Buffer,
+        n: usize,
+        dim: usize,
+        eps: f32,
+        half: bool,
+    ) {
         enc.setComputePipelineState(&self.k.layer_norm);
         set(enc, x.0, x.1 * 4, 0);
-        set(enc, out.0, out.1 * 4, 1);
+        set(enc, out.0, out.1 * if half { 2 } else { 4 }, 1);
         set(enc, w, 0, 2);
         set(enc, b, 0, 3);
-        bytes(enc, &NormParams { dim: dim as u32, eps }, 4);
+        bytes(
+            enc,
+            &NormParams {
+                dim: dim as u32,
+                eps,
+                half_out: half as u32,
+            },
+            4,
+        );
         groups(enc, n, 1, 1, 256);
     }
 
@@ -822,13 +880,6 @@ impl VisionEncoder {
         threads(enc, count);
     }
 
-    fn unary(&self, enc: &Encoder, pipeline: &Pipeline, x: &Buffer, count: usize) {
-        enc.setComputePipelineState(pipeline);
-        set(enc, x, 0, 0);
-        bytes(enc, &(count as u32), 1);
-        threads(enc, count);
-    }
-
     /// One block of Gemma 4 (RMS norms, mode 1 rotation, unscaled scores) or Inkling (LayerNorms, mode 2).
     #[allow(clippy::too_many_arguments)]
     /// With `windows` (Muse Glimmer's window layers), attention runs within each
@@ -851,18 +902,35 @@ impl VisionEncoder {
             if gemma {
                 self.rms(e, At(&b.hidden, 0), At(&b.normed, 0), Some(w), n, embd, 1, embd);
             } else {
-                self.layer_norm_dim(e, At(&b.hidden, 0), At(&b.normed, 0), w, bias.unwrap(), n, embd, c.eps);
+                // (as half: only products read it, which round it so)
+                self.layer_norm_dim(
+                    e,
+                    At(&b.hidden, 0),
+                    At(&b.normed, 0),
+                    w,
+                    bias.unwrap(),
+                    n,
+                    embd,
+                    c.eps,
+                    true,
+                );
             }
+        };
+        // the normed rows' type, for the products that read them
+        let ln_out = Then {
+            half_in: !gemma,
+            ..Then::default()
         };
         norm(&l.ln1_w, l.ln1_b.as_deref());
         for (i, lin) in [&l.q, &l.k, &l.v].into_iter().enumerate() {
-            self.linear(
+            self.linear_then(
                 e,
                 lin.as_ref().unwrap(),
                 At(&b.normed, 0),
                 n,
                 At(&b.qkv, i * embd),
                 3 * embd,
+                ln_out,
             );
         }
         if let Some(qn) = &l.q_norm {
@@ -937,16 +1005,51 @@ impl VisionEncoder {
             unsafe { e.setThreadgroupMemoryLength_atIndex(mem, 0) };
             groups(e, count.div_ceil(qb), heads, 1, qb * 4);
         }
-        self.linear(e, &l.out, At(&b.attended, 0), n, At(&b.projected, 0), embd);
-        if let Some(s) = &l.ls1 {
-            self.mul_rows(e, &b.projected, s, embd, n * embd);
+        if l.ls1.is_none() && l.attn_post.is_none() {
+            // the residual added as the product is stored
+            self.linear_then(
+                e,
+                &l.out,
+                At(&b.attended, 0),
+                n,
+                At(&b.hidden, 0),
+                embd,
+                Then {
+                    add: true,
+                    ..Then::default()
+                },
+            );
+        } else {
+            self.linear(e, &l.out, At(&b.attended, 0), n, At(&b.projected, 0), embd);
+            if let Some(s) = &l.ls1 {
+                self.mul_rows(e, &b.projected, s, embd, n * embd);
+            }
+            if let Some(w) = &l.attn_post {
+                self.rms(e, At(&b.projected, 0), At(&b.projected, 0), Some(w), n, embd, 1, embd);
+            }
+            self.add(e, &b.hidden, &b.projected, n * embd);
         }
-        if let Some(w) = &l.attn_post {
-            self.rms(e, At(&b.projected, 0), At(&b.projected, 0), Some(w), n, embd, 1, embd);
-        }
-        self.add(e, &b.hidden, &b.projected, n * embd);
         norm(&l.ln2_w, l.ln2_b.as_deref());
-        self.linear(e, &l.up, At(&b.normed, 0), n, At(&b.up, 0), ff);
+        if l.gate.is_none() {
+            // GELU (exact erf) as the product is stored
+            // (as half: the down projection reads it so)
+            self.linear_then(
+                e,
+                &l.up,
+                At(&b.normed, 0),
+                n,
+                At(&b.up, 0),
+                ff,
+                Then {
+                    gelu: true,
+                    half_out: true,
+                    ..ln_out
+                },
+            );
+        } else {
+            self.linear(e, &l.up, At(&b.normed, 0), n, At(&b.up, 0), ff);
+        }
+        let direct = l.ffn_post.is_none() && l.ls2.is_none();
         if let Some(g) = &l.gate {
             self.linear(e, g, At(&b.normed, 0), n, At(&b.gate, 0), ff);
             e.setComputePipelineState(&self.k.geglu);
@@ -955,9 +1058,34 @@ impl VisionEncoder {
             bytes(e, &((n * ff) as u32), 2);
             threads(e, n * ff);
             self.linear(e, &l.down, At(&b.gate, 0), n, At(&b.projected, 0), embd);
+        } else if direct {
+            self.linear_then(
+                e,
+                &l.down,
+                At(&b.up, 0),
+                n,
+                At(&b.hidden, 0),
+                embd,
+                Then {
+                    add: true,
+                    half_in: true,
+                    ..Then::default()
+                },
+            );
+            return;
         } else {
-            self.unary(e, &self.k.gelu_erf, &b.up, n * ff);
-            self.linear(e, &l.down, At(&b.up, 0), n, At(&b.projected, 0), embd);
+            self.linear_then(
+                e,
+                &l.down,
+                At(&b.up, 0),
+                n,
+                At(&b.projected, 0),
+                embd,
+                Then {
+                    half_in: true,
+                    ..Then::default()
+                },
+            );
         }
         if let Some(w) = &l.ffn_post {
             self.rms(e, At(&b.projected, 0), At(&b.projected, 0), Some(w), n, embd, 1, embd);
@@ -1061,7 +1189,7 @@ impl VisionEncoder {
                 self.add_at(e, At(x, first * embd), a, n * embd);
             }
             if let Some((w, bias)) = &self.pre_ln {
-                self.layer_norm_dim(e, At(&x0, 0), At(&b.hidden, 0), w, bias, rows, embd, c.eps);
+                self.layer_norm_dim(e, At(&x0, 0), At(&b.hidden, 0), w, bias, rows, embd, c.eps, false);
             }
             for l in &self.layers {
                 self.vit_block(e, l, &b, rows, gemma, &[]);
@@ -1105,8 +1233,11 @@ impl VisionEncoder {
                 );
                 threads(e, out_rows * mid_dim);
                 let m_in = self.merger_in.as_ref().unwrap();
-                self.linear(e, m_in, At(&mid, 0), out_rows, At(&hidden2, 0), m_in.rows);
-                self.unary(e, &self.k.gelu_erf, &hidden2, out_rows * m_in.rows);
+                let gelu = Then {
+                    gelu: true,
+                    ..Then::default()
+                };
+                self.linear_then(e, m_in, At(&mid, 0), out_rows, At(&hidden2, 0), m_in.rows, gelu);
                 self.linear(e, &self.merger_out, At(&hidden2, 0), out_rows, At(&result, 0), out_dim);
             }
         })?;
@@ -1184,7 +1315,7 @@ impl VisionEncoder {
         self.run(n, |e| {
             self.linear(e, &self.patch, At(&patches_b, 0), n, At(&x0, 0), embd);
             self.add_at(e, At(&x0, 0), &positions_b, n * embd);
-            self.layer_norm_dim(e, At(&x0, 0), At(&b.hidden, 0), pre_w, pre_b, n, embd, c.eps);
+            self.layer_norm_dim(e, At(&x0, 0), At(&b.hidden, 0), pre_w, pre_b, n, embd, c.eps, false);
             for (i, l) in self.layers.iter().enumerate() {
                 let windows: &[(usize, usize)] = if vit::glimmer_global(i, layers) {
                     &[]
@@ -1193,7 +1324,17 @@ impl VisionEncoder {
                 };
                 self.vit_block(e, l, &b, n, false, windows);
             }
-            self.layer_norm_dim(e, At(&b.hidden, 0), At(&b.normed, 0), post_w, post_b, n, embd, c.eps);
+            self.layer_norm_dim(
+                e,
+                At(&b.hidden, 0),
+                At(&b.normed, 0),
+                post_w,
+                post_b,
+                n,
+                embd,
+                c.eps,
+                false,
+            );
             e.setComputePipelineState(&self.k.merge_channels);
             set(e, &b.normed, 0, 0);
             set(e, &merged, 0, 1);
@@ -1211,10 +1352,30 @@ impl VisionEncoder {
             );
             set(e, &rows_b, 0, 3);
             threads(e, out_rows * c.merged_dim());
-            self.linear(e, m_in, At(&merged, 0), out_rows, At(&h0, 0), m_in.rows);
-            self.unary(e, &self.k.gelu_erf, &h0, out_rows * m_in.rows);
-            self.linear(e, m_mid, At(&h0, 0), out_rows, At(&h1, 0), m_mid.rows);
-            self.unary(e, &self.k.gelu_erf, &h1, out_rows * m_mid.rows);
+            self.linear_then(
+                e,
+                m_in,
+                At(&merged, 0),
+                out_rows,
+                At(&h0, 0),
+                m_in.rows,
+                Then {
+                    gelu: true,
+                    ..Then::default()
+                },
+            );
+            self.linear_then(
+                e,
+                m_mid,
+                At(&h0, 0),
+                out_rows,
+                At(&h1, 0),
+                m_mid.rows,
+                Then {
+                    gelu: true,
+                    ..Then::default()
+                },
+            );
             self.linear(e, &self.merger_out, At(&h1, 0), out_rows, At(&result, 0), out_dim);
         })?;
         Ok(Embeddings {
@@ -1259,13 +1420,34 @@ impl VisionEncoder {
                 n,
                 patch_dim,
                 LN_EPS,
+                false,
             );
             self.linear(e, &self.patch, At(&pn, 0), n, At(&x, 0), embd);
-            self.layer_norm_dim(e, At(&x, 0), At(&y, 0), &norms[1].0, &norms[1].1, n, embd, LN_EPS);
+            self.layer_norm_dim(
+                e,
+                At(&x, 0),
+                At(&y, 0),
+                &norms[1].0,
+                &norms[1].1,
+                n,
+                embd,
+                LN_EPS,
+                false,
+            );
             for a in &adds {
                 self.add_at(e, At(&y, 0), a, n * embd);
             }
-            self.layer_norm_dim(e, At(&y, 0), At(&x, 0), &norms[2].0, &norms[2].1, n, embd, LN_EPS);
+            self.layer_norm_dim(
+                e,
+                At(&y, 0),
+                At(&x, 0),
+                &norms[2].0,
+                &norms[2].1,
+                n,
+                embd,
+                LN_EPS,
+                false,
+            );
             self.rms(e, At(&x, 0), At(&x, 0), None, n, embd, 1, embd);
             self.linear(e, &self.merger_out, At(&x, 0), n, At(&result, 0), out_dim);
         })?;
