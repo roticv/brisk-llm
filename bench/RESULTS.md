@@ -365,15 +365,34 @@ Meta's `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (`muse-glimmer-1.5`: a 50-layer V
 
 | Image | Tokens | Embeddings, brisk GPU vs llama.cpp Metal (cosine, lowest row) | Greedy tokens agreeing | Encode, brisk GPU / llama.cpp Metal |
 |---|---:|---|---:|---|
-| `shapes.png` (320 x 240, one window) | 108 | 0.9999918, 0.999833 | | 0.73 s / |
-| `sunset.jpg` decoded as llama.cpp does it, as PNG (640 x 360, two windows) | 299 | 0.9999538, 0.995792 | 32 of 32 | 2.03 s / 1.95 s |
-| `large.png` (2600 x 1800, capped: 1064 x 728, four windows) | 988 | 0.9999131, 0.990245 | 32 of 32 | 7.23 s / 6.92 s |
+| `shapes.png` (320 x 240, one window) | 108 | 0.9999943, 0.999876 | | 0.64 s / 0.68 s |
+| `sunset.jpg` decoded as llama.cpp does it, as PNG (640 x 360, two windows) | 299 | 0.9998479, 0.986205 | 32 of 32 | 1.73 s / 1.94 s |
+| `large.png` (2600 x 1800, capped: 1064 x 728, four windows) | 988 | 0.9998628, 0.994510 | 32 of 32 | 6.09 s / 6.81 s |
+
+With the encoder of 2026-12-20 (below); encode times are medians of 3, alternating, 20 s pauses, under `caffeinate -dims`. The first build (2026-12-19) measured 0.9999918 / 0.999833, 0.9999538 / 0.995792 and 0.9999131 / 0.990245, and encoded in 0.73, 2.03 and 7.23 s against llama.cpp's 1.95 and 6.92 s.
 
 - Pixels: Pillow's Lanczos-3, as llama.cpp's `resize_pillow`, to the grid nearest the image's shape (`muse_glimmer_grid_size`, at most 1,024 merged tokens): the RGB of a PNG identical, the encoder's input within llama.cpp's half-precision rounding (0.000243).
 - CPU encoder: against llama.cpp's CPU encoder, cosine 0.9987 on `shapes.png` and 0.973 (lowest row 0.525) on the sunset; llama.cpp's own CPU against its Metal backend on the sunset: 0.970 (lowest row 0.438). The model is sensitive to the 8-bit activations of the CPU's products; its greedy answer with brisk's CPU encoder is llama.cpp Metal's too (32 of 32 on the sunset).
 - The language model normalises an image's rows as its token embeddings (RMS, no weight), as llama.cpp's graph does after `build_inp_embd`; without it the rows go in unnormalised.
 - Answers: "a vertical traffic light with its red, yellow, and green lights all illuminated" (`serve`, an `image_url`, low effort; `generate --chat` at the default effort described it the same way), with the DFlash-2 drafter on (12.1-17.4 tokens/s).
 - Tests: the CPU encoder against a plain double-precision reference (window attention by raster coordinates, 3 x 3 windows, partial at the edges), the GPU encoder against the CPU one (`metal/tests/vision.rs`); the vision GEMM now takes Q4_1 rows.
+
+### GPU image encoder: half activations and fused products (M4, 2026-12-20)
+
+The vision GEMM ran at about 2.6 TFLOPS (two thirds of the M4 GPU's peak) and spent much of its time reading float activations it then rounds to half. Changes, each measured on Glimmer's `large.png` (3,952 patches, GPU time, 6.91 s at the start):
+
+| Change | GPU time |
+|---|---:|
+| the activations' threadgroup copy stored four halves at a time | 6.91 -> 6.86 s |
+| the exact-erf GELU in the up projection's output step, the residual adds in the out and down projections' (they already accumulate) | 6.79 s |
+| attention: each simdgroup's queries in registers, their threadgroup bytes reused for K and V, so 32 keys a block fit for heads of 96 (16 before) | 6.62 s |
+| the MLP's intermediate written as half by the up projection and read so by the down projection | 6.37 s |
+| the blocks' LayerNorm output written as half (only the q, k, v and up projections read it) | 5.98 s |
+
+- The half outputs are exact: the products already rounded their operands to half on loading them. With 16 keys a block the new build's Glimmer embeddings are bit-identical to the old one's; with 32 they moved (a cosine of 0.9997 against llama.cpp's on `large.png`, lowest row 0.983), as any change in rounding order moves this encoder's. The softmax's running sum now adds each probability as rounded to half, as the product with V weighs it, so the weights sum to one: 0.99986 / 0.9945 on `large.png` (0.99991 / 0.990 before), 0.99985 / 0.986 on the sunset (0.99995 / 0.996), and greedy 32 of 32 on both.
+- The other encoders: Gemma 4 12B unchanged (no attention); Inkling, Gemma 4 E2B, Qwen3.5 and Qwen4 within 0.99973-0.9999997 of the old build (the softmax sum); Qwen3.5 on `shapes.png` moved closer to llama.cpp (0.9999970, lowest row 0.999954, against 0.9999959 / 0.999903).
+- Encode times on `large.png`, old / new build, alternating: Inkling 9.29 / 8.17 s, Gemma 4 E2B 3.66 / 3.36 s.
+- Tried and dropped: the weight tile stored row-major and loaded transposed (slower), 8 x 8-blocked tiles (slower), the next tile fetched into registers during the products (slower), each thread storing two rows' weights as pairs (slower), the attention's output written as half (no change), Q4_1 bytes read as words (no change).
 
 ### Audio input: Gemma 4 (M4, 2026-12-10)
 
