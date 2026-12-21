@@ -24,7 +24,7 @@ Latest figures against llama.cpp Metal; the date and section hold the conditions
 | Model | Measured | Prompt, brisk / llama.cpp | Generation, brisk / llama.cpp | With a drafter, brisk / llama.cpp |
 |---|---|---:|---:|---:|
 | Qwen4-35B-A3B Q4_K_M | 2026-12-16, 12-18 | ~320 / 343 (497 / 512 tokens) | 25.1 / 24.5; at depth 24,576: 22.6 / 22.8 | prediction head, code answer: 31.0 / 31.1 |
-| Muse Glimmer 1.5 30B INT4-Q4_K | 2026-12-19 | 49-53 / 49-50 (512 tokens) | 6.2 / 6.45 | DFlash-2: 13.1 / 12.8 (Meta's engine: 15.4) |
+| Muse Glimmer 1.5 30B INT4-Q4_K | 2026-12-19, 12-20 | 49-53 / 49-50 (512 tokens) | 6.2 / 6.45 | DFlash-2: 15.5 / 12.8 (Meta's engine: 15.4) |
 | Inkling 2 Mini NVFP4 | 2026-12-09, 12-16 | 184.9 / 146.5 (532 / 512 tokens) | 20.4 / 16.4; at depth ~4,000: 17.2 / 9.0 | |
 | Gemma 4 26B-A4B Q4_0 | 2026-12-17 | 356 / 394-402 | 33.0-33.8 / 35.6-35.8 | |
 
@@ -304,6 +304,7 @@ A 300-token greedy answer to a coding question (the chat template's default effo
 | first | 5.6 | 6.0 | 8.9 | 11.5 |
 | after the Q4_K 8-token tile (below) | 6.0 | 6.6 | 13.1 | 12.8 |
 | after the one-token Q4_K gemv (below) | 6.2 | 6.45 | | |
+| after the 8-token tile in MLX's design (2026-12-20, below; brisk only, the previous build 13.6-13.7 alongside) | | | 15.4-15.5 | |
 
 Meta's engine: 6.3 plain, 15.4 with its drafter. In the first run the drafter took brisk 1.6x, llama.cpp 1.9x, Meta's engine 2.5x. Prompt processing, 512 tokens (2026-12-18): brisk 49-53, llama.cpp 49-50. The Air ran faster in the later runs than in the first (llama.cpp with the drafter 11.5, then 12.8, unchanged), so compare within a row. In `brisk agent` (glimmer-low, sampled), `fix-wordfreq` took 128 s with the drafter against 251 s without.
 
@@ -323,6 +324,8 @@ Fewer guesses a round did not help, before the tile: 3 guesses 8.0-8.1 tokens/s,
 
 #### The Q4_K 8-token tile (2026-12-19)
 
+(Replaced on 2026-12-20 by a kernel in MLX's design: see below.)
+
 `matmul_mm8_q4k` loads a row's half of a whole 256-column super-block in a few wide reads and fetches the next while multiplying, stages 64 columns of weights per synchronisation, and reads the tokens' activations as matrices from device memory. Its outputs are identical to `matmul_mm8`'s; `metal/tests/matmul.rs` checks both against a float reference.
 
 `metal/examples/mm8_bench.rs` on Glimmer's shapes, 8 tokens:
@@ -335,6 +338,35 @@ Fewer guesses a round did not help, before the tile: 3 guesses 8.0-8.1 tokens/s,
 | output, 202048 x 6656 | 12.7 ms | 9.8 ms |
 
 The 300-token answer with the drafter, identical text and guesses: 9.6-9.7 tokens/s before, 13.2 after (alternating, 75 s cool-downs).
+
+#### Meta's engine, and the 8-token tile in MLX's design (2026-12-20)
+
+Meta's Mac engine is an ExecuTorch program on Apple's MLX (`metal-int4-text/model.pte`: `MLXBackend`, the weights repacked as MLX's 4-bit codes, scales and biases); its worker carries MLX's Metal source, small-batch kernels included (`affine_qmv_wide`, `affine_qmv_mma`). For an 8-token product on an M4, MLX takes `qmv_mma` with 4 simdgroups and 16 rows a threadgroup. Stock MLX 0.33 against brisk's 8-token Q4_K tile on Glimmer's shapes:
+
+| 8 tokens | brisk `matmul_mm8_q4k` (staged) | MLX, groups of 128 |
+|---|---:|---:|
+| gate / up, 19968 x 6656 | 0.96 ms (78 GB/s) | 0.82 ms |
+| down, 6656 x 19968 | 1.03 ms (73 GB/s) | 0.86 ms |
+| q, 4096 x 6656 | 0.24 ms | 0.17 ms |
+
+The drafted round's profile (`BRISK_GPU_PROFILE`) put about 200 ms of its ~284 ms in these products, about 50 ms more than at MLX's speed: most of the gap to Meta's engine. Meta's engine also took 2-10% more tokens a round (counted from its streamed bursts), which this does not explain.
+
+`matmul_mm8_q4k` is now `qmv_mma`'s design on Q4_K rows as stored:
+
+- No threadgroup staging: each lane builds its own elements of 8 x 8 products from words it reads itself. In a 128-column step, fragment column c stands for column 16 c + f at sub-step f, so a lane's 32 weights are one 32-column sub-block (the low or high nibbles of its group's 32 bytes, with that sub-block's scale and minimum).
+- Four simdgroups take alternate steps and add their sums at the end; 32 rows a threadgroup.
+- Every inner loop must unroll fully: with the register arrays indexed, the same kernel ran at about 57 GB/s. Forcing the unroll on the staged tile changed nothing.
+
+| 8 tokens (`mm8_bench`) | staged | MLX's design |
+|---|---:|---:|
+| gate / up | 0.96 ms | 0.85 ms (88 GB/s) |
+| down | 1.03 ms | 0.87 ms |
+| q | 0.24 ms | 0.19 ms |
+| output, 202048 x 6656 | 9.3 ms | 8.4 ms |
+
+The 300-token answer with the drafter, alternating with the previous build, 60 s pauses: 13.7, 13.7, 13.6 before, 15.5, 15.5, 15.4 after, the text byte-identical and the guesses the same (221 of 560). Only Glimmer and its drafter take this tile.
+
+Not done: Meta's GGUF has sub-scale 1 and one minimum in every super-block of all 418 Q4_K tensors (108.8 million), so its weights repack exactly into 4-bit codes, a half scale and a float bias per 256 columns (134 bytes against 144). A prototype on that layout (`build/proto-q4g/`, not committed) ran gate/up at 0.77 ms, down 0.78, q 0.171, o 0.170 (88-90 GB/s), against 0.85, 0.87 and 0.19 on Q4_K.
 
 #### The one-token Q4_K gemv (2026-12-19)
 
