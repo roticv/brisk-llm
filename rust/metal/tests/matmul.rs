@@ -301,7 +301,7 @@ fn q4_k_glimmer_shapes() {
 }
 
 /// The 8-token tile (matmul_mm8: Q4_K, Q6_K, Q4_1, Q8_0, 64 rows a threadgroup;
-/// matmul_mm8_q4k: Q4_K, 32) against the float reference, at 1 to 8 tokens.
+/// matmul_mm8_q4k: Q4_K, 32; matmul_mm8_q4_0: Q4_0, 32) against the float reference, at 1 to 8 tokens.
 #[test]
 fn eight_token_tiles() {
     if !device() {
@@ -314,6 +314,7 @@ fn eight_token_tiles() {
         ("matmul_mm8", WeightFormat::Q4_1, 64),
         ("matmul_mm8", WeightFormat::Q8_0, 64),
         ("matmul_mm8_q4k", WeightFormat::Q4_K, 32),
+        ("matmul_mm8_q4_0", WeightFormat::Q4_0, 32),
     ];
     for (kernel, format, group_rows) in cases {
         for &(rows, cols) in &[(128usize, 512usize), (64, 6656)] {

@@ -351,6 +351,7 @@ struct Kernels {
     /// A batch of at most 8 tokens as one 8-token tile (`Session::dense_small_tiles`).
     matmul_mm8: Retained<Pipeline>,
     matmul_mm8_q4k: Retained<Pipeline>,
+    matmul_mm8_q4_0: Retained<Pipeline>,
     shortconv: Retained<Pipeline>,
     gdn_conv: Retained<Pipeline>,
     gdn_ring: Retained<Pipeline>,
@@ -1915,17 +1916,16 @@ impl Session {
             l += 1;
         }
         self.tiles_fit = tiles_fit;
-        // Glimmer and its drafter always; other dense models unless they hold Q4_0 or ternary
-        // matrices, which have no 8-token tile and whose multi-token gemv beats the grouped one
-        // (lookup drafting on the M4: Q4_K_M files 1.2-2.5x faster with the tiles, Q4_0 files
-        // 6-22% slower).
+        // Glimmer and its drafter always; other dense models unless they hold ternary matrices,
+        // which have no 8-token tile and whose multi-token gemv beats the grouped one (lookup
+        // drafting on the M4: Q4_K_M files 1.1-2.6x faster with the tiles, Q4_0 files 1.1-2.1x).
         self.small_tiles = matches!(c.architecture, Architecture::Glimmer | Architecture::DFlash)
             || (c.expert_count == 0
                 && !self.layers.is_empty()
                 && self.layers.iter().all(|g| {
                     [&g.q, &g.k, &g.v, &g.o, &g.gate, &g.up, &g.down, &g.attn_gate]
                         .iter()
-                        .all(|w| w.buffer.is_none() || !matches!(w.format, WeightFormat::Q4_0 | WeightFormat::TQ2_0))
+                        .all(|w| w.buffer.is_none() || w.format != WeightFormat::TQ2_0)
                 }));
         if c.head_dim > 512 || c.head_dim % 8 != 0 {
             return Err(fail("attention kernel supports head_dim <= 512, a multiple of 8"));
@@ -2328,6 +2328,7 @@ impl Session {
             for t in targets {
                 // At most 8 tokens of a dense model: one 8-token tile.
                 let mm8_format = match t.w.format {
+                    WeightFormat::Q4_0 => Some(0u32),
                     WeightFormat::Q4_K => Some(2u32),
                     WeightFormat::Q6_K => Some(3),
                     WeightFormat::Q4_1 => Some(4),
@@ -2336,13 +2337,17 @@ impl Session {
                 };
                 if let (Some(format), true) = (
                     mm8_format,
-                    n <= SMALL_BATCH && t.rows % 64 == 0 && self.dense_small_tiles(),
+                    n <= SMALL_BATCH
+                        && t.rows % 64 == 0
+                        && (t.w.format != WeightFormat::Q4_0 || cols % 128 == 0)
+                        && self.dense_small_tiles(),
                 ) {
-                    // (Q4_K rows: each lane its own fragments, no staging)
-                    p.pipeline(if format == 2 {
-                        &self.k.matmul_mm8_q4k
-                    } else {
-                        &self.k.matmul_mm8
+                    // (Q4_K and Q4_0 rows: each lane its own fragments, no staging)
+                    let staged = format != 0 && format != 2;
+                    p.pipeline(match format {
+                        0 => &self.k.matmul_mm8_q4_0,
+                        2 => &self.k.matmul_mm8_q4k,
+                        _ => &self.k.matmul_mm8,
                     });
                     p.set(t.w, 0);
                     p.set_b(input.h, 1);
@@ -2358,11 +2363,11 @@ impl Session {
                     p.bytes(&mp, 3);
                     p.set_at(aux.or(t.out.f), aux_offset, 4);
                     p.set_b(t.out.h.or(input.h), 5);
-                    if format == 2 {
+                    if staged {
+                        p.groups(t.rows / 64, 128);
+                    } else {
                         // 32 rows a threadgroup of 4 simdgroups (MM8_BN, MM8_WK)
                         p.groups(t.rows / 32, 128);
-                    } else {
-                        p.groups(t.rows / 64, 128);
                     }
                     continue;
                 }
@@ -4815,6 +4820,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
     let dflash_conv = pipeline("dflash_conv")?;
     let matmul_mm8 = pipeline("matmul_mm8")?;
     let matmul_mm8_q4k = pipeline("matmul_mm8_q4k")?;
+    let matmul_mm8_q4_0 = pipeline("matmul_mm8_q4_0")?;
     let attention_combine = pipeline("attention_combine")?;
     let k4 = if mc.architecture == Architecture::Qwen4 || mc.gemma_moe() {
         Some(Qwen4Kernels {
@@ -4866,6 +4872,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
         dflash_conv,
         matmul_mm8,
         matmul_mm8_q4k,
+        matmul_mm8_q4_0,
         shortconv,
         gdn_conv,
         gdn_ring,

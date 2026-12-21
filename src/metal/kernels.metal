@@ -1276,13 +1276,51 @@ kernel void matmul_mm8(device const uchar* w [[buffer(0)]], device const half* x
 constant constexpr int MM8_WK = 4;
 constant constexpr int MM8_BN = 32;
 
+// The 8-token tiles' end: the other simdgroups' sums into the first's, which writes
+// [token][row] through the epilogue.
+template <int TN>
+inline void mm8_finish(thread simdgroup_float8x8 (&acc)[TN], threadgroup float* partial, uint sg, uint lane, uint fm,
+                       uint fn, uint y_col, constant Mm8Params& p, device const float* aux, device float* out,
+                       device half* out_half) {
+    if (sg > 0) {
+        _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
+            _Pragma("clang loop unroll(full)") for (int jj = 0; jj < 2; ++jj) {
+                partial[(((sg - 1) * TN + t) * 2 + jj) * 32 + lane] = acc[t].thread_elements()[jj];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg > 0) {
+        return;
+    }
+    _Pragma("clang loop unroll(full)") for (int s = 0; s < MM8_WK - 1; ++s) {
+        _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
+            _Pragma("clang loop unroll(full)") for (int jj = 0; jj < 2; ++jj) {
+                acc[t].thread_elements()[jj] += partial[((s * TN + t) * 2 + jj) * 32 + lane];
+            }
+        }
+    }
+    _Pragma("clang loop unroll(full)") for (int jj = 0; jj < 2; ++jj) {
+        if (fn + jj < p.n) {
+            _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
+                const ulong at = (ulong)(fn + jj) * p.rows + y_col + fm + 8 * t;
+                const float v = epilogue(p.mode, acc[t].thread_elements()[jj], p.mode == kStore ? 0.0f : aux[at]);
+                out[at] = v;
+                if (p.write_half) {
+                    out_half[at] = half(v);
+                }
+            }
+        }
+    }
+}
+
 kernel void matmul_mm8_q4k(device const uchar* w [[buffer(0)]], device const half* x [[buffer(1)]],
                            device float* out [[buffer(2)]], constant Mm8Params& p [[buffer(3)]],
                            device const float* aux [[buffer(4)]], device half* out_half [[buffer(5)]],
                            uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr int TN = MM8_BN / 8;
-    const uint K = p.cols, N = p.rows;
+    const uint K = p.cols;
     const uint row_bytes = K / 256 * 144;
     // the lane's place in an 8 x 8 fragment: row fm, columns fn and fn + 1
     const ushort qid = lane / 4;
@@ -1347,38 +1385,70 @@ kernel void matmul_mm8_q4k(device const uchar* w [[buffer(0)]], device const hal
             }
         }
     }
-    // the other simdgroups' sums into the first's, which writes [token][row]
     threadgroup float partial[(MM8_WK - 1) * TN * 2 * 32];
-    if (sg > 0) {
-        _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
-            _Pragma("clang loop unroll(full)") for (int jj = 0; jj < 2; ++jj) {
-                partial[(((sg - 1) * TN + t) * 2 + jj) * 32 + lane] = acc[t].thread_elements()[jj];
+    mm8_finish<TN>(acc, partial, sg, lane, fm, fn, y_col, p, aux, out, out_half);
+}
+
+// matmul_mm8_q4k's design for Q4_0 rows: in a step of 128 columns a lane's 32 weights are
+// one whole block of its row (fragment columns fn and fn + 1 at sub-step f: elements f and
+// 16 + f, the low and high nibbles of byte f), read as ushorts (18-byte blocks).
+kernel void matmul_mm8_q4_0(device const uchar* w [[buffer(0)]], device const half* x [[buffer(1)]],
+                            device float* out [[buffer(2)]], constant Mm8Params& p [[buffer(3)]],
+                            device const float* aux [[buffer(4)]], device half* out_half [[buffer(5)]],
+                            uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int TN = MM8_BN / 8;
+    const uint K = p.cols;
+    const uint row_bytes = K / 32 * 18;
+    const ushort qid = lane / 4;
+    const ushort fm = (qid & 4) + ((lane / 2) % 4);
+    const ushort fn = (qid & 2) * 2 + (lane % 2) * 2;
+    const uint y_col = tg * MM8_BN;
+    device const uchar* wl = w + (ulong)(y_col + fm) * row_bytes;
+    device const half* x0 = x + (ulong)fn * K + 16 * fm;
+    device const half* x1 = x0 + K;
+    simdgroup_float8x8 acc[TN];
+    _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) { acc[t] = simdgroup_float8x8(0.0f); }
+    for (uint k = sg * 128; k < K; k += MM8_WK * 128) {
+        half xs0[16], xs1[16];
+        _Pragma("clang loop unroll(full)") for (int h = 0; h < 4; ++h) {
+            const half4 a = *(device const half4*)(x0 + k + 4 * h);
+            const half4 b = *(device const half4*)(x1 + k + 4 * h);
+            _Pragma("clang loop unroll(full)") for (int e = 0; e < 4; ++e) {
+                xs0[4 * h + e] = a[e];
+                xs1[4 * h + e] = b[e];
             }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg > 0) {
-        return;
-    }
-    _Pragma("clang loop unroll(full)") for (int s = 0; s < MM8_WK - 1; ++s) {
+        ushort qs[TN][8];
+        half d[TN];
         _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
-            _Pragma("clang loop unroll(full)") for (int jj = 0; jj < 2; ++jj) {
-                acc[t].thread_elements()[jj] += partial[((s * TN + t) * 2 + jj) * 32 + lane];
-            }
+            device const Q4Block* blk = (device const Q4Block*)(wl + (ulong)8 * t * row_bytes) + k / 32 + fn / 2;
+            d[t] = blk->d;
+            _Pragma("clang loop unroll(full)") for (int u = 0; u < 8; ++u) { qs[t][u] = blk->qs[u]; }
         }
-    }
-    _Pragma("clang loop unroll(full)") for (int jj = 0; jj < 2; ++jj) {
-        if (fn + jj < p.n) {
+        _Pragma("clang loop unroll(full)") for (int g = 0; g < 4; ++g) {
+            simdgroup_half8x8 b[4];
+            _Pragma("clang loop unroll(full)") for (int i = 0; i < 4; ++i) {
+                b[i].thread_elements()[0] = xs0[4 * g + i];
+                b[i].thread_elements()[1] = xs1[4 * g + i];
+            }
             _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
-                const ulong at = (ulong)(fn + jj) * N + y_col + fm + 8 * t;
-                const float v = epilogue(p.mode, acc[t].thread_elements()[jj], p.mode == kStore ? 0.0f : aux[at]);
-                out[at] = v;
-                if (p.write_half) {
-                    out_half[at] = half(v);
+                _Pragma("clang loop unroll(full)") for (int i = 0; i < 4; ++i) {
+                    // byte 4g + i: its low nibble (element 4g + i) and high (16 + 4g + i),
+                    // as halves 1024 + q, less 1032 (exact), times the scale (one rounding)
+                    const uint byte = (uint(qs[t][2 * g + i / 2]) >> (8 * (i % 2))) & 0xFF;
+                    const uint pq = (byte & 0xF) | ((byte >> 4) << 16);
+                    const half2 v = (as_type<half2>(pq | 0x64006400) - half2(1032.0h)) * d[t];
+                    simdgroup_half8x8 a;
+                    a.thread_elements()[0] = v.x;
+                    a.thread_elements()[1] = v.y;
+                    simdgroup_multiply_accumulate(acc[t], a, b[i], acc[t]);
                 }
             }
         }
     }
+    threadgroup float partial[(MM8_WK - 1) * TN * 2 * 32];
+    mm8_finish<TN>(acc, partial, sg, lane, fm, fn, y_col, p, aux, out, out_half);
 }
 
 // Embedding rows of a K-quant table: one thread per (token, sub-block of 32).
