@@ -24,7 +24,7 @@ Latest figures against llama.cpp Metal; the date and section hold the conditions
 | Model | Measured | Prompt, brisk / llama.cpp | Generation, brisk / llama.cpp | With a drafter, brisk / llama.cpp |
 |---|---|---:|---:|---:|
 | Qwen4-35B-A3B Q4_K_M | 2026-12-16, 12-18 | ~320 / 343 (497 / 512 tokens) | 25.1 / 24.5; at depth 24,576: 22.6 / 22.8 | prediction head, code answer: 31.0 / 31.1 |
-| Muse Glimmer 1.5 30B INT4-Q4_K | 2026-12-19, 12-20 | 49-53 / 49-50 (512 tokens) | 6.2 / 6.45 | DFlash-2: 15.5 / 12.8 (Meta's engine: 15.4) |
+| Muse Glimmer 1.5 30B INT4-Q4_K | 2026-12-19 to 12-21 | 49-53 / 49-50 (512 tokens) | 6.7 / 6.45 (Q4G) | DFlash-2: 15.6 / 12.8 (Q4G; Meta's engine: 15.4) |
 | Inkling 2 Mini NVFP4 | 2026-12-09, 12-16 | 184.9 / 146.5 (532 / 512 tokens) | 20.4 / 16.4; at depth ~4,000: 17.2 / 9.0 | |
 | Gemma 4 26B-A4B Q4_0 | 2026-12-17 | 356 / 394-402 | 33.0-33.8 / 35.6-35.8 | |
 
@@ -366,7 +366,28 @@ The drafted round's profile (`BRISK_GPU_PROFILE`) put about 200 ms of its ~284 m
 
 The 300-token answer with the drafter, alternating with the previous build, 60 s pauses: 13.7, 13.7, 13.6 before, 15.5, 15.5, 15.4 after, the text byte-identical and the guesses the same (221 of 560). Only Glimmer and its drafter take this tile.
 
-Not done: Meta's GGUF has sub-scale 1 and one minimum in every super-block of all 418 Q4_K tensors (108.8 million), so its weights repack exactly into 4-bit codes, a half scale and a float bias per 256 columns (134 bytes against 144). A prototype on that layout (`build/proto-q4g/`, not committed) ran gate/up at 0.77 ms, down 0.78, q 0.171, o 0.170 (88-90 GB/s), against 0.85, 0.87 and 0.19 on Q4_K.
+Meta's GGUF has sub-scale 1 and one minimum in every super-block of all 418 Q4_K tensors (108.8 million), so its weights repack exactly into 134 bytes per 256 against 144: done since, below.
+
+#### Q4G: Meta's Q4_K repacked at load (2026-12-21)
+
+The one-token gemv was already at the memory's speed: an MLX-style variant sharing each lane's activations among 2, 4 or 8 rows a simdgroup (`build/proto-q4k1/`) ran level with `matmul_k`, 15-20% slower and about 30% slower; under `caffeinate` `matmul_k` reads 100-107 GB/s on every Glimmer shape, and MLX's one-token kernel is no faster per byte. Plain decoding ran at 95 GB/s over the 14.9 GB a token reads, the profiled kernels summing to the token's time. So the remaining lever was bytes.
+
+A Q4_K matrix whose every super-block has one scale and one minimum (with d times the scale a half) is now repacked when the session loads it, its weights exact (`metal/src/q4g.rs`): per row, the 128 code bytes of each super-block as Q4_K holds them, then a float bias per super-block (-dmin times the minimum), then a half scale, padded to 16 bytes. 134 bytes per 256 weights, 7% fewer. The session takes it when the output projection's first row qualifies (Muse Glimmer; no stock Q4_K_M file); `BRISK_NO_Q4G` keeps Q4_K. Embedding tables stay as they are. The file is then wrapped a tensor at a time rather than whole, so the GPU keeps only the copies resident (13.9 GB).
+
+- One token: `matmul_k`'s Q4_K lanes with one scale and the bias times the activations' sum (function constant 9 compiles the Q4G-only form). Codes in column order were slower here (6.5 against 6.7).
+- The 8-token tile (`matmul_mm8_q4g`): each lane's 32 weights are one 16-byte load, the low and high nibbles of bytes b and b + 2 paired so one shift and mask give a fragment's two elements, its activations permuted to match. Gate/up 0.78-0.83 ms against 0.86-0.92 on Q4_K, down 0.81-0.85 against 0.89-0.92 (`mm8_bench`).
+- The tiles read it through `subblock_half16`, which gives the same halves as Q4_K's (the bias is dmin times the minimum exactly).
+- Loading repacks about 13.6 GB on the cores: about 2 s more with the file cached.
+
+The 300-token answer, Q4G and Q4_K alternating in one build (`BRISK_NO_Q4G`), 60 s pauses, medians of 3 (raw: `bench/results/MacBook-Air-glimmer-q4g-2026-12-21.md`):
+
+| | Q4_K | Q4G |
+|---|---:|---:|
+| plain | 6.2 | 6.7 |
+| with DFlash-2 | 14.5 | 15.6 |
+| prompt, 174 tokens | 46.6-48.7 | 48.7-48.9 |
+
+The text byte-identical in both, the guesses the same (221 of 560). Q4_K ran below its 15.5 of 12-20 throughout these runs (the previous build alongside gave the same 14.6), so compare within the table. Q4_K_M files (Llama 3.2 1B, Qwen3 1.7B) take the Q4_K path as before: the same text and speed.
 
 #### The one-token Q4_K gemv (2026-12-19)
 
