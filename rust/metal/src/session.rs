@@ -30,7 +30,7 @@ use objc2_metal::{
 use crate::params::*;
 use crate::{
     Device, EXPERT_TILE, INKLING_SOURCE, Library, Pipeline, SHADER_SOURCE, SPLIT_BELOW, describe, fail,
-    kquant_format_id, kquant_groups, kquant_token_block, specialised_pipeline, tile_pipeline,
+    kquant_format_id, kquant_groups, kquant_token_block, q4g, specialised_pipeline, tile_pipeline,
 };
 
 #[path = "inkling.rs"]
@@ -73,6 +73,8 @@ struct Buf {
     offset: usize,
     /// For matrices.
     format: WeightFormat,
+    /// A Q4_K matrix repacked as Q4G (`q4g::repack`).
+    q4g: bool,
 }
 
 impl Default for Buf {
@@ -81,6 +83,7 @@ impl Default for Buf {
             buffer: None,
             offset: 0,
             format: WeightFormat::Q4_0,
+            q4g: false,
         }
     }
 }
@@ -88,6 +91,11 @@ impl Default for Buf {
 impl Buf {
     fn is_some(&self) -> bool {
         self.buffer.is_some()
+    }
+
+    /// The kernels' format id: `kquant_format_id`'s, or 10 for Q4G.
+    fn fid(&self) -> u32 {
+        if self.q4g { 10 } else { kquant_format_id(self.format) }
     }
 }
 
@@ -340,6 +348,8 @@ struct Kernels {
     matmul_kq: Retained<Pipeline>,
     /// matmul_k for one token and Q4_K matrices only.
     matmul_kq_q4k1: Retained<Pipeline>,
+    /// matmul_k for one token and Q4G matrices only.
+    matmul_kq_q4g1: Retained<Pipeline>,
     matmul_q8: Retained<Pipeline>,
     matmul_short: Retained<Pipeline>,
     ple_combine: Retained<Pipeline>,
@@ -351,6 +361,7 @@ struct Kernels {
     /// A batch of at most 8 tokens as one 8-token tile (`Session::dense_small_tiles`).
     matmul_mm8: Retained<Pipeline>,
     matmul_mm8_q4k: Retained<Pipeline>,
+    matmul_mm8_q4g: Retained<Pipeline>,
     matmul_mm8_q4_0: Retained<Pipeline>,
     shortconv: Retained<Pipeline>,
     gdn_conv: Retained<Pipeline>,
@@ -371,6 +382,7 @@ struct Kernels {
     matmul_mm: Retained<Pipeline>,
     matmul_mm_tq2: Retained<Pipeline>,
     matmul_mm_q4k: Retained<Pipeline>,
+    matmul_mm_q4g: Retained<Pipeline>,
     matmul_mm_q5k: Retained<Pipeline>,
     matmul_mm_q6k: Retained<Pipeline>,
     matmul_mm_q41: Retained<Pipeline>,
@@ -798,7 +810,7 @@ pub struct Session {
     library: Retained<Library>,
     k: Kernels,
     /// The tile kernel for a stack of expert matrices, by K-quant format id.
-    grouped_tiles: [Option<Retained<Pipeline>>; 10],
+    grouped_tiles: [Option<Retained<Pipeline>>; 11],
     s: Scratch,
     /// Blocks per mask row: the most a token can see.
     mask_stride: usize,
@@ -825,6 +837,10 @@ pub struct Session {
     /// The mapped files, wrapped without copying in windows of at most the
     /// device's largest buffer (a shard can be larger), each tensor in one.
     windows: Vec<Window>,
+    /// The model's Q4_K matrices are repacked as Q4G where they qualify (`q4g`), and
+    /// the files are wrapped a tensor at a time: a window over the whole file would
+    /// keep the original matrices resident beside their copies.
+    q4g: bool,
     /// Qwen4's n-gram table: read on the CPU a few rows per token (it is larger
     /// than the rest of the model, so the GPU must not pin it), never wrapped.
     cpu_table: Span,
@@ -969,6 +985,7 @@ impl Session {
             tiles_fit: false,
             small_tiles: false,
             windows: Vec::new(),
+            q4g: false,
             cpu_table,
             token_history: Vec::new(),
             owned: Vec::new(),
@@ -1051,19 +1068,19 @@ impl Session {
         }
         let gemma = self.model.config.gemma_moe();
         if self.dense_small_tiles() && self.tiles_fit {
-            let mut formats = vec![self.output.format];
+            let mut ids = vec![self.output.fid()];
             if let Some(d) = self.dflash.as_deref() {
-                formats.extend(d.formats());
+                ids.extend(d.format_ids());
             }
             for g in &self.layers {
                 for w in [&g.q, &g.k, &g.v, &g.o, &g.gate, &g.up, &g.down, &g.attn_gate] {
                     if w.buffer.is_some() {
-                        formats.push(w.format);
+                        ids.push(w.fid());
                     }
                 }
             }
-            for f in formats {
-                let id = kquant_format_id(f) as usize;
+            for id in ids {
+                let id = id as usize;
                 if self.grouped_tiles[id].is_none() {
                     self.grouped_tiles[id] = Some(tile_pipeline(&self.device, &self.library, id as u32, true)?);
                 }
@@ -1101,7 +1118,21 @@ impl Session {
     fn map_weights(&mut self) -> Result<()> {
         let model = Arc::clone(&self.model);
         let c = &model.config;
-        self.token_embd = self.matrix(&model.token_embedding, "token_embd.weight")?;
+        // Q4G when the output projection's first row qualifies (Muse Glimmer's
+        // quantisation-aware weights); BRISK_NO_Q4G keeps Q4_K, to compare.
+        let out = &model.output_projection;
+        self.q4g = !env_set("BRISK_NO_Q4G")
+            && !matches!(c.architecture, Architecture::Qwen4 | Architecture::Inkling2)
+            && out.format == WeightFormat::Q4_K
+            && out.cols % 256 == 0
+            && out.rows > 0
+            && q4g::repack(
+                out.bytes.as_slice(),
+                1,
+                out.cols,
+                &mut vec![0; q4g::row_bytes(out.cols)],
+            );
+        self.token_embd = self.table(&model.token_embedding, "token_embd.weight")?;
         // The embedding kernels have no ternary variant (embed_for would read TQ2_0 rows as Q4_0 ones).
         if self.token_embd.format == WeightFormat::TQ2_0 {
             return Err(fail("the Metal backend needs a Q4_0 or K-quant token embedding"));
@@ -1113,7 +1144,7 @@ impl Session {
             return self.map_inkling();
         }
         if c.ple_dim != 0 {
-            self.ple_table = self.matrix(&model.ple_token_embedding, "per_layer_token_embd.weight")?;
+            self.ple_table = self.table(&model.ple_token_embedding, "per_layer_token_embd.weight")?;
             if self.ple_table.format == WeightFormat::TQ2_0 {
                 return Err(fail("the Metal backend needs a Q4_0 or K-quant per-layer embedding"));
             }
@@ -1139,6 +1170,7 @@ impl Session {
                 buffer: Some(buffer),
                 offset: 0,
                 format: WeightFormat::Q8_0,
+                q4g: false,
             };
             self._ple_proj_q8 = q8;
         }
@@ -1263,6 +1295,7 @@ impl Session {
                     buffer: Some(w.buffer.clone()),
                     offset: p - w.begin,
                     format: WeightFormat::Q4_0,
+                    q4g: false,
                 }));
             }
         }
@@ -1281,9 +1314,10 @@ impl Session {
             // fits), but none of the table the CPU reads (the GPU pins what a command buffer uses).
             let mut start = if end <= limit { 0 } else { at.min(end - limit) };
             let mut stop = end.min(start + limit);
-            if self.model.config.architecture == Architecture::DFlash && i > 0 {
+            if self.q4g || (self.model.config.architecture == Architecture::DFlash && i > 0) {
                 // A DFlash drafter's view of its target's file: only the tensor (the
                 // token embedding or the output projection), not the whole model again.
+                // (And every tensor alone beside Q4G copies.)
                 start = at;
                 stop = (p - f.ptr + bytes).div_ceil(page) * page;
             }
@@ -1329,12 +1363,42 @@ impl Session {
                 buffer: Some(buffer),
                 offset: p - (f.ptr + start),
                 format: WeightFormat::Q4_0,
+                q4g: false,
             }));
         }
         Ok(None)
     }
 
+    /// A matrix the multiplies read: repacked as Q4G when the session takes Q4G
+    /// and it qualifies (a drafter's borrowing of its target's file, never), else
+    /// `table`'s.
     fn matrix(&mut self, m: &Matrix, name: &str) -> Result<Buf> {
+        let p = m.bytes.as_ptr() as usize;
+        let foreign = self.model.config.architecture == Architecture::DFlash
+            && self.files.first().is_some_and(|f| p < f.ptr || p >= f.ptr + f.len);
+        if self.q4g && m.format == WeightFormat::Q4_K && m.cols % 256 == 0 && !foreign {
+            let len = q4g::row_bytes(m.cols) * m.rows;
+            let buffer = self
+                .device
+                .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+                .ok_or_else(|| fail(format!("cannot allocate a GPU buffer of {len} bytes for {name}")))?;
+            // SAFETY: a new shared buffer of len bytes (zeroed), not yet in use by the GPU.
+            let dst = unsafe { std::slice::from_raw_parts_mut(buffer.contents().as_ptr().cast::<u8>(), len) };
+            if q4g::repack(m.bytes.as_slice(), m.rows, m.cols, dst) {
+                self.owned.push(buffer.clone());
+                return Ok(Buf {
+                    buffer: Some(buffer),
+                    offset: 0,
+                    format: WeightFormat::Q4_K,
+                    q4g: true,
+                });
+            }
+        }
+        self.table(m, name)
+    }
+
+    /// A matrix as the file holds it (embedding tables, which the embedding kernels read).
+    fn table(&mut self, m: &Matrix, name: &str) -> Result<Buf> {
         let supported = matches!(
             m.format,
             WeightFormat::Q4_0
@@ -1401,6 +1465,7 @@ impl Session {
             buffer: Some(copy),
             offset: 0,
             format: WeightFormat::Q4_0,
+            q4g: false,
         })
     }
 
@@ -1430,6 +1495,7 @@ impl Session {
             buffer: Some(b),
             offset: 0,
             format: WeightFormat::Q8_0,
+            q4g: false,
         })
     }
 
@@ -1492,6 +1558,7 @@ impl Session {
             buffer: Some(b),
             offset: 0,
             format: WeightFormat::Q8_0,
+            q4g: false,
         };
         Ok(())
     }
@@ -1600,6 +1667,7 @@ impl Session {
                 buffer: Some(b.clone()),
                 offset: at * blocks * size_of::<BlockQ8_0>(),
                 format: WeightFormat::Q8_0,
+                q4g: false,
             };
             at += m.rows;
             buf
@@ -2055,9 +2123,12 @@ impl Session {
         self.tiles_fit && (n > SMALL_BATCH || (n >= 2 && self.dense_small_tiles()))
     }
 
-    fn tile_for(&self, f: WeightFormat) -> &Pipeline {
+    fn tile_for(&self, w: &Buf) -> &Pipeline {
         let k = &self.k;
-        match f {
+        if w.q4g {
+            return &k.matmul_mm_q4g;
+        }
+        match w.format {
             WeightFormat::TQ2_0 => &k.matmul_mm_tq2,
             WeightFormat::Q4_K => &k.matmul_mm_q4k,
             WeightFormat::Q5_K => &k.matmul_mm_q5k,
@@ -2237,7 +2308,7 @@ impl Session {
         mode: u32,
         out: Act,
     ) {
-        if self.tiled(n) || gate_w.format != up_w.format {
+        if self.tiled(n) || gate_w.fid() != up_w.fid() {
             let gate_out = Act { f: out.f, h: None };
             self.matmul(
                 p,
@@ -2264,7 +2335,9 @@ impl Session {
             return;
         }
         let ternary = gate_w.format == WeightFormat::TQ2_0;
-        p.pipeline(if n == 1 && gate_w.format == WeightFormat::Q4_K {
+        p.pipeline(if n == 1 && gate_w.q4g {
+            &self.k.matmul_kq_q4g1
+        } else if n == 1 && gate_w.format == WeightFormat::Q4_K {
             &self.k.matmul_kq_q4k1
         } else {
             self.gemv_for(gate_w.format)
@@ -2276,7 +2349,7 @@ impl Session {
         for i in 4..7 {
             p.set_b(out.f, i);
         }
-        let fid = kquant_format_id(gate_w.format);
+        let fid = gate_w.fid();
         let tb = kquant_token_block(n);
         let gp = GemvParams {
             rows: [rows as u32, 0, 0],
@@ -2328,6 +2401,7 @@ impl Session {
             for t in targets {
                 // At most 8 tokens of a dense model: one 8-token tile.
                 let mm8_format = match t.w.format {
+                    _ if t.w.q4g => Some(10u32),
                     WeightFormat::Q4_0 => Some(0u32),
                     WeightFormat::Q4_K => Some(2u32),
                     WeightFormat::Q6_K => Some(3),
@@ -2343,10 +2417,11 @@ impl Session {
                         && self.dense_small_tiles(),
                 ) {
                     // (Q4_K and Q4_0 rows: each lane its own fragments, no staging)
-                    let staged = format != 0 && format != 2;
+                    let staged = !matches!(format, 0 | 2 | 10);
                     p.pipeline(match format {
                         0 => &self.k.matmul_mm8_q4_0,
                         2 => &self.k.matmul_mm8_q4k,
+                        10 => &self.k.matmul_mm8_q4g,
                         _ => &self.k.matmul_mm8,
                     });
                     p.set(t.w, 0);
@@ -2373,7 +2448,7 @@ impl Session {
                 }
                 // A small batch of a dense model: one grouped tile of n tokens (a 64-token
                 // tile would do 64 tokens' work).
-                let grouped = self.grouped_tiles[kquant_format_id(t.w.format) as usize].as_deref();
+                let grouped = self.grouped_tiles[t.w.fid() as usize].as_deref();
                 if let (Some(pipeline), true) = (
                     grouped.filter(|_| self.s.dense_tiles.is_some()),
                     n <= EXPERT_TILE as usize && t.rows % 64 == 0,
@@ -2401,7 +2476,7 @@ impl Session {
                     p.groups_2d(t.rows / 64, 1, 128);
                     continue;
                 }
-                p.pipeline(self.tile_for(t.w.format));
+                p.pipeline(self.tile_for(t.w));
                 p.set(t.w, 0);
                 p.set_b(input.h, 1);
                 p.set_b(t.out.f, 2);
@@ -2458,7 +2533,9 @@ impl Session {
             self.encode_q8(p, targets, cols, input, mode, aux, aux_offset);
             return;
         }
-        p.pipeline(if n == 1 && targets.iter().all(|t| t.w.format == WeightFormat::Q4_K) {
+        p.pipeline(if n == 1 && targets.iter().all(|t| t.w.q4g) {
+            &self.k.matmul_kq_q4g1
+        } else if n == 1 && targets.iter().all(|t| t.w.format == WeightFormat::Q4_K && !t.w.q4g) {
             &self.k.matmul_kq_q4k1
         } else {
             self.gemv_for(format)
@@ -2482,7 +2559,7 @@ impl Session {
             p.set(t.w, i);
             p.set_b(t.out.f, 4 + i);
             gp.rows[i] = t.rows as u32;
-            gp.formats[i] = kquant_format_id(t.w.format);
+            gp.formats[i] = t.w.fid();
             pairs += if ternary {
                 t.rows.div_ceil(TERNARY_ROWS)
             } else if q4 {
@@ -2567,7 +2644,7 @@ impl Session {
         expert_bytes: u32,
         ids: Option<&Buffer>,
     ) {
-        let fid = kquant_format_id(w.format);
+        let fid = w.fid();
         let gp = GemvParams {
             rows: [rows as u32, 0, 0],
             cols: cols as u32,
@@ -2626,7 +2703,7 @@ impl Session {
         );
         if g.beta_alpha && self.tiled(n) {
             // A batch: beta's rows and alpha's as one tiled multiply, alpha's stored to alpha_buf.
-            p.pipeline(self.tile_for(WeightFormat::Q8_0));
+            p.pipeline(&self.k.matmul_mm_q80);
             p.set(&g.ssm_beta, 0);
             p.set_b(normed_a.h, 1);
             p.set_b(s.beta_buf.as_deref(), 2);
@@ -3278,7 +3355,7 @@ impl Session {
             // last partial row tile, as good as free beside the down rows' few
             // tiles) stored to hc_inject.
             let rows = rank + streams;
-            p.pipeline(self.tile_for(WeightFormat::Q8_0));
+            p.pipeline(&self.k.matmul_mm_q80);
             p.set(&m.down, 0);
             p.set_b(xn.h, 1);
             p.set_b(s.hc_low.as_deref(), 2);
@@ -3359,6 +3436,7 @@ impl Session {
             buffer: s.ones.clone(),
             offset: 0,
             format: WeightFormat::Q4_0,
+            q4g: false,
         };
         let xn = act(&s.moe_xn, &s.moe_xn_h);
         // A few tokens take the per-row gemv (matmul_q4_0 or matmul_k), reading the
@@ -4761,8 +4839,10 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
     let embed_q4k = special("embed_k", 3, 2)?;
     let embed_q5k = special("embed_k", 3, 7)?;
     let embed_q6k = special("embed_k", 3, 3)?;
-    let matmul_kq = crate::kquant_gemv_pipeline(device, &library, false)?;
-    let matmul_kq_q4k1 = crate::kquant_gemv_pipeline(device, &library, true)?;
+    let matmul_kq = crate::kquant_gemv_pipeline(device, &library, 0)?;
+    let matmul_kq_q4k1 = crate::kquant_gemv_pipeline(device, &library, 2)?;
+    let matmul_kq_q4g1 = crate::kquant_gemv_pipeline(device, &library, 10)?;
+    let matmul_mm_q4g = tile(10)?;
     let matmul_q8 = pipeline("matmul_q8")?;
     let matmul_short = pipeline("matmul_short")?;
     let matmul_mm_q41 = tile(4)?;
@@ -4820,6 +4900,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
     let dflash_conv = pipeline("dflash_conv")?;
     let matmul_mm8 = pipeline("matmul_mm8")?;
     let matmul_mm8_q4k = pipeline("matmul_mm8_q4k")?;
+    let matmul_mm8_q4g = pipeline("matmul_mm8_q4g")?;
     let matmul_mm8_q4_0 = pipeline("matmul_mm8_q4_0")?;
     let attention_combine = pipeline("attention_combine")?;
     let k4 = if mc.architecture == Architecture::Qwen4 || mc.gemma_moe() {
@@ -4863,6 +4944,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
         rms_norm,
         matmul_kq,
         matmul_kq_q4k1,
+        matmul_kq_q4g1,
         matmul_q8,
         matmul_short,
         ple_combine,
@@ -4872,6 +4954,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
         dflash_conv,
         matmul_mm8,
         matmul_mm8_q4k,
+        matmul_mm8_q4g,
         matmul_mm8_q4_0,
         shortconv,
         gdn_conv,
@@ -4890,6 +4973,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
         matmul_mm,
         matmul_mm_tq2,
         matmul_mm_q4k,
+        matmul_mm_q4g,
         matmul_mm_q5k,
         matmul_mm_q6k,
         matmul_mm_q41,

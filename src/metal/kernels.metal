@@ -1047,10 +1047,47 @@ inline void f32_subblock(device const uchar* row, uint sub, thread float4 (&v)[8
     }
 }
 
+// Q4G (format 10): a Q4_K matrix whose every super-block has one scale and one minimum
+// (Muse Glimmer's), repacked at load with its weights exact. A row: each super-block's 128
+// nibble bytes as Q4_K holds them (byte i of 32-byte group g: column 64g + i in the low
+// nibble, 64g + 32 + i in the high), then a float bias per super-block (-dmin * min), then
+// a half scale (d * scale), padded to 16 bytes; weight = scale * q + bias. 134 bytes per 256
+// weights against 144.
+inline ulong q4g_row_bytes(uint cols) { return ((ulong)(cols / 2 + cols / 256 * 6) + 15) / 16 * 16; }
+inline device const float* q4g_biases(device const uchar* row, uint cols) {
+    return (device const float*)(row + cols / 2);
+}
+inline device const half* q4g_scales(device const uchar* row, uint cols) {
+    return (device const half*)(row + cols / 2 + cols / 256 * 4);
+}
+
+inline void q4g_subblock(device const uchar* row, uint cols, uint sub, thread float4 (&v)[8]) {
+    const uint s = sub / 8, j = sub % 8;
+    const float ds = float(q4g_scales(row, cols)[s]), dm = -q4g_biases(row, cols)[s];
+    device const uint* q = (device const uint*)(row + s * 128 + (j / 2) * 32);
+    const uint shift = (j % 2) * 4;
+    for (uint k = 0; k < 8; ++k) {
+        v[k] = float4(uint4(q[k]) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * ds - dm;
+    }
+}
+
+// (the same halves as q4k_half16 gives the Q4_K original: dm is the bias exactly)
+inline void q4g_half16(device const uchar* row, uint cols, uint sub, uint high, thread half4 (&v)[4]) {
+    const uint s = sub / 8, j = sub % 8;
+    const half ds = q4g_scales(row, cols)[s], dm = half(-q4g_biases(row, cols)[s]);
+    device const uint* q = (device const uint*)(row + s * 128 + (j / 2) * 32) + high * 4;
+    const uint shift = (j % 2) * 4;
+    for (uint k = 0; k < 4; ++k) {
+        v[k] = half4(uint4(q[k]) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * ds - dm;
+    }
+}
+
 // Row stride in bytes of a format with 32-value sub-blocks: 2 = Q4_K, 3 = Q6_K, 4 = Q4_1, 5 = Q5_0, 6 = Q8_0, 7 = Q5_K,
-// 8 = NVFP4, 9 = F32.
+// 8 = NVFP4, 9 = F32, 10 = Q4G.
 inline ulong subblock_row_bytes(uint format, uint cols) {
     switch (format) {
+        case 10:
+            return q4g_row_bytes(cols);
         case 2:
             return (ulong)(cols / 256) * 144;
         case 3:
@@ -1070,8 +1107,11 @@ inline ulong subblock_row_bytes(uint format, uint cols) {
     }
 }
 
-inline void subblock_dequant(uint format, device const uchar* row, uint sub, thread float4 (&v)[8]) {
+inline void subblock_dequant(uint format, device const uchar* row, uint cols, uint sub, thread float4 (&v)[8]) {
     switch (format) {
+        case 10:
+            q4g_subblock(row, cols, sub, v);
+            break;
         case 2:
             q4k_subblock(row, sub, v);
             break;
@@ -1153,8 +1193,11 @@ inline void q80_half16(device const uchar* row, uint sub, uint high, thread half
     }
 }
 
-inline void subblock_half16(uint format, device const uchar* row, uint sub, uint high, thread half4 (&v)[4]) {
-    if (format == 6) {
+inline void subblock_half16(uint format, device const uchar* row, uint cols, uint sub, uint high,
+                            thread half4 (&v)[4]) {
+    if (format == 10) {
+        q4g_half16(row, cols, sub, high, v);
+    } else if (format == 6) {
         q80_half16(row, sub, high, v);
     } else if (format == 2) {
         q4k_half16(row, sub, high, v);
@@ -1178,7 +1221,7 @@ inline void subblock_half16(uint format, device const uchar* row, uint sub, uint
         }
     } else {  // Q5_0: through the float sub-block (the tile is not its hot path)
         float4 full[8];
-        subblock_dequant(format, row, sub, full);
+        subblock_dequant(format, row, 0, sub, full);  // (Q5_0 only)
         for (uint k = 0; k < 4; ++k) {
             v[k] = half4(full[high * 4 + k]);
         }
@@ -1227,7 +1270,7 @@ kernel void matmul_mm8(device const uchar* w [[buffer(0)]], device const half* x
     simdgroup_float8x8 acc[2] = {simdgroup_float8x8(0.0f), simdgroup_float8x8(0.0f)};
     for (uint b = 0; b < blocks; ++b) {
         half4 kv[4];
-        subblock_half16(p.format, wrow, b, high, kv);
+        subblock_half16(p.format, wrow, p.cols, b, high, kv);
         const half4 x0 = valid ? xsrc[b * 8] : half4(0.0h), x1 = valid ? xsrc[b * 8 + 1] : half4(0.0h);
         simdgroup_barrier(mem_flags::mem_threadgroup);  // the previous step's loads are done
         wdst[0] = kv[0];
@@ -1389,6 +1432,78 @@ kernel void matmul_mm8_q4k(device const uchar* w [[buffer(0)]], device const hal
     mm8_finish<TN>(acc, partial, sg, lane, fm, fn, y_col, p, aux, out, out_half);
 }
 
+// matmul_mm8_q4k's design for Q4G rows, a lane's 32 weights per step one 16-byte load (MLX's
+// qmv_mma reads its rows so): bytes 8 fn .. 8 fn + 15 of the step's 64, whose low nibbles are
+// 16 consecutive columns of the step from base(fn) = 64 (fn / 4) + 16 ((fn / 2) % 2) and
+// high nibbles the 16 columns 32 on. Sub-step f = 4w + 2h + j takes nibble h (low, high) of
+// bytes 4w + j (fragment column fn) and 4w + j + 2 (column fn + 1) of the 16: one shift and
+// mask give both. So fragment column c at sub-step f stands for column base(c) + 32h + 4w + j
+// + 2 (c % 2), and a lane's activations are pairs of columns from base(fm) + 2 (fm % 2) and
+// 32 on.
+kernel void matmul_mm8_q4g(device const uchar* w [[buffer(0)]], device const half* x [[buffer(1)]],
+                           device float* out [[buffer(2)]], constant Mm8Params& p [[buffer(3)]],
+                           device const float* aux [[buffer(4)]], device half* out_half [[buffer(5)]],
+                           uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int TN = MM8_BN / 8;
+    const uint K = p.cols;
+    const ulong row_bytes = q4g_row_bytes(K);
+    const ushort qid = lane / 4;
+    const ushort fm = (qid & 4) + ((lane / 2) % 4);
+    const ushort fn = (qid & 2) * 2 + (lane % 2) * 2;
+    const uint y_col = tg * MM8_BN;
+    device const uchar* wl = w + (ulong)(y_col + fm) * row_bytes;
+    device const half* x0 = x + (ulong)fn * K + 64 * (fm / 4) + 16 * ((fm / 2) % 2) + 2 * (fm % 2);
+    device const half* x1 = x0 + K;
+    simdgroup_float8x8 acc[TN];
+    _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) { acc[t] = simdgroup_float8x8(0.0f); }
+    for (uint k = sg * 128; k < K; k += MM8_WK * 128) {
+        half xs0[16], xs1[16];
+        _Pragma("clang loop unroll(full)") for (int w4 = 0; w4 < 4; ++w4) {
+            const half2 a = *(device const half2*)(x0 + k + 4 * w4), ah = *(device const half2*)(x0 + k + 32 + 4 * w4);
+            const half2 b = *(device const half2*)(x1 + k + 4 * w4), bh = *(device const half2*)(x1 + k + 32 + 4 * w4);
+            xs0[4 * w4] = a[0];
+            xs0[4 * w4 + 1] = a[1];
+            xs0[4 * w4 + 2] = ah[0];
+            xs0[4 * w4 + 3] = ah[1];
+            xs1[4 * w4] = b[0];
+            xs1[4 * w4 + 1] = b[1];
+            xs1[4 * w4 + 2] = bh[0];
+            xs1[4 * w4 + 3] = bh[1];
+        }
+        uint4 ws[TN];
+        float ds[TN], dm[TN];
+        _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
+            device const uchar* wr = wl + 8 * t * row_bytes;
+            ws[t] = *(device const uint4*)(wr + k / 2 + 8 * fn);
+            ds[t] = float(q4g_scales(wr, K)[k / 256]);
+            dm[t] = q4g_biases(wr, K)[k / 256];
+        }
+        _Pragma("clang loop unroll(full)") for (int g = 0; g < 4; ++g) {
+            simdgroup_half8x8 b[4];
+            _Pragma("clang loop unroll(full)") for (int i = 0; i < 4; ++i) {
+                b[i].thread_elements()[0] = xs0[4 * g + i];
+                b[i].thread_elements()[1] = xs1[4 * g + i];
+            }
+            _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
+                // word g of the lane's 16 bytes; sub-step i: nibble i / 2 of bytes i % 2 and
+                // i % 2 + 2, as halves 1024 + q
+                const uint q = ws[t][g];
+                _Pragma("clang loop unroll(full)") for (int i = 0; i < 4; ++i) {
+                    const uint pq = (q >> (4 * (i / 2) + 8 * (i % 2))) & 0x000F000F;
+                    const half2 v = as_type<half2>(pq | 0x64006400) - half2(1024.0h);
+                    simdgroup_half8x8 a;
+                    a.thread_elements()[0] = half(fma(float(v.x), ds[t], dm[t]));
+                    a.thread_elements()[1] = half(fma(float(v.y), ds[t], dm[t]));
+                    simdgroup_multiply_accumulate(acc[t], a, b[i], acc[t]);
+                }
+            }
+        }
+    }
+    threadgroup float partial[(MM8_WK - 1) * TN * 2 * 32];
+    mm8_finish<TN>(acc, partial, sg, lane, fm, fn, y_col, p, aux, out, out_half);
+}
+
 // matmul_mm8_q4k's design for Q4_0 rows: in a step of 128 columns a lane's 32 weights are
 // one whole block of its row (fragment columns fn and fn + 1 at sub-step f: elements f and
 // 16 + f, the low and high nibbles of byte f), read as ushorts (18-byte blocks).
@@ -1460,7 +1575,7 @@ kernel void embed_k(device const uchar* table [[buffer(0)]], device const int* t
     const uint sub = gid.x, t = gid.y;
     device const uchar* row = table + (ulong)tokens[t] * subblock_row_bytes(kEmbedFormat, dim);
     float4 v[8];
-    subblock_dequant(kEmbedFormat, row, sub, v);
+    subblock_dequant(kEmbedFormat, row, dim, sub, v);
     device float4* o = (device float4*)(out + t * dim + sub * 32);
     for (uint k = 0; k < 8; ++k) {
         o[k] = v[k] * scale;
@@ -1478,7 +1593,11 @@ kernel void embed_k(device const uchar* table [[buffer(0)]], device const int* t
 // registers (Glimmer's gate/up on the M4: 101 GB/s against 95).
 constant bool kQ4kOneSet [[function_constant(8)]];
 constant bool kQ4kOne = is_function_constant_defined(kQ4kOneSet) && kQ4kOneSet;
-constant uint kTokens = kQ4kOne ? 1u : 8u;
+// and for one token of Q4G matrices only (function constant 9)
+constant bool kQ4gOneSet [[function_constant(9)]];
+constant bool kQ4gOne = is_function_constant_defined(kQ4gOneSet) && kQ4gOneSet;
+constant bool kOne = kQ4kOne || kQ4gOne;
+constant uint kTokens = kOne ? 1u : 8u;
 
 kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w1 [[buffer(1)]],
                      device const uchar* w2 [[buffer(2)]], device const float* x [[buffer(3)]],
@@ -1492,7 +1611,7 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
     const uint pairs1 = paired ? 0 : (p.rows[1] + 1) / 2, pairs2 = paired ? 0 : (p.rows[2] + 1) / 2;
     // An item is a row pair and a block of tb tokens (tb up to 8, dividing n): the
     // pair's weights are read once for all of the block's tokens.
-    const uint tb = kQ4kOne ? 1u : max(p.token_block, 1u), blocks_t = p.n / tb;
+    const uint tb = kOne ? 1u : max(p.token_block, 1u), blocks_t = p.n / tb;
     const bool split = p.split != 0;
     const uint item = split ? tg : tg * 4 + sg;
     const uint part_k = split ? sg : 0, parts_k = split ? 4 : 1;  // this simdgroup's share of the columns
@@ -1539,7 +1658,66 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
         acc0[j] = 0.0f;
         acc1[j] = 0.0f;
     }
-    if (kQ4kOne || format == 2) {
+    if (kQ4gOne || (!kQ4kOne && format == 10)) {
+        // Q4G: the Q4_K path's lanes and nibbles below, with one scale and a bias a block
+        // (the bias multiplies the activations' sum).
+        const uint ix = lane / 8, it = lane % 8, iq = it / 4, ir = it % 4;
+        const uint blocks = p.cols / 256;
+        device const half* sc0 = q4g_scales(wrow0, p.cols);
+        device const half* sc1 = q4g_scales(wrow1, p.cols);
+        device const float* bs0 = q4g_biases(wrow0, p.cols);
+        device const float* bs1 = q4g_biases(wrow1, p.cols);
+        for (uint ib = ix + 4 * part_k; ib < blocks; ib += 4 * parts_k) {
+            ushort wq1[2][4], wq2[2][4];
+            for (uint r = 0; r < 2; ++r) {
+                device const ushort* q1 =
+                        (device const ushort*)((r == 0 ? wrow0 : wrow1) + ib * 128) + 16 * iq + 4 * ir;
+                device const ushort* q2 = q1 + 32;
+                for (uint i = 0; i < 4; ++i) {
+                    wq1[r][i] = q1[i];
+                    wq2[r][i] = q2[i];
+                }
+            }
+            const float d[2] = {float(sc0[ib]), float(sc1[ib])}, bias[2] = {bs0[ib], bs1[ib]};
+            for (uint j = 0; j < kTokens; ++j) {
+                if (j >= tb) {
+                    continue;
+                }
+                device const float* y4 = x + (t0 + j) * p.cols + 64 * iq + 8 * ir + ib * 256;
+                float yl[16], yh[16];
+                float sumy = 0.0f;
+                for (uint i = 0; i < 8; ++i) {
+                    yl[i] = y4[i];
+                    yl[i + 8] = y4[i + 32];
+                    yh[i] = y4[i + 128];
+                    yh[i + 8] = y4[i + 160];
+                    sumy += (yl[i] + yl[i + 8]) + (yh[i] + yh[i + 8]);
+                }
+                for (uint r = 0; r < 2; ++r) {
+                    float4 lo = 0.0f, hi = 0.0f;
+                    for (uint i = 0; i < 4; ++i) {
+                        const uint a = wq1[r][i], b = wq2[r][i];
+                        lo[0] += yl[2 * i] * float(a & 0x000F);
+                        lo[1] += yl[2 * i + 1] * float(a & 0x0F00);
+                        lo[2] += yl[2 * i + 8] * float(a & 0x00F0);
+                        lo[3] += yl[2 * i + 9] * float(a & 0xF000);
+                        hi[0] += yh[2 * i] * float(b & 0x000F);
+                        hi[1] += yh[2 * i + 1] * float(b & 0x0F00);
+                        hi[2] += yh[2 * i + 8] * float(b & 0x00F0);
+                        hi[3] += yh[2 * i + 9] * float(b & 0xF000);
+                    }
+                    const float v = d[r] * ((lo[0] + hi[0]) + (lo[1] + hi[1]) * (1.0f / 256.0f) +
+                                            ((lo[2] + hi[2]) + (lo[3] + hi[3]) * (1.0f / 256.0f)) * (1.0f / 16.0f)) +
+                                    bias[r] * sumy;
+                    if (r == 0) {
+                        acc0[j] += v;
+                    } else {
+                        acc1[j] += v;
+                    }
+                }
+            }
+        }
+    } else if (kQ4kOne || format == 2) {
         // Q4_K after llama.cpp's mul_mv_q4_K: four blocks in flight per simdgroup,
         // eight lanes per block. Lane (iq, ir) of a block takes 8-value slices at
         // elements 64 iq + 8 ir (+32, +128, +160): the low and high nibbles of
@@ -1618,11 +1796,11 @@ kernel void matmul_k(device const uchar* w0 [[buffer(0)]], device const uchar* w
     // lanes (short rows), `parts` lanes per sub-block taking 8 / parts of its
     // float4s each; the dequantised sub-blocks serve every token of the block.
     const uint parts = subs >= 32 ? 1u : subs >= 16 ? 2u : subs >= 8 ? 4u : 8u, per = 8 / parts;
-    for (uint sub = lane / parts + (32 / parts) * part_k; sub < (kQ4kOne || format == 2 ? 0u : subs);
+    for (uint sub = lane / parts + (32 / parts) * part_k; sub < (kOne || format == 2 || format == 10 ? 0u : subs);
          sub += (32 / parts) * parts_k) {
         float4 va[8], vb[8];
-        subblock_dequant(format, wrow0, sub, va);
-        subblock_dequant(format, wrow1, sub, vb);
+        subblock_dequant(format, wrow0, p.cols, sub, va);
+        subblock_dequant(format, wrow1, p.cols, sub, vb);
         const uint part = lane % parts;
         for (uint j = 0; j < kTokens; ++j) {
             if (j >= tb) {
@@ -1774,7 +1952,8 @@ kernel void matmul_short(device const uchar* w [[buffer(0)]], device const float
     const bool valid = row < rows;
     const ulong expert = p.expert_bytes != 0 ? (ulong)ids[t0] * p.expert_bytes : 0;  // experts: tb is 1
     float4 v[8];
-    subblock_dequant(format, w + expert + (ulong)(valid ? row : 0) * subblock_row_bytes(format, p.cols), sub, v);
+    subblock_dequant(format, w + expert + (ulong)(valid ? row : 0) * subblock_row_bytes(format, p.cols), p.cols, sub,
+                     v);
     for (uint j = 0; j < 8; ++j) {
         if (j >= tb) {
             continue;
@@ -2020,7 +2199,7 @@ kernel void matmul_q4_0_mm(device const uchar* w [[buffer(0)]], device const hal
     half4 kv[4];  // K-quants: this thread's 16 values of the step's sub-block, dequantised at load
     auto load = [&](uint b) {
         if (kquant) {
-            subblock_half16(kTileFormat, wrow, b, high, kv);
+            subblock_half16(kTileFormat, wrow, p.cols, b, high, kv);
         } else if (ternary) {
             // Columns [32 b, + 32) are bit pair l of bytes j .. j + 31 of block 32 b / 256;
             // this thread's 16 columns are bytes j + 16 high .. + 15: 4 words.

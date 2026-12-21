@@ -13,6 +13,7 @@
 
 mod audio;
 mod params;
+mod q4g;
 mod session;
 mod standalone;
 mod vision;
@@ -20,8 +21,17 @@ mod vision;
 pub use audio::AudioEncoder;
 pub use session::Session;
 pub use standalone::{
-    gemv_cold_seconds, gemv_tq2_0_seconds, grouped_seconds, matmul, matmul_q4_0_seconds, matmul_seconds, mm8,
+    gemv_cold_seconds, gemv_q4g_cold_seconds, gemv_tq2_0_seconds, grouped_seconds, matmul, matmul_q4_0_seconds,
+    matmul_q4g, matmul_seconds, mm8,
 };
+
+/// For tests and benchmarks: a Q4_K matrix (`rows` x `cols`, GGUF blocks) repacked
+/// as Q4G, the layout the GPU takes for one whose every super-block has one scale
+/// and one minimum; None for any other.
+pub fn q4g_repack(q4k: &[u8], rows: usize, cols: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; q4g::row_bytes(cols) * rows];
+    (cols % 256 == 0 && q4g::repack(q4k, rows, cols, &mut out)).then_some(out)
+}
 pub use vision::VisionEncoder;
 
 use std::ffi::c_void;
@@ -96,12 +106,15 @@ fn kquant_format_id(f: WeightFormat) -> u32 {
     }
 }
 
-/// matmul_k, or with `one_q4k` its form for one token and Q4_K matrices only
-/// (function constant 8; built through the specialisation API either way).
-fn kquant_gemv_pipeline(device: &Device, library: &Library, one_q4k: bool) -> Result<Retained<Pipeline>, Error> {
+/// matmul_k, or with `one` its form for one token and matrices of that format
+/// only (2: Q4_K, function constant 8; 10: Q4G, function constant 9; built
+/// through the specialisation API either way).
+fn kquant_gemv_pipeline(device: &Device, library: &Library, one: u32) -> Result<Retained<Pipeline>, Error> {
     let constants = MTLFunctionConstantValues::new();
-    if one_q4k {
-        set_constant(&constants, &true, MTLDataType::Bool, 8);
+    match one {
+        2 => set_constant(&constants, &true, MTLDataType::Bool, 8),
+        10 => set_constant(&constants, &true, MTLDataType::Bool, 9),
+        _ => {}
     }
     let function = library
         .newFunctionWithName_constantValues_error(&NSString::from_str("matmul_k"), &constants)

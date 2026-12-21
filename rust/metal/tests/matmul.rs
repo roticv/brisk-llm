@@ -118,10 +118,39 @@ fn random_blocks(format: WeightFormat, rows: usize, cols: usize, rng: &mut Rng) 
     (bytes, values)
 }
 
+/// Random Q4_K blocks whose eight sub-blocks share one scale and one minimum (as
+/// Muse Glimmer's), with d * scale a half: what the GPU repacks as Q4G.
+fn uniform_q4k(rows: usize, cols: usize, rng: &mut Rng) -> (Vec<u8>, Vec<f32>) {
+    let (mut bytes, _) = random_blocks(WeightFormat::Q4_K, rows, cols, rng);
+    for blk in bytes.chunks_exact_mut(144) {
+        let d = (20 + rng.next() % 80) as f32 / 1024.0; // 7 bits, by a 4-bit scale: exact
+        let (sc, mn) = (1 + (rng.next() % 15) as u8, (rng.next() % 64) as u8);
+        blk[..2].copy_from_slice(&float_to_half(d).to_le_bytes());
+        for j in 0..4 {
+            blk[4 + j] = sc | ((sc >> 4) << 6);
+            blk[8 + j] = mn | ((mn >> 4) << 6);
+            blk[12 + j] = (sc & 0xF) | ((mn & 0xF) << 4);
+        }
+    }
+    let mut values = vec![0.0f32; rows * cols];
+    // SAFETY: as random_blocks'.
+    unsafe { quant::dequantize_q4_k(bytes.as_ptr().cast::<BlockQ4_K>(), values.as_mut_ptr(), rows * cols) };
+    (bytes, values)
+}
+
 fn check(format: WeightFormat, rows: usize, cols: usize, n: usize, tiled: bool, paired: bool) -> bool {
+    check_as(format, rows, cols, n, tiled, paired, false)
+}
+
+/// `check`, with `q4g` on uniform Q4_K blocks repacked as Q4G and the Q4G kernels.
+fn check_as(format: WeightFormat, rows: usize, cols: usize, n: usize, tiled: bool, paired: bool, q4g: bool) -> bool {
     let mut rng = Rng((rows * 31 + cols * 7 + n + format as usize * 101) as u64);
     let x: Vec<f32> = (0..n * cols).map(|_| rng.normal()).collect();
-    let (bytes, w) = random_blocks(format, rows, cols, &mut rng);
+    let (bytes, w) = if q4g {
+        uniform_q4k(rows, cols, &mut rng)
+    } else {
+        random_blocks(format, rows, cols, &mut rng)
+    };
 
     // Reference: the dequantised weights against the exact float activations.
     let mut expected = vec![0.0f32; rows * n];
@@ -143,7 +172,13 @@ fn check(format: WeightFormat, rows: usize, cols: usize, n: usize, tiled: bool, 
         }
     }
     scale /= (rows * cols) as f64;
-    let got = brisk_metal::matmul(format, &bytes, rows, cols, &x, n, tiled, paired).expect("the GPU multiply");
+    let got = if q4g {
+        let packed = brisk_metal::q4g_repack(&bytes, rows, cols).expect("uniform blocks repack");
+        brisk_metal::matmul_q4g(&packed, rows, cols, &x, n, tiled, paired)
+    } else {
+        brisk_metal::matmul(format, &bytes, rows, cols, &x, n, tiled, paired)
+    }
+    .expect("the GPU multiply");
 
     let worst = expected
         .iter()
@@ -163,7 +198,7 @@ fn check(format: WeightFormat, rows: usize, cols: usize, n: usize, tiled: bool, 
     };
     println!(
         "{} {kind} rows {rows} cols {cols} n {n}: max abs error {worst:.3e} (tolerance {tolerance:.3e}) {}",
-        name(format),
+        if q4g { "q4g" } else { name(format) },
         if ok { "ok" } else { "FAILED" }
     );
     ok
@@ -295,6 +330,55 @@ fn q4_k_glimmer_shapes() {
     for &(rows, cols) in &[(256, 6656), (128, 19968)] {
         for &n in &[1, 9] {
             ok &= check(WeightFormat::Q4_K, rows, cols, n, n > 8, false);
+        }
+    }
+    assert!(ok);
+}
+
+/// Q4G (uniform Q4_K repacked; `q4g_repack`): the one-token gemv, token blocks on
+/// matmul_k, the paired epilogue, short rows, the tile, and the 8-token tile.
+#[test]
+fn q4g() {
+    if !device() {
+        return;
+    }
+    let f = WeightFormat::Q4_K;
+    let mut ok = true;
+    for (rows, cols) in [(66usize, 1280usize), (256, 6656), (130, 19968)] {
+        ok &= check_as(f, rows, cols, 1, false, false, true);
+    }
+    ok &= check_as(f, 130, 1280, 1, false, true, true);
+    ok &= check_as(f, 130, 1280, 3, false, false, true);
+    ok &= check_as(f, 130, 1280, 6, false, true, true);
+    for short_cols in [256, 512] {
+        ok &= check_as(f, 130, short_cols, 1, false, false, true);
+        ok &= check_as(f, 66, short_cols, 5, false, false, true);
+    }
+    ok &= check_as(f, 128, 1280, 70, true, false, true);
+    ok &= check_as(f, 256, 6656, 9, true, false, true);
+    // the 8-token tile
+    for &(rows, cols) in &[(128usize, 512usize), (64, 6656)] {
+        for n in [1usize, 3, 8] {
+            let mut rng = Rng((rows * 13 + cols + n) as u64);
+            let x: Vec<f32> = (0..n * cols).map(|_| rng.normal()).collect();
+            let (bytes, w) = uniform_q4k(rows, cols, &mut rng);
+            let packed = brisk_metal::q4g_repack(&bytes, rows, cols).expect("uniform blocks repack");
+            let (got, _) = brisk_metal::mm8("matmul_mm8_q4g", f, &packed, rows, cols, &x, n, 32, 128, 1)
+                .expect("the 8-token tile");
+            let mut worst = 0.0f64;
+            for t in 0..n {
+                for r in 0..rows {
+                    let e: f64 = (0..cols).map(|c| w[r * cols + c] as f64 * x[t * cols + c] as f64).sum();
+                    worst = worst.max((e - got[t * rows + r] as f64).abs());
+                }
+            }
+            let scale = w.iter().map(|v| v.abs() as f64).sum::<f64>() / w.len() as f64;
+            let good = worst <= 4e-3 * (cols as f64).sqrt() * scale.max(0.3);
+            println!(
+                "matmul_mm8_q4g rows {rows} cols {cols} n {n}: max abs error {worst:.3e} {}",
+                if good { "ok" } else { "FAILED" }
+            );
+            ok &= good;
         }
     }
     assert!(ok);

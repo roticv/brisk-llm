@@ -138,9 +138,14 @@ impl StandaloneMatmul {
         if id == 0 {
             return Err(fail("the standalone matmul takes Q4_0, Q4_1, Q5_0, Q8_0, Q4_K or Q6_K"));
         }
-        self.gemv = crate::kquant_gemv_pipeline(&self.device, &self.library, false)?;
-        if f == WeightFormat::Q4_K {
-            self.gemv_q4k1 = Some(crate::kquant_gemv_pipeline(&self.device, &self.library, true)?);
+        self.select_id(id)
+    }
+
+    /// Pipelines for a kernel format id (`kquant_format_id`'s, or 10: Q4G).
+    fn select_id(&mut self, id: u32) -> Result<()> {
+        self.gemv = crate::kquant_gemv_pipeline(&self.device, &self.library, 0)?;
+        if id == 2 || id == 10 {
+            self.gemv_q4k1 = Some(crate::kquant_gemv_pipeline(&self.device, &self.library, id)?);
         }
         self.format = id;
         self.mm = tile_pipeline(&self.device, &self.library, id, false)?;
@@ -293,9 +298,39 @@ pub fn matmul(
     tiled: bool,
     paired: bool,
 ) -> Result<Vec<f32>> {
+    matmul_id(None, format, weights, rows, cols, x, n, tiled, paired)
+}
+
+/// `matmul` of a Q4_K matrix repacked as Q4G (`q4g_repack`'s bytes), on the Q4G kernels.
+pub fn matmul_q4g(
+    weights: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    n: usize,
+    tiled: bool,
+    paired: bool,
+) -> Result<Vec<f32>> {
+    matmul_id(Some(10), WeightFormat::Q4_K, weights, rows, cols, x, n, tiled, paired)
+}
+
+fn matmul_id(
+    id: Option<u32>,
+    format: WeightFormat,
+    weights: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    n: usize,
+    tiled: bool,
+    paired: bool,
+) -> Result<Vec<f32>> {
     autoreleasepool(|_| {
         let mut m = StandaloneMatmul::new()?;
-        m.select(format)?;
+        match id {
+            Some(id) => m.select_id(id)?,
+            None => m.select(format)?,
+        }
         m.paired = paired;
         let w = buffer_of(&m.device, weights)?;
         let input = buffer_of(&m.device, x)?;
@@ -448,10 +483,33 @@ pub fn grouped_seconds(
 /// The gemv's GPU seconds per multiply with its weights cold: `iterations` multiplies, each by
 /// another copy of the matrix (copies over 1 GB), as a token's many distinct matrices are read.
 pub fn gemv_cold_seconds(format: WeightFormat, rows: usize, cols: usize, n: usize, iterations: usize) -> Result<f64> {
+    gemv_cold(None, format, rows, cols, n, iterations)
+}
+
+/// `gemv_cold_seconds` of a Q4G matrix (the bytes arbitrary).
+pub fn gemv_q4g_cold_seconds(rows: usize, cols: usize, n: usize, iterations: usize) -> Result<f64> {
+    gemv_cold(Some(10), WeightFormat::Q4_K, rows, cols, n, iterations)
+}
+
+fn gemv_cold(
+    id: Option<u32>,
+    format: WeightFormat,
+    rows: usize,
+    cols: usize,
+    n: usize,
+    iterations: usize,
+) -> Result<f64> {
     autoreleasepool(|_| {
         let mut m = StandaloneMatmul::new()?;
-        m.select(format)?;
-        let bytes = matrix_bytes(format, rows, cols);
+        match id {
+            Some(id) => m.select_id(id)?,
+            None => m.select(format)?,
+        }
+        let bytes = if id == Some(10) {
+            crate::q4g::row_bytes(cols) * rows
+        } else {
+            matrix_bytes(format, rows, cols)
+        };
         // Distinct copies over 1 GB, so every multiply reads its weights from memory, not the cache.
         let copies = 2.max((1usize << 30) / bytes);
         let mut ws = Vec::with_capacity(copies);

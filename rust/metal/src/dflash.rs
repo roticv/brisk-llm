@@ -46,9 +46,10 @@ pub(super) struct DflashGpu {
 
 impl DflashGpu {
     /// The formats of its own matrices (for the small batches' grouped tiles).
-    pub(super) fn formats(&self) -> Vec<WeightFormat> {
-        let mut f = vec![self.fc.format, self.selector.format];
-        f.extend(self.attn_proj.iter().chain(&self.ffn_proj).map(|b| b.format));
+    /// The kernels' format ids of its matrices (`Buf::fid`).
+    pub(super) fn format_ids(&self) -> Vec<u32> {
+        let mut f = vec![self.fc.fid(), self.selector.fid()];
+        f.extend(self.attn_proj.iter().chain(&self.ffn_proj).map(|b| b.fid()));
         f
     }
 }
