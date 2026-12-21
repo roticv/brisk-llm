@@ -817,6 +817,9 @@ pub struct Session {
     score_stride: usize,
     /// Every matrix has rows and columns in multiples of 64, as the tiled kernel needs.
     tiles_fit: bool,
+    /// A dense model's batches of 2 to 8 tokens (a drafted round's verification) take the
+    /// tiles, the 8-token one where the format has it (`allocate_scratch` decides).
+    small_tiles: bool,
 
     /// The mapped files, wrapped without copying in windows of at most the
     /// device's largest buffer (a shard can be larger), each tensor in one.
@@ -963,6 +966,7 @@ impl Session {
             ring_top: 0,
             score_stride: SCORE_CHUNK,
             tiles_fit: false,
+            small_tiles: false,
             windows: Vec::new(),
             cpu_table,
             token_history: Vec::new(),
@@ -1911,6 +1915,18 @@ impl Session {
             l += 1;
         }
         self.tiles_fit = tiles_fit;
+        // Glimmer and its drafter always; other dense models unless they hold Q4_0 or ternary
+        // matrices, which have no 8-token tile and whose multi-token gemv beats the grouped one
+        // (lookup drafting on the M4: Q4_K_M files 1.2-2.5x faster with the tiles, Q4_0 files
+        // 6-22% slower).
+        self.small_tiles = matches!(c.architecture, Architecture::Glimmer | Architecture::DFlash)
+            || (c.expert_count == 0
+                && !self.layers.is_empty()
+                && self.layers.iter().all(|g| {
+                    [&g.q, &g.k, &g.v, &g.o, &g.gate, &g.up, &g.down, &g.attn_gate]
+                        .iter()
+                        .all(|w| w.buffer.is_none() || !matches!(w.format, WeightFormat::Q4_0 | WeightFormat::TQ2_0))
+                }));
         if c.head_dim > 512 || c.head_dim % 8 != 0 {
             return Err(fail("attention kernel supports head_dim <= 512, a multiple of 8"));
         }
@@ -2031,10 +2047,7 @@ impl Session {
 
     /// Small batches of a dense model on the grouped tile (`Scratch::dense_tiles`).
     fn dense_small_tiles(&self) -> bool {
-        matches!(
-            self.model.config.architecture,
-            Architecture::Glimmer | Architecture::DFlash
-        )
+        self.small_tiles
     }
 
     fn tiled(&self, n: usize) -> bool {
