@@ -1309,13 +1309,18 @@ kernel void matmul_mm8(device const uchar* w [[buffer(0)]], device const half* x
 }
 
 // matmul_mm8 for Q4_K rows, after MLX's qmv_mma: no threadgroup staging. Each lane builds
-// its own elements of 8 x 8 products from words it reads itself: in a step of 128 columns,
-// fragment column c stands for column 16 c + f at sub-step f, so a lane's 32 weights are one
-// 32-column sub-block of its row (the low or high nibbles of its group's 32 bytes, with that
-// sub-block's scale and minimum), and its activations column 16 fm + f of tokens fn, fn + 1.
-// MM8_WK simdgroups take every MM8_WK-th step and add their sums at the end; MM8_BN rows a
-// threadgroup. Every inner loop must unroll: indexed, the register arrays spill (half the
-// speed). Glimmer's gate/up on the M4: 0.85 ms against 0.96 for the staged tile it replaced.
+// its own elements of 8 x 8 products from words it reads itself, its 32 weights of a
+// 128-column step one 16-byte load: bytes 8 fn .. 8 fn + 15 of the step's 64 code bytes,
+// whose low nibbles are 16 consecutive columns from base(fn) = 64 (fn / 4) + 16 ((fn / 2) % 2)
+// (of one sub-block) and high nibbles the 16 columns 32 on (of the next). Sub-step
+// f = 4w + 2h + j takes nibble h of bytes 4w + j (fragment column fn) and 4w + j + 2 (column
+// fn + 1): one shift and mask give both, and one sub-block's scale and minimum. So fragment
+// column c at sub-step f stands for column base(c) + 32h + 4w + j + 2 (c % 2), and a lane's
+// activations are pairs of columns from base(fm) + 2 (fm % 2) and 32 on. MM8_WK simdgroups
+// take every MM8_WK-th step and add their sums at the end; MM8_BN rows a threadgroup. Every
+// inner loop must unroll: indexed, the register arrays spill (half the speed). Glimmer's
+// gate/up on the M4: 0.82 ms against 0.96 for the staged tile it replaced (0.85 with a
+// lane's 32 weights one sub-block, two 16-byte loads of which it used half the nibbles).
 constant constexpr int MM8_WK = 4;
 constant constexpr int MM8_BN = 32;
 
@@ -1365,48 +1370,44 @@ kernel void matmul_mm8_q4k(device const uchar* w [[buffer(0)]], device const hal
     constexpr int TN = MM8_BN / 8;
     const uint K = p.cols;
     const uint row_bytes = K / 256 * 144;
-    // the lane's place in an 8 x 8 fragment: row fm, columns fn and fn + 1
     const ushort qid = lane / 4;
     const ushort fm = (qid & 4) + ((lane / 2) % 4);
     const ushort fn = (qid & 2) * 2 + (lane % 2) * 2;
     const uint y_col = tg * MM8_BN;
     device const uchar* wl = w + (ulong)(y_col + fm) * row_bytes;
-    // (8 token rows always: the session's buffers hold MAX_BATCH, and a row past n reaches
-    // only its own outputs, never written)
-    device const half* x0 = x + (ulong)fn * K + 16 * fm;
+    device const half* x0 = x + (ulong)fn * K + 64 * (fm / 4) + 16 * ((fm / 2) % 2) + 2 * (fm % 2);
     device const half* x1 = x0 + K;
     simdgroup_float8x8 acc[TN];
     _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) { acc[t] = simdgroup_float8x8(0.0f); }
     for (uint k = sg * 128; k < K; k += MM8_WK * 128) {
         half xs0[16], xs1[16];
-        _Pragma("clang loop unroll(full)") for (int h = 0; h < 4; ++h) {
-            const half4 a = *(device const half4*)(x0 + k + 4 * h);
-            const half4 b = *(device const half4*)(x1 + k + 4 * h);
-            _Pragma("clang loop unroll(full)") for (int e = 0; e < 4; ++e) {
-                xs0[4 * h + e] = a[e];
-                xs1[4 * h + e] = b[e];
-            }
+        _Pragma("clang loop unroll(full)") for (int w4 = 0; w4 < 4; ++w4) {
+            const half2 a = *(device const half2*)(x0 + k + 4 * w4), ah = *(device const half2*)(x0 + k + 32 + 4 * w4);
+            const half2 b = *(device const half2*)(x1 + k + 4 * w4), bh = *(device const half2*)(x1 + k + 32 + 4 * w4);
+            xs0[4 * w4] = a[0];
+            xs0[4 * w4 + 1] = a[1];
+            xs0[4 * w4 + 2] = ah[0];
+            xs0[4 * w4 + 3] = ah[1];
+            xs1[4 * w4] = b[0];
+            xs1[4 * w4 + 1] = b[1];
+            xs1[4 * w4 + 2] = bh[0];
+            xs1[4 * w4 + 3] = bh[1];
         }
-        const uint j = (k % 256) / 32 + fn / 2;  // the lane's sub-block
-        const uint shift = (j % 2) * 4;
-        uint4 lo[TN], hi[TN];
-        float ds[TN], dm[TN];
+        // the lane's 16 bytes: group j0 / 2 of the super-block, whose low nibbles are
+        // sub-block j0 and high nibbles j0 + 1
+        const uint j0 = 2 * ((k % 256) / 64 + fn / 4);
+        uint4 ws[TN];
+        float ds[TN][2], dm[TN][2];
         _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
             device const uchar* blk = wl + (ulong)8 * t * row_bytes + (k / 256) * 144;
-            device const uint4* qs = (device const uint4*)(blk + 16 + 32 * (j / 2));
-            lo[t] = qs[0];
-            hi[t] = qs[1];
-            const half2 dd = *(device const half2*)blk;
-            uint sc, mn;
-            if (j < 4) {
-                sc = blk[4 + j] & 63;
-                mn = blk[4 + j + 4] & 63;
-            } else {
-                sc = (blk[4 + j + 4] & 0xF) | ((blk[4 + j - 4] >> 6) << 4);
-                mn = (blk[4 + j + 4] >> 4) | ((blk[4 + j] >> 6) << 4);
+            ws[t] = *(device const uint4*)(blk + 16 + 64 * ((k % 256) / 128) + 8 * fn);
+            const float2 dd = float2(*(device const half2*)blk);
+            _Pragma("clang loop unroll(full)") for (int h = 0; h < 2; ++h) {
+                uint sc, mn;
+                q4k_scale_min(blk + 4, j0 + h, sc, mn);
+                ds[t][h] = dd.x * float(sc);
+                dm[t][h] = -dd.y * float(mn);
             }
-            ds[t] = float(dd.x) * float(sc);
-            dm[t] = -float(dd.y) * float(mn);
         }
         _Pragma("clang loop unroll(full)") for (int g = 0; g < 4; ++g) {
             simdgroup_half8x8 b[4];
@@ -1415,14 +1416,15 @@ kernel void matmul_mm8_q4k(device const uchar* w [[buffer(0)]], device const hal
                 b[i].thread_elements()[1] = xs1[4 * g + i];
             }
             _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
-                // bytes 4g + i (column 4g + i of the lane's 32) and 16 + 4g + i, as halves 1024 + q
-                const uint l = lo[t][g] >> shift, h = hi[t][g] >> shift;
+                // word g of the lane's 16 bytes; sub-step i: nibble i / 2 of bytes i % 2 and
+                // i % 2 + 2, as halves 1024 + q
+                const uint q = ws[t][g];
                 _Pragma("clang loop unroll(full)") for (int i = 0; i < 4; ++i) {
-                    const uint pq = ((l >> (8 * i)) & 0xF) | (((h >> (8 * i)) & 0xF) << 16);
+                    const uint pq = (q >> (4 * (i / 2) + 8 * (i % 2))) & 0x000F000F;
                     const half2 v = as_type<half2>(pq | 0x64006400) - half2(1024.0h);
                     simdgroup_half8x8 a;
-                    a.thread_elements()[0] = half(fma(float(v.x), ds[t], dm[t]));
-                    a.thread_elements()[1] = half(fma(float(v.y), ds[t], dm[t]));
+                    a.thread_elements()[0] = half(fma(float(v.x), ds[t][i / 2], dm[t][i / 2]));
+                    a.thread_elements()[1] = half(fma(float(v.y), ds[t][i / 2], dm[t][i / 2]));
                     simdgroup_multiply_accumulate(acc[t], a, b[i], acc[t]);
                 }
             }
@@ -1432,14 +1434,8 @@ kernel void matmul_mm8_q4k(device const uchar* w [[buffer(0)]], device const hal
     mm8_finish<TN>(acc, partial, sg, lane, fm, fn, y_col, p, aux, out, out_half);
 }
 
-// matmul_mm8_q4k's design for Q4G rows, a lane's 32 weights per step one 16-byte load (MLX's
-// qmv_mma reads its rows so): bytes 8 fn .. 8 fn + 15 of the step's 64, whose low nibbles are
-// 16 consecutive columns of the step from base(fn) = 64 (fn / 4) + 16 ((fn / 2) % 2) and
-// high nibbles the 16 columns 32 on. Sub-step f = 4w + 2h + j takes nibble h (low, high) of
-// bytes 4w + j (fragment column fn) and 4w + j + 2 (column fn + 1) of the 16: one shift and
-// mask give both. So fragment column c at sub-step f stands for column base(c) + 32h + 4w + j
-// + 2 (c % 2), and a lane's activations are pairs of columns from base(fm) + 2 (fm % 2) and
-// 32 on.
+// matmul_mm8_q4k for Q4G rows: the same lanes, loads and nibble pairs, a step's scale and
+// bias from the row's tail.
 kernel void matmul_mm8_q4g(device const uchar* w [[buffer(0)]], device const half* x [[buffer(1)]],
                            device float* out [[buffer(2)]], constant Mm8Params& p [[buffer(3)]],
                            device const float* aux [[buffer(4)]], device half* out_half [[buffer(5)]],
