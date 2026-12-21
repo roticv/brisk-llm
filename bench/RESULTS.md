@@ -757,7 +757,7 @@ Qwen4's greedy generation after README with `--kv q8` identical; Glimmer's promp
 
 ### Drafted rounds of dense models on the 8-token tile (M4, 2026-12-20)
 
-A drafted round's verification (2 to 8 tokens) of a dense model ran on the multi-token gemv, which reads every weight once per token; only Glimmer and its drafter took the 8-token tile. Now every dense model takes the tiles for such batches unless it holds Q4_0 or ternary matrices: those have no 8-token tile, and their gemv beat the grouped tile (Q4_0 files 6-22% slower with it).
+A drafted round's verification (2 to 8 tokens) of a dense model ran on the multi-token gemv, which reads every weight once per token; only Glimmer and its drafter took the 8-token tile. Now every dense model takes the tiles for such batches unless it holds ternary matrices: those have no 8-token tile, and their gemv beats the grouped tile. Q4_0 matrices have their own 8-token tile in the same design as Q4_K's (`matmul_mm8_q4_0`: a lane's 32 weights per step are one whole block).
 
 `generate --gpu --chat --draft lookup`, 200 tokens of a prompt asking to repeat 45 lines of Rust with a function renamed, the previous build and this one in turn. Tokens/s; the text identical on every file. The Gemma 4 and Qwen3.5 Q4_K_M files were requantised from their Q4_0 files with `llama-quantize --allow-requantize`, to exercise those architectures' tiled paths.
 
@@ -776,7 +776,16 @@ A drafted round's verification (2 to 8 tokens) of a dense model ran on the multi
 | Gemma-3-1B Q4_K_M | 72.2 | 101.0 |
 | Gemma-4-E2B Q4_K_M (requantised) | 64.8 | 147.8 |
 | Qwen3.5-0.8B Q4_K_M (requantised) | 172.0 | 299.8 |
-| Q4_0 files (Gemma 3 1B pure, Gemma 4 E2B, LFM2, Qwen3 1.7B and pure, Qwen3.5 0.8B) | 54.2-198.7 | unchanged within noise |
+| Gemma-4-12B Q4_0 | 18.2 | 38.3 |
+| Gemma-4-E4B Q4_0 | 50.1 | 99.2 |
+| Gemma-4-E2B Q4_0 | 92.2 | 167.3 |
+| Qwen3-1.7B Q4_0 | 53.0 | 60.5 |
+| Qwen3-1.7B pure Q4_0 | 63.8 | 67.9 |
+| LFM2-1.2B Q4_0 | 198.5 | 363.5 |
+| Gemma-3-1B pure Q4_0 | 126.8 | 212.0 |
+| Qwen3.5-0.8B Q4_0 | 195.2 | 260.7 |
+| Qwen3-0.6B Q4_0 | 109.1 | 113.4 |
+| Qwen3-0.6B pure Q4_0 | 113.7 | 121.5 |
 
 - The gains are largest where many guesses are taken (Qwen3's and SmolLM3's reasoning took few here). Before, drafting could cost more than it saved: Llama-3.2-3B drafted at 38.8 against its plain GPU generation of about 46 (the Phase 7 table).
 - One-token decoding and long prompts are unchanged; a prompt's last few tokens, when they form a batch of 2 to 8, now take the tiles too.
