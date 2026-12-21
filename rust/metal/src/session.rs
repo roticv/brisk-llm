@@ -2325,7 +2325,7 @@ impl Session {
                     mm8_format,
                     n <= SMALL_BATCH && t.rows % 64 == 0 && self.dense_small_tiles(),
                 ) {
-                    // (Q4_K rows: whole super-blocks a load, the next fetched ahead)
+                    // (Q4_K rows: each lane its own fragments, no staging)
                     p.pipeline(if format == 2 {
                         &self.k.matmul_mm8_q4k
                     } else {
@@ -2345,7 +2345,12 @@ impl Session {
                     p.bytes(&mp, 3);
                     p.set_at(aux.or(t.out.f), aux_offset, 4);
                     p.set_b(t.out.h.or(input.h), 5);
-                    p.groups(t.rows / 64, 128);
+                    if format == 2 {
+                        // 32 rows a threadgroup of 4 simdgroups (MM8_BN, MM8_WK)
+                        p.groups(t.rows / 32, 128);
+                    } else {
+                        p.groups(t.rows / 64, 128);
+                    }
                     continue;
                 }
                 // A small batch of a dense model: one grouped tile of n tokens (a 64-token

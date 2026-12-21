@@ -1265,114 +1265,117 @@ kernel void matmul_mm8(device const uchar* w [[buffer(0)]], device const half* x
     }
 }
 
-// matmul_mm8 for Q4_K rows. Each lane loads its row's half of a whole 256-column
-// super-block (d and dmin, the 12 scale bytes, 64 bytes of quants) in a few wide
-// reads, the next super-block's while this one is multiplied; the weights are
-// staged 64 columns per synchronisation, and the tokens' activations are read
-// as matrices from device memory (8 rows: the session's buffers hold
-// MAX_BATCH, and a row past n reaches only its own outputs, never written).
-// Glimmer's gate/up on the M4: 1.00 ms against matmul_mm8's 1.31-1.35.
+// matmul_mm8 for Q4_K rows, after MLX's qmv_mma: no threadgroup staging. Each lane builds
+// its own elements of 8 x 8 products from words it reads itself: in a step of 128 columns,
+// fragment column c stands for column 16 c + f at sub-step f, so a lane's 32 weights are one
+// 32-column sub-block of its row (the low or high nibbles of its group's 32 bytes, with that
+// sub-block's scale and minimum), and its activations column 16 fm + f of tokens fn, fn + 1.
+// MM8_WK simdgroups take every MM8_WK-th step and add their sums at the end; MM8_BN rows a
+// threadgroup. Every inner loop must unroll: indexed, the register arrays spill (half the
+// speed). Glimmer's gate/up on the M4: 0.85 ms against 0.96 for the staged tile it replaced.
+constant constexpr int MM8_WK = 4;
+constant constexpr int MM8_BN = 32;
+
 kernel void matmul_mm8_q4k(device const uchar* w [[buffer(0)]], device const half* x [[buffer(1)]],
                            device float* out [[buffer(2)]], constant Mm8Params& p [[buffer(3)]],
                            device const float* aux [[buffer(4)]], device half* out_half [[buffer(5)]],
                            uint tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]]) {
-    // this simdgroup's slice: two sub-blocks' weights, block (kb, rb) of sub-block h at
-    // 512 * h + 64 * (kb * 2 + rb), [row % 8][k % 8]
-    threadgroup half shared[4 * 2 * 16 * 32];
-    threadgroup half* sa = shared + sg * (2 * 16 * 32);
-    const uint row0 = tg * 64 + sg * 16;
-    const uint supers = p.cols / 256;
-    const uint r = lane / 2, high = lane % 2;
-    device const uchar* wrow = w + (ulong)min(row0 + r, p.rows - 1) * (supers * 144);
-    threadgroup half4* wdst = (threadgroup half4*)(sa + 64 * ((high * 2) * 2 + r / 8) + 8 * (r % 8));
-
-    simdgroup_float8x8 acc[2] = {simdgroup_float8x8(0.0f), simdgroup_float8x8(0.0f)};
-    // a super-block's raw words: d and dmin, the scale bytes, this lane's quants
-    uint dd, sc0, sc1, sc2;
-    uint4 q0, q1, q2, q3;
-    auto fetch = [&](uint s, thread uint& d_, thread uint& a, thread uint& b_, thread uint& c, thread uint4& e0,
-                     thread uint4& e1, thread uint4& e2, thread uint4& e3) {
-        device const uint* blk = (device const uint*)(wrow + (ulong)s * 144);
-        d_ = blk[0];
-        a = blk[1];
-        b_ = blk[2];
-        c = blk[3];
-        device const uint4* qs = (device const uint4*)(blk + 4) + high;  // 32-byte groups, this lane's half
-        e0 = qs[0];
-        e1 = qs[2];
-        e2 = qs[4];
-        e3 = qs[6];
-    };
-    fetch(0, dd, sc0, sc1, sc2, q0, q1, q2, q3);
-    for (uint s = 0; s < supers; ++s) {
-        uint nd = 0, n0 = 0, n1 = 0, n2 = 0;
-        uint4 m0 = 0, m1 = 0, m2 = 0, m3 = 0;
-        if (s + 1 < supers) {
-            fetch(s + 1, nd, n0, n1, n2, m0, m1, m2, m3);
+    constexpr int TN = MM8_BN / 8;
+    const uint K = p.cols, N = p.rows;
+    const uint row_bytes = K / 256 * 144;
+    // the lane's place in an 8 x 8 fragment: row fm, columns fn and fn + 1
+    const ushort qid = lane / 4;
+    const ushort fm = (qid & 4) + ((lane / 2) % 4);
+    const ushort fn = (qid & 2) * 2 + (lane % 2) * 2;
+    const uint y_col = tg * MM8_BN;
+    device const uchar* wl = w + (ulong)(y_col + fm) * row_bytes;
+    // (8 token rows always: the session's buffers hold MAX_BATCH, and a row past n reaches
+    // only its own outputs, never written)
+    device const half* x0 = x + (ulong)fn * K + 16 * fm;
+    device const half* x1 = x0 + K;
+    simdgroup_float8x8 acc[TN];
+    _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) { acc[t] = simdgroup_float8x8(0.0f); }
+    for (uint k = sg * 128; k < K; k += MM8_WK * 128) {
+        half xs0[16], xs1[16];
+        _Pragma("clang loop unroll(full)") for (int h = 0; h < 4; ++h) {
+            const half4 a = *(device const half4*)(x0 + k + 4 * h);
+            const half4 b = *(device const half4*)(x1 + k + 4 * h);
+            _Pragma("clang loop unroll(full)") for (int e = 0; e < 4; ++e) {
+                xs0[4 * h + e] = a[e];
+                xs1[4 * h + e] = b[e];
+            }
         }
-        const half d = as_type<half2>(dd).x, dmin = as_type<half2>(dd).y;
-        const uint scb[3] = {sc0, sc1, sc2};
-        const uint4 qv[4] = {q0, q1, q2, q3};
-        for (uint j = 0; j < 8; ++j) {
-            // q4k_scale_min on the 12 bytes in registers
-            auto byte = [&](uint i) -> uint { return (scb[i / 4] >> (8 * (i % 4))) & 0xFF; };
-            uint scale, mn;
+        const uint j = (k % 256) / 32 + fn / 2;  // the lane's sub-block
+        const uint shift = (j % 2) * 4;
+        uint4 lo[TN], hi[TN];
+        float ds[TN], dm[TN];
+        _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
+            device const uchar* blk = wl + (ulong)8 * t * row_bytes + (k / 256) * 144;
+            device const uint4* qs = (device const uint4*)(blk + 16 + 32 * (j / 2));
+            lo[t] = qs[0];
+            hi[t] = qs[1];
+            const half2 dd = *(device const half2*)blk;
+            uint sc, mn;
             if (j < 4) {
-                scale = byte(j) & 63;
-                mn = byte(j + 4) & 63;
+                sc = blk[4 + j] & 63;
+                mn = blk[4 + j + 4] & 63;
             } else {
-                scale = (byte(j + 4) & 0xF) | ((byte(j - 4) >> 6) << 4);
-                mn = (byte(j + 4) >> 4) | ((byte(j) >> 6) << 4);
+                sc = (blk[4 + j + 4] & 0xF) | ((blk[4 + j - 4] >> 6) << 4);
+                mn = (blk[4 + j + 4] >> 4) | ((blk[4 + j] >> 6) << 4);
             }
-            const half ds = half(float(d) * float(scale)), dm = half(float(dmin) * float(mn));
-            const uint4 qq = qv[j / 2];
-            const uint shift = (j % 2) * 4;
-            if (j % 2 == 0) {
-                simdgroup_barrier(mem_flags::mem_threadgroup);  // the previous pair's loads are done
+            ds[t] = float(dd.x) * float(sc);
+            dm[t] = -float(dd.y) * float(mn);
+        }
+        _Pragma("clang loop unroll(full)") for (int g = 0; g < 4; ++g) {
+            simdgroup_half8x8 b[4];
+            _Pragma("clang loop unroll(full)") for (int i = 0; i < 4; ++i) {
+                b[i].thread_elements()[0] = xs0[4 * g + i];
+                b[i].thread_elements()[1] = xs1[4 * g + i];
             }
-            threadgroup half4* wd = wdst + (j % 2) * 128;  // this sub-block's half of the slice
-            wd[0] = half4(uint4(qq.x) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * ds - dm;
-            wd[1] = half4(uint4(qq.y) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * ds - dm;
-            wd[32] = half4(uint4(qq.z) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * ds - dm;  // the next k block
-            wd[33] = half4(uint4(qq.w) >> (uint4(0, 8, 16, 24) + shift) & 0xF) * ds - dm;
-            if (j % 2 == 1) {
-                simdgroup_barrier(mem_flags::mem_threadgroup);
-                const uint col0 = (s * 8 + j - 1) * 32;
-                for (uint kb = 0; kb < 8; ++kb) {
-                    simdgroup_half8x8 mb, ma0, ma1;
-                    threadgroup half* sab = sa + (kb / 4) * 512;
-                    simdgroup_load(mb, x + col0 + kb * 8, p.cols);  // [token][k]
-                    simdgroup_load(ma0, sab + 64 * ((kb % 4) * 2), 8, ulong2(0, 0), true);
-                    simdgroup_load(ma1, sab + 64 * ((kb % 4) * 2 + 1), 8, ulong2(0, 0), true);
-                    simdgroup_multiply_accumulate(acc[0], mb, ma0, acc[0]);
-                    simdgroup_multiply_accumulate(acc[1], mb, ma1, acc[1]);
+            _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
+                // bytes 4g + i (column 4g + i of the lane's 32) and 16 + 4g + i, as halves 1024 + q
+                const uint l = lo[t][g] >> shift, h = hi[t][g] >> shift;
+                _Pragma("clang loop unroll(full)") for (int i = 0; i < 4; ++i) {
+                    const uint pq = ((l >> (8 * i)) & 0xF) | (((h >> (8 * i)) & 0xF) << 16);
+                    const half2 v = as_type<half2>(pq | 0x64006400) - half2(1024.0h);
+                    simdgroup_half8x8 a;
+                    a.thread_elements()[0] = half(fma(float(v.x), ds[t], dm[t]));
+                    a.thread_elements()[1] = half(fma(float(v.y), ds[t], dm[t]));
+                    simdgroup_multiply_accumulate(acc[t], a, b[i], acc[t]);
                 }
             }
         }
-        dd = nd;
-        sc0 = n0;
-        sc1 = n1;
-        sc2 = n2;
-        q0 = m0;
-        q1 = m1;
-        q2 = m2;
-        q3 = m3;
     }
-    // [token][row] (8 x 16 floats) in this simdgroup's slice, then its outputs
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup float* tile = (threadgroup float*)sa;
-    simdgroup_store(acc[0], tile, 16);
-    simdgroup_store(acc[1], tile + 8, 16);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = lane; i < 8 * 16; i += 32) {
-        const uint tt = i / 16, rr = i % 16;
-        if (tt < p.n && row0 + rr < p.rows) {
-            const ulong at = (ulong)tt * p.rows + row0 + rr;
-            const float v = epilogue(p.mode, tile[i], p.mode == kStore ? 0.0f : aux[at]);
-            out[at] = v;
-            if (p.write_half) {
-                out_half[at] = half(v);
+    // the other simdgroups' sums into the first's, which writes [token][row]
+    threadgroup float partial[(MM8_WK - 1) * TN * 2 * 32];
+    if (sg > 0) {
+        _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
+            _Pragma("clang loop unroll(full)") for (int jj = 0; jj < 2; ++jj) {
+                partial[(((sg - 1) * TN + t) * 2 + jj) * 32 + lane] = acc[t].thread_elements()[jj];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg > 0) {
+        return;
+    }
+    _Pragma("clang loop unroll(full)") for (int s = 0; s < MM8_WK - 1; ++s) {
+        _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
+            _Pragma("clang loop unroll(full)") for (int jj = 0; jj < 2; ++jj) {
+                acc[t].thread_elements()[jj] += partial[((s * TN + t) * 2 + jj) * 32 + lane];
+            }
+        }
+    }
+    _Pragma("clang loop unroll(full)") for (int jj = 0; jj < 2; ++jj) {
+        if (fn + jj < p.n) {
+            _Pragma("clang loop unroll(full)") for (int t = 0; t < TN; ++t) {
+                const ulong at = (ulong)(fn + jj) * N + y_col + fm + 8 * t;
+                const float v = epilogue(p.mode, acc[t].thread_elements()[jj], p.mode == kStore ? 0.0f : aux[at]);
+                out[at] = v;
+                if (p.write_half) {
+                    out_half[at] = half(v);
+                }
             }
         }
     }

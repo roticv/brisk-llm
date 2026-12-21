@@ -300,8 +300,8 @@ fn q4_k_glimmer_shapes() {
     assert!(ok);
 }
 
-/// The 8-token tile (matmul_mm8: Q4_K, Q6_K, Q4_1, Q8_0; matmul_mm8_q4k: Q4_K)
-/// against the float reference, at 1 to 8 tokens.
+/// The 8-token tile (matmul_mm8: Q4_K, Q6_K, Q4_1, Q8_0, 64 rows a threadgroup;
+/// matmul_mm8_q4k: Q4_K, 32) against the float reference, at 1 to 8 tokens.
 #[test]
 fn eight_token_tiles() {
     if !device() {
@@ -309,13 +309,13 @@ fn eight_token_tiles() {
     }
     let mut ok = true;
     let cases = [
-        ("matmul_mm8", WeightFormat::Q4_K),
-        ("matmul_mm8", WeightFormat::Q6_K),
-        ("matmul_mm8", WeightFormat::Q4_1),
-        ("matmul_mm8", WeightFormat::Q8_0),
-        ("matmul_mm8_q4k", WeightFormat::Q4_K),
+        ("matmul_mm8", WeightFormat::Q4_K, 64),
+        ("matmul_mm8", WeightFormat::Q6_K, 64),
+        ("matmul_mm8", WeightFormat::Q4_1, 64),
+        ("matmul_mm8", WeightFormat::Q8_0, 64),
+        ("matmul_mm8_q4k", WeightFormat::Q4_K, 32),
     ];
-    for (kernel, format) in cases {
+    for (kernel, format, group_rows) in cases {
         for &(rows, cols) in &[(128usize, 512usize), (64, 6656)] {
             for n in [1usize, 3, 8] {
                 let mut rng = Rng((rows * 31 + cols * 7 + n + format as usize * 101) as u64);
@@ -331,8 +331,8 @@ fn eight_token_tiles() {
                     scale += (0..cols).map(|c| w[r * cols + c].abs() as f64).sum::<f64>();
                 }
                 scale /= (rows * cols) as f64;
-                let (got, _) =
-                    brisk_metal::mm8(kernel, format, &bytes, rows, cols, &x, n, 64, 128, 1).expect("the 8-token tile");
+                let (got, _) = brisk_metal::mm8(kernel, format, &bytes, rows, cols, &x, n, group_rows, 128, 1)
+                    .expect("the 8-token tile");
                 let worst = expected
                     .iter()
                     .zip(&got)
