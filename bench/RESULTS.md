@@ -859,6 +859,23 @@ At 14,721 tokens of context Glimmer's round attention now takes 22.9 ms a round 
 
 With the small kernel Glimmer had generated 8.6 tokens/s at 14,721 tokens of context (11.2 batched in that run): 1.7x in all.
 
+#### Prompts on `attention_round` too
+
+A prompt's attention took the batched kernel, whose threadgroup holds 16 query rows: for Glimmer (16 heads a key/value head) one token, so a key or value row was read once a prompt token. `attention_round` now takes prompts as well, in blocks of 128 query rows (8 tokens for Glimmer, 32 for 4 heads a key/value head), one split writing the result directly; the same heads (64 or 128) and exceptions.
+
+- Glimmer, 14,721-token prompt, `BRISK_GPU_PROFILE`: attention 50.1 s of GPU time with the batched kernel, 24.8 s with `attention_round` (12.9% of the prefill to 6.4%). The matrix products are 93% of it, at about 70% of the GPU's peak; the Air's clock falls over a six-minute prefill, so its wall-clock rate moved between 28 and 48 tokens/s from run to run, for either kernel.
+- Glimmer, 4,046-token prompt: 52.4 and 51.7 tokens/s batched, 54.0 and 53.4 with `attention_round`.
+- Other models, tokens/s of the prompt, batched then `attention_round`, 2 runs each, text identical:
+
+| | ~500 tokens | 4,046 tokens |
+|---|---|---|
+| Llama-3.2-1B Q4_K_M | 1110-1137 / 1169-1205 | 845-875 / 1108-1148 |
+| SmolLM2-1.7B Q4_K_M | 664-676 / 704-712 | 490-492 / 673 |
+| Qwen3-1.7B Q4_K_M | 790-794 / 806-819 | 603-617 / 736-739 |
+| Llama-3.2-3B Q4_K_M | 435-437 / 444-445 | 342-344 / 400-402 |
+| LFM2-1.2B Q4_K_M | 1124-1129 / 1121-1129 | 1045-1046 / 1188 |
+| Mistral-7B Q4_K_M | 170-171 / 173 | 120-146 / 132-150 |
+
 ## Coding agent
 
 ### Qwen4 against Inkling on the easy tasks (2026-12-11)

@@ -55,3 +55,32 @@ glimmer 300-token answer: batched 17.3, 17.3; round 17.5, 17.5; text same
 lookup, repeat prompt (one run each): LFM2 354.8 / 366.6, SmolLM2 204.2 / 214.9, Qwen3-1.7B 60.3 / 60.7, Qwen2.5-1.5B 213.3 / 239.5, Llama-3.2-3B 99.8 / 104.8, Llama-3.2-1B 224.2 / 236.9; Mistral 7B 4,046-token prompt 17.6 / 19.3; all text same
 profile, 14,721 tokens, per drafted round: attention_round 22.9 ms, gate/up 100.0, other projections 79.2, o 13.3, output 9.5, combine 2.5
 ```
+
+## Prompts: attention_round against the batched kernel (2026-12-21)
+
+One build; batched runs without BRISK_ROUND_PREFILL (the switch while testing, now the default). `generate <model> --gpu --chat -n 16 --no-stop --draft none -f <prompt>`, prompt tokens/s, 8 s pauses.
+
+```
+Llama-3.2-1B-Instruct-Q4_K_M repeat: batched 1110.5 round 1204.7 batched 1137.4 round 1168.9 same
+Llama-3.2-1B-Instruct-Q4_K_M depth14: batched 845.3 round 1107.7 batched 875.2 round 1148.3 same
+Llama-3.2-3B-Instruct-Q4_K_M repeat: batched 434.8 round 445.4 batched 436.5 round 444.2 same
+Llama-3.2-3B-Instruct-Q4_K_M depth14: batched 344.1 round 402.3 batched 341.6 round 400.4 same
+Mistral-7B-Instruct-v0.3-Q4_K_M repeat: batched 169.7 round 173.2 batched 170.7 round 173.0 same
+Mistral-7B-Instruct-v0.3-Q4_K_M depth14: batched 145.9 round 149.6 batched 120.2 round 132.4 same
+Qwen3-1.7B-Q4_K_M repeat: batched 789.5 round 806.4 batched 794.0 round 819.3 same
+Qwen3-1.7B-Q4_K_M depth14: batched 602.5 round 735.7 batched 617.1 round 739.4 same
+LFM2-1.2B-Q4_K_M repeat: batched 1123.6 round 1129.4 batched 1128.5 round 1121.4 same
+LFM2-1.2B-Q4_K_M depth14: batched 1045.9 round 1187.9 batched 1044.9 round 1188.2 same
+SmolLM2-1.7B-Instruct-Q4_K_M repeat: batched 663.8 round 704.3 batched 675.9 round 711.5 same
+SmolLM2-1.7B-Instruct-Q4_K_M depth14: batched 491.7 round 673.2 batched 490.0 round 673.2 same
+depth14 batched prompt 4046 tokens, 52.4
+depth14 round prompt 4046 tokens, 54.0
+depth14 batched prompt 4046 tokens, 51.7
+depth14 round prompt 4046 tokens, 53.4
+depth14 same
+depth56 round prompt 14721 tokens, 48.0
+depth56 batched prompt 14721 tokens, 28.0
+depth56 same
+14721 repeat (batched first, 240 s pauses): batched 28.7, round 31.0
+profiled 14721 prefill (GPU s): batched attention_out 50.07, matmul 134.3, gateup 182.2, o 18.88; round attention_round 24.81, matmul 146.6, gateup 195.1, o 21.08
+```
