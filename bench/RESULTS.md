@@ -24,7 +24,7 @@ Latest figures against llama.cpp Metal; the date and section hold the conditions
 | Model | Measured | Prompt, brisk / llama.cpp | Generation, brisk / llama.cpp | With a drafter, brisk / llama.cpp |
 |---|---|---:|---:|---:|
 | Qwen4-35B-A3B Q4_K_M | 2026-12-16, 12-18 | ~320 / 343 (497 / 512 tokens) | 25.1 / 24.5; at depth 24,576: 22.6 / 22.8 | prediction head, code answer: 31.0 / 31.1 |
-| Muse Glimmer 1.5 30B INT4-Q4_K | 2026-12-19 to 12-21 | 49-53 / 49-50 (512 tokens) | 6.7 / 6.45 (Q4G) | DFlash-2: 16.9 / 12.8 (Q4G, batched attention; Meta's engine: 15.4) |
+| Muse Glimmer 1.5 30B INT4-Q4_K | 2026-12-19 to 12-21 | 49-53 / 49-50 (512 tokens) | 6.7 / 6.45 (Q4G) | DFlash-2: 17.5 / 12.8 (Q4G, `attention_round`; Meta's engine: 15.4) |
 | Inkling 2 Mini NVFP4 | 2026-12-09, 12-16 | 184.9 / 146.5 (532 / 512 tokens) | 20.4 / 16.4; at depth ~4,000: 17.2 / 9.0 | |
 | Gemma 4 26B-A4B Q4_0 | 2026-12-17 | 356 / 394-402 | 33.0-33.8 / 35.6-35.8 | |
 
@@ -830,7 +830,34 @@ Alternating with `BRISK_ATTN_SMALL`, 2 runs each, the text byte-identical in eve
 | Muse Glimmer, 4,046 tokens of context, 200 tokens | 9.9-10.8 | 13.5-14.0 |
 | Muse Glimmer, 14,721 tokens of context (one run each) | 8.6 | 11.2 |
 
-Earlier runs of the same comparison: Mistral 7B 14.2 to 18.4 (4,046 tokens of context), Llama 3.2 3B 82.7-84.5 to 95.9-96.5 and Qwen2.5 1.5B 186-191 to 196-207 (the repeat prompt). Even batched, a round at 14,721 tokens costs about 425 ms against 240 at a short context: a small-batch kernel that reads each row once and scores with simdgroup matrices is the next step.
+Earlier runs of the same comparison: Mistral 7B 14.2 to 18.4 (4,046 tokens of context), Llama 3.2 3B 82.7-84.5 to 95.9-96.5 and Qwen2.5 1.5B 186-191 to 196-207 (the repeat prompt).
+
+#### A kernel for the round (`attention_round`)
+
+The batched kernel takes one token's queries a threadgroup (16 rows: Glimmer's 16 heads a key/value head), so it still reads each key and value row once a token, and it splits the context only every 4,096 positions (about 64 threadgroups at 14,721 tokens) with the scores in device memory. `attention_round` takes all of a round's queries of a key/value head (tokens times heads, up to 128 rows, a simdgroup per 8) in one threadgroup per (key/value head, split), so a row is read once a round:
+
+- per 32 positions the keys and values are staged in threadgroup memory;
+- the scores and the weighted values are 8 x 8 products on the matrix unit, the softmax online in registers (a row's elements of a fragment are on the 4 lanes that differ in bits 0 and 3, two shuffles combine them);
+- splits of at least 128 positions, enough for about 64 threadgroups, merged by `attention_combine`.
+
+It serves heads of 64 and 128 (other heads of at most 128, as Phi-4-mini's 96, keep the batched kernel); `BRISK_ATTN_NO_ROUND` keeps the batched kernel. `metal/tests/attention.rs` checks it against a float reference: causal, a sliding window over a ring, a DFlash block, several splits.
+
+At 14,721 tokens of context Glimmer's round attention now takes 22.9 ms a round (`BRISK_GPU_PROFILE`), against 268 ms with the small kernel, and the whole round about 228 ms, close to the 240 ms of a short context. Against the batched kernel, the text byte-identical in every pair:
+
+| | batched | `attention_round` |
+|---|---:|---:|
+| Muse Glimmer + DFlash-2, the 300-token code answer (2 runs each) | 17.3 | 17.5 |
+| Muse Glimmer + DFlash-2, 4,046 tokens of context | 13.8 | 15.2 |
+| Muse Glimmer + DFlash-2, 14,721 tokens of context | 13.9 | 14.7 |
+| Mistral 7B, lookup, 4,046 tokens of context | 17.6 | 19.3 |
+| Qwen2.5-1.5B, lookup, the repeat prompt | 213.3 | 239.5 |
+| SmolLM2-1.7B | 204.2 | 214.9 |
+| LFM2-1.2B | 354.8 | 366.6 |
+| Llama-3.2-1B | 224.2 | 236.9 |
+| Llama-3.2-3B | 99.8 | 104.8 |
+| Qwen3-1.7B | 60.3 | 60.7 |
+
+With the small kernel Glimmer had generated 8.6 tokens/s at 14,721 tokens of context (11.2 batched in that run): 1.7x in all.
 
 ## Coding agent
 

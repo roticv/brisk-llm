@@ -41,3 +41,17 @@ glimmer-4k same
 ```
 
 14,721-token prompt (56 KB of the same file), one run each, Glimmer + DFlash-2, 200 tokens: small 8.6, batched 11.2 tokens/s, text identical, 159 of 294 guesses accepted in both.
+
+## attention_round against the batched kernel (BRISK_ATTN_NO_ROUND=1), one build
+
+```
+depth14 batched load 0.10 s | prompt 4046 tokens, 45.7 tokens/s | generation 200 tokens, 13.8 tokens/s | 51 drafted rounds + 0 plain, 151 of 357 guesses accepted | 10 threads, i8mm kernels
+depth14 round load 0.14 s | prompt 4046 tokens, 48.4 tokens/s | generation 200 tokens, 15.2 tokens/s | 51 drafted rounds + 0 plain, 151 of 357 guesses accepted | 10 threads, i8mm kernels
+depth14 same
+depth56 batched load 0.14 s | prompt 14721 tokens, 40.7 tokens/s | generation 200 tokens, 13.9 tokens/s | 42 drafted rounds + 0 plain, 159 of 294 guesses accepted | 10 threads, i8mm kernels
+depth56 round load 0.13 s | prompt 14721 tokens, 39.2 tokens/s | generation 200 tokens, 14.7 tokens/s | 42 drafted rounds + 0 plain, 159 of 294 guesses accepted | 10 threads, i8mm kernels
+depth56 same
+glimmer 300-token answer: batched 17.3, 17.3; round 17.5, 17.5; text same
+lookup, repeat prompt (one run each): LFM2 354.8 / 366.6, SmolLM2 204.2 / 214.9, Qwen3-1.7B 60.3 / 60.7, Qwen2.5-1.5B 213.3 / 239.5, Llama-3.2-3B 99.8 / 104.8, Llama-3.2-1B 224.2 / 236.9; Mistral 7B 4,046-token prompt 17.6 / 19.3; all text same
+profile, 14,721 tokens, per drafted round: attention_round 22.9 ms, gate/up 100.0, other projections 79.2, o 13.3, output 9.5, combine 2.5
+```
