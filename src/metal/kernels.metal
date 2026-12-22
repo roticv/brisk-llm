@@ -2783,38 +2783,46 @@ kernel void kv_widen_q8(device const KvQ8* k_cache [[buffer(0)]], device const K
     *(device half4*)(kv_row(v_out, row, p.head_dim) + d) = half4(kv_get4(kv_row(v_cache, row, p.head_dim), d));
 }
 
-// Attention for a drafted round (2 to 8 tokens) with heads of D = 64 or 128: one threadgroup
-// per (key/value head, split of p.chunk positions from p.base) holding all of the round's
-// queries of that head, row i token i / group and head i % group, one simdgroup per 8 rows,
-// so each key and value row is read once a round (the batched kernel reads it once a token,
-// the small one once a token and 8 heads). Per 32 positions the keys and values are staged
+// Attention for a drafted round (2 to 8 tokens) or a prompt, heads of D = 64 or 128: one
+// threadgroup per (block of p.block_tokens tokens, key/value head, split of p.chunk positions
+// from p.base) holding the block's queries of that head (at most 128 rows: row i token
+// i / group and head i % group), one simdgroup per 8 rows, so each key and value row is read
+// once a block (a drafted round is one block; the batched kernel reads a row once for 16
+// query rows, the small one once a token and 8 heads). Per 32 positions the keys and values are staged
 // in threadgroup memory; the scores and the weighted values are 8 x 8 products on the matrix
 // unit and the softmax runs online in registers (a row's elements of a fragment sit on the 4
-// lanes that differ in bits 0 and 3). Writes attention_combine's partials.
+// lanes that differ in bits 0 and 3). Writes attention_combine's partials, or with one split
+// the normalised result.
 template <uint D>
 kernel void attention_round(device const float* q [[buffer(0)]], device const half* k_cache [[buffer(1)]],
                             device const half* v_cache [[buffer(2)]], device float* partial [[buffer(3)]],
-                            constant AttentionParams& p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                            constant AttentionParams& p [[buffer(4)]], device float* result [[buffer(5)]],
+                            device half* result_half [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
                             uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
                             uint sg [[simdgroup_index_in_threadgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
     constexpr uint DB = D / 8;
     threadgroup half ks[32 * D];
     threadgroup half vs[32 * D];
     const uint group = p.head_count / p.kv_head_count;
-    const uint split = tg % p.splits, kv = tg / p.splits;
-    const uint rows = p.n * group;
+    const uint split = tg % p.splits, kv = (tg / p.splits) % p.kv_head_count;
+    const uint t0 = tg / (p.splits * p.kv_head_count) * p.block_tokens;
+    const uint tokens = min(p.block_tokens, p.n - t0);
+    const uint rows = tokens * group;
     const ushort qid = lane / 4;
     const ushort fm = (qid & 4) + ((lane / 2) % 4);
     const ushort fn = (qid & 2) * 2 + (lane % 2) * 2;
     // the lane's query row (fm of the simdgroup's 8), its token and head
     const uint row = sg * 8 + fm;
     const bool live = row < rows;
-    const uint t = live ? row / group : 0, h = kv * group + (live ? row % group : 0);
+    const uint t = t0 + (live ? row / group : 0), h = kv * group + (live ? row % group : 0);
     const uint own = p.position0 + t + 1;
     const uint visible = live ? max(own, p.span_end) : 0;
     const uint start = (p.window != 0 && own > p.window) ? own - p.window : 0;  // sliding window
-    const uint pos0 = p.base + split * p.chunk;
-    const uint pos_end = min(pos0 + p.chunk, max(p.position0 + p.n, p.span_end));
+    // the block's positions: from its first token's window start (8-aligned) to its last token
+    const uint first_own = p.position0 + t0 + 1;
+    const uint block_start = (p.window != 0 && first_own > p.window) ? (first_own - p.window) / 8 * 8 : 0;
+    const uint pos0 = max(p.base + split * p.chunk, block_start);
+    const uint pos_end = min(p.base + split * p.chunk + p.chunk, max(p.position0 + t0 + tokens, p.span_end));
     device const half* keys = k_cache + (ulong)kv * p.max_context * D;
     device const half* values = v_cache + (ulong)kv * p.max_context * D;
 
@@ -2889,6 +2897,21 @@ kernel void attention_round(device const float* q [[buffer(0)]], device const ha
         }
     }
     if (!live) {
+        return;
+    }
+    if (p.splits == 1) {
+        const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+        device float* res = result + ((ulong)t * p.head_count + h) * D;
+        device half* resh = result_half + ((ulong)t * p.head_count + h) * D;
+        _Pragma("clang loop unroll(full)") for (uint j = 0; j < DB; ++j) {
+            _Pragma("clang loop unroll(full)") for (uint e = 0; e < 2; ++e) {
+                const float v = o[j].thread_elements()[e] * inv;
+                res[8 * j + fn + e] = v;
+                if (p.write_half) {
+                    resh[8 * j + fn + e] = half(v);
+                }
+            }
+        }
         return;
     }
     const ulong slot = ((ulong)t * p.head_count + h) * p.splits + split;

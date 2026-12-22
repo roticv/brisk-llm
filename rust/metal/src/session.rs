@@ -3112,32 +3112,42 @@ impl Session {
         } else {
             0
         };
-        // A drafted round (2 to 8 tokens) with heads of 64 or 128 and at most 128 query
-        // rows a key/value head takes attention_round, which reads each key and value row
-        // once a round; with other heads of at most 128 the batched kernel, which reads it
-        // once a token, where the small kernel reads it once a token and 8 heads (lookup
-        // drafting on the M4 4-89% faster with the batched kernel, Muse Glimmer's drafted
-        // rounds 25-30% at 4,000-15,000 tokens). Not with wider heads (Gemma 3 and 4 slower,
-        // 3-9%), sparse attention (the small kernel walks each token's kept blocks) or
-        // --kv q8 (the other kernels would widen the layer's whole cache every round);
-        // BRISK_ATTN_SMALL keeps the small kernel and BRISK_ATTN_NO_ROUND the batched one,
-        // to compare.
+        // Heads of 64 or 128 take attention_round for a drafted round (2 to 8 tokens, at
+        // most 128 query rows a key/value head) or a prompt: it reads each key and value
+        // row once a block of 128 query rows, where the batched kernel reads it once for 16
+        // and the small one once a token and 8 heads (on the M4, Muse Glimmer's drafted
+        // rounds at 14,721 tokens of context 22.9 ms of attention against 268 with the small
+        // kernel; prompts of 4,046 tokens 3-37% faster than with the batched kernel). Other
+        // heads of at most 128 take the batched kernel for a drafted round. Not with wider
+        // heads (Gemma 3 and 4: slower with the batched kernel, 3-9%), sparse attention (the
+        // small kernel walks each token's kept blocks) or --kv q8 (the other kernels would
+        // widen the layer's whole cache). BRISK_ATTN_SMALL keeps the small kernel for a
+        // drafted round and BRISK_ATTN_NO_ROUND the batched one for both, to compare.
         let drafted = (2..=SMALL_BATCH).contains(&n)
             && head_dim <= 128
             && c.qsa_block == 0
             && self.k.kv_widen.is_none()
             && !env_set("BRISK_ATTN_SMALL");
-        let round = drafted
+        let query_group = c.head_count as usize / kv_head_count;
+        let round = n >= 2
             && matches!(head_dim, 64 | 128)
-            && n * (c.head_count as usize / kv_head_count) <= 128
-            && !env_set("BRISK_ATTN_NO_ROUND");
+            && c.qsa_block == 0
+            && self.k.kv_widen.is_none()
+            && !env_set("BRISK_ATTN_SMALL")
+            && !env_set("BRISK_ATTN_NO_ROUND")
+            && (n > SMALL_BATCH || n * query_group <= 128);
         let small = n <= SMALL_BATCH && !drafted;
+        // attention_round's tokens a threadgroup: 128 query rows (a drafted round is one block)
+        let round_tokens = (128 / query_group).clamp(1, n);
         let (mut splits, mut chunk) = (1u32, self.max_context.div_ceil(8) as u32 * 8);
         if round {
-            // Splits of at least 128 positions (the partials' room), enough of them for
-            // about 64 threadgroups.
+            // Splits of at least 128 positions, enough of them for about 64 threadgroups,
+            // as many as the partials have room for (one: the result written directly).
+            let blocks = n.div_ceil(round_tokens);
             let span = visible - base;
-            let per = span.div_ceil(64usize.div_ceil(kv_head_count)).div_ceil(32) * 32;
+            let room = (SMALL_BATCH * self.max_context.div_ceil(SMALL_CHUNK) / n).max(1);
+            let want = 64usize.div_ceil(blocks * kv_head_count).min(room);
+            let per = span.div_ceil(want).div_ceil(32) * 32;
             chunk = per.max(SMALL_CHUNK) as u32;
             splits = span.div_ceil(chunk as usize) as u32;
         }
@@ -3207,7 +3217,7 @@ impl Session {
             write_half: (self.tiled(n) && !bitnet) as u32,
             splits,
             chunk,
-            block_tokens: block_tokens_l as u32,
+            block_tokens: if round { round_tokens } else { block_tokens_l } as u32,
             window: window as u32,
             head_blocks: head_blocks as u32,
             heads: batched_heads as u32,
@@ -3230,8 +3240,10 @@ impl Session {
             p.set_at(s.v_cache.as_deref(), cache_layer, 2);
             p.set_b(s.partial.as_deref(), 3);
             p.bytes(&ap, 4);
-            let sgs = (n * (c.head_count as usize / kv_head_count)).div_ceil(8);
-            p.groups(kv_head_count * splits as usize, 32 * sgs);
+            p.set_b(s.attended.as_deref(), 5);
+            p.set_b(s.attended_h.as_deref().or(s.attended.as_deref()), 6);
+            let sgs = (round_tokens * query_group).div_ceil(8);
+            p.groups(n.div_ceil(round_tokens) * kv_head_count * splits as usize, 32 * sgs);
             p.checkpoint("attention_round");
         } else if small {
             p.pipeline(&self.k.attention_small_by_kind[kind]);
@@ -3319,7 +3331,7 @@ impl Session {
                 t0 += chunk_tokens;
             }
         }
-        if small || round {
+        if small || (round && splits > 1) {
             p.pipeline(&self.k.attention_combine);
             p.set_b(s.partial.as_deref(), 0);
             p.set_b(s.attended.as_deref(), 1);

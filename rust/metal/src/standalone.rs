@@ -648,7 +648,8 @@ pub fn mm8(
     })
 }
 
-/// For tests: a drafted round's attention on `attention_round` and `attention_combine`.
+/// For tests: a drafted round's or a prompt's attention on `attention_round` (blocks of
+/// 128 query rows) and `attention_combine`.
 /// `q` is [token][head][head_dim]; `k` and `v` are [kv head][row][head_dim] of `rows`
 /// rows (position p at row p % rows: a sliding layer's ring when `window` is set). The
 /// round's tokens are at positions `position0` .., their keys and values already in place;
@@ -702,7 +703,7 @@ pub fn attention_round(
             write_half: 0,
             splits: splits as u32,
             chunk: chunk as u32,
-            block_tokens: 0,
+            block_tokens: (128 / (heads / kv_heads)).clamp(1, n) as u32,
             window: window as u32,
             head_blocks: 0,
             heads: 0,
@@ -714,7 +715,8 @@ pub fn attention_round(
             base: base as u32,
             score_stride: 0,
         };
-        let sgs = (n * heads / kv_heads).div_ceil(8);
+        let tokens = p.block_tokens as usize;
+        let sgs = (tokens * heads / kv_heads).div_ceil(8);
         m.run(|enc| {
             enc.setComputePipelineState(&round);
             set(enc, &qb, 0);
@@ -722,7 +724,15 @@ pub fn attention_round(
             set(enc, &vb, 2);
             set(enc, &partial, 3);
             bytes(enc, &p, 4);
-            enc.dispatchThreadgroups_threadsPerThreadgroup(size(kv_heads * splits), size(32 * sgs));
+            set(enc, &out, 5);
+            set(enc, &out, 6);
+            enc.dispatchThreadgroups_threadsPerThreadgroup(
+                size(n.div_ceil(tokens) * kv_heads * splits),
+                size(32 * sgs),
+            );
+            if splits == 1 {
+                return; // the result written directly
+            }
             enc.setComputePipelineState(&combine);
             set(enc, &partial, 0);
             set(enc, &out, 1);

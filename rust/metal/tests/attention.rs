@@ -1,6 +1,6 @@
 //! Checks the drafted round's attention kernel (`attention_round` with
 //! `attention_combine`) against a float reference: causal, a sliding window over
-//! a ring of rows, a bidirectional block, heads of 64 and 128, several splits.
+//! a ring of rows, a bidirectional block, heads of 64 and 128, several splits, prompts in blocks.
 //! Skipped when there is no Metal device.
 #![cfg(target_os = "macos")]
 
@@ -88,5 +88,7 @@ fn attention_round_matches_the_reference() {
     ok &= check(8, 32, 2, 128, 3000, 2048, 0); // a sliding layer: the window over a ring
     ok &= check(8, 32, 8, 128, 500, 0, 508); // a DFlash block: every query sees the block
     ok &= check(2, 8, 8, 128, 40, 0, 0); // fewer positions than a split, 2 tokens
+    ok &= check(40, 32, 2, 128, 700, 0, 0); // a prompt: blocks of 8 tokens, one partial
+    ok &= check(24, 16, 4, 64, 2900, 2048, 0); // a prompt over a sliding window, blocks of 24
     assert!(ok);
 }
