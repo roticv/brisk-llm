@@ -3102,7 +3102,6 @@ impl Session {
         // the small kernel spreads each one's positions over splits of
         // SMALL_CHUNK that a second kernel merges. Batches use the tiled kernel.
         let visible = self.position + n;
-        let small = n <= SMALL_BATCH;
         // A sliding layer: no token of the batch sees a position before its first
         // token's window start (8-aligned), so the small kernel's splits start there.
         let window = if slides { c.sliding_window as usize } else { 0 };
@@ -3111,6 +3110,20 @@ impl Session {
         } else {
             0
         };
+        // A drafted round (2 to 8 tokens) with heads of at most 128 takes the batched
+        // kernel, which reads each key and value row once for all the round's tokens and
+        // query heads where the small kernel reads it once per token and block of 8 heads:
+        // lookup drafting on the M4 7-15% faster at short contexts, Muse Glimmer's drafted
+        // rounds 25-30% at 4,000-15,000 tokens. Not with wider heads (Gemma 3 and 4 slower,
+        // 3-9%), sparse attention (the small kernel walks each token's kept blocks) or
+        // --kv q8 (the batched kernel would widen the layer's whole cache every round);
+        // BRISK_ATTN_SMALL keeps the small kernel, to compare.
+        let small = n <= SMALL_BATCH
+            && (n == 1
+                || head_dim > 128
+                || c.qsa_block != 0
+                || self.k.kv_widen.is_some()
+                || env_set("BRISK_ATTN_SMALL"));
         let (mut splits, mut chunk) = (1u32, self.max_context.div_ceil(8) as u32 * 8);
         if small {
             splits = (visible - base).div_ceil(SMALL_CHUNK) as u32;
