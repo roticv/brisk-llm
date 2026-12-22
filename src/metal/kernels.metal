@@ -2783,6 +2783,129 @@ kernel void kv_widen_q8(device const KvQ8* k_cache [[buffer(0)]], device const K
     *(device half4*)(kv_row(v_out, row, p.head_dim) + d) = half4(kv_get4(kv_row(v_cache, row, p.head_dim), d));
 }
 
+// Attention for a drafted round (2 to 8 tokens) with heads of D = 64 or 128: one threadgroup
+// per (key/value head, split of p.chunk positions from p.base) holding all of the round's
+// queries of that head, row i token i / group and head i % group, one simdgroup per 8 rows,
+// so each key and value row is read once a round (the batched kernel reads it once a token,
+// the small one once a token and 8 heads). Per 32 positions the keys and values are staged
+// in threadgroup memory; the scores and the weighted values are 8 x 8 products on the matrix
+// unit and the softmax runs online in registers (a row's elements of a fragment sit on the 4
+// lanes that differ in bits 0 and 3). Writes attention_combine's partials.
+template <uint D>
+kernel void attention_round(device const float* q [[buffer(0)]], device const half* k_cache [[buffer(1)]],
+                            device const half* v_cache [[buffer(2)]], device float* partial [[buffer(3)]],
+                            constant AttentionParams& p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+    constexpr uint DB = D / 8;
+    threadgroup half ks[32 * D];
+    threadgroup half vs[32 * D];
+    const uint group = p.head_count / p.kv_head_count;
+    const uint split = tg % p.splits, kv = tg / p.splits;
+    const uint rows = p.n * group;
+    const ushort qid = lane / 4;
+    const ushort fm = (qid & 4) + ((lane / 2) % 4);
+    const ushort fn = (qid & 2) * 2 + (lane % 2) * 2;
+    // the lane's query row (fm of the simdgroup's 8), its token and head
+    const uint row = sg * 8 + fm;
+    const bool live = row < rows;
+    const uint t = live ? row / group : 0, h = kv * group + (live ? row % group : 0);
+    const uint own = p.position0 + t + 1;
+    const uint visible = live ? max(own, p.span_end) : 0;
+    const uint start = (p.window != 0 && own > p.window) ? own - p.window : 0;  // sliding window
+    const uint pos0 = p.base + split * p.chunk;
+    const uint pos_end = min(pos0 + p.chunk, max(p.position0 + p.n, p.span_end));
+    device const half* keys = k_cache + (ulong)kv * p.max_context * D;
+    device const half* values = v_cache + (ulong)kv * p.max_context * D;
+
+    simdgroup_half8x8 qf[DB];
+    device const float* qrow = q + ((ulong)t * p.head_count + h) * D;
+    _Pragma("clang loop unroll(full)") for (uint j = 0; j < DB; ++j) {
+        qf[j].thread_elements()[0] = live ? half(qrow[8 * j + fn]) : 0.0h;
+        qf[j].thread_elements()[1] = live ? half(qrow[8 * j + fn + 1]) : 0.0h;
+    }
+    simdgroup_float8x8 o[DB];
+    _Pragma("clang loop unroll(full)") for (uint j = 0; j < DB; ++j) { o[j] = simdgroup_float8x8(0.0f); }
+    float m = -INFINITY, l = 0.0f;  // the row's running maximum (scaled scores) and sum
+
+    for (uint b = pos0; b < pos_end; b += 32) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // the previous block's reads are done
+        for (uint i = tid; i < 32 * D / 8; i += 32 * sgs) {
+            const uint r = i / (D / 8), c = (i % (D / 8)) * 8;
+            const bool ok = b + r < pos_end;
+            const ulong slot = (ulong)kv_slot(ok ? b + r : b, p.max_context) * D + c;
+            *(threadgroup uint4*)(ks + r * D + c) = ok ? *(device const uint4*)(keys + slot) : uint4(0);
+            *(threadgroup uint4*)(vs + r * D + c) = ok ? *(device const uint4*)(values + slot) : uint4(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg * 8 >= rows) {
+            continue;
+        }
+        simdgroup_float8x8 sc[4];
+        _Pragma("clang loop unroll(full)") for (uint c = 0; c < 4; ++c) {
+            sc[c] = simdgroup_float8x8(0.0f);
+            _Pragma("clang loop unroll(full)") for (uint j = 0; j < DB; ++j) {
+                simdgroup_half8x8 kb;
+                simdgroup_load(kb, ks + c * 8 * D + 8 * j, D, ulong2(0, 0), true);  // [d][pos]
+                simdgroup_multiply_accumulate(sc[c], qf[j], kb, sc[c]);
+            }
+        }
+        // the lane's 8 scores: fragment c, element e is position b + 8c + fn + e
+        float sv[8];
+        float mx = -INFINITY;
+        _Pragma("clang loop unroll(full)") for (uint c = 0; c < 4; ++c) {
+            _Pragma("clang loop unroll(full)") for (uint e = 0; e < 2; ++e) {
+                const uint pos = b + 8 * c + fn + e;
+                const bool seen = pos < visible && pos >= start && pos < pos_end;
+                sv[2 * c + e] = seen ? sc[c].thread_elements()[e] * p.scale : -INFINITY;
+                mx = max(mx, sv[2 * c + e]);
+            }
+        }
+        mx = max(mx, simd_shuffle_xor(mx, 1));
+        mx = max(mx, simd_shuffle_xor(mx, 8));
+        const float mn = max(m, mx);
+        const float alpha = mn == -INFINITY ? 1.0f : exp(m - mn);
+        simdgroup_half8x8 pf[4];
+        float ps = 0.0f;
+        _Pragma("clang loop unroll(full)") for (uint c = 0; c < 4; ++c) {
+            _Pragma("clang loop unroll(full)") for (uint e = 0; e < 2; ++e) {
+                const float w = sv[2 * c + e] == -INFINITY ? 0.0f : exp(sv[2 * c + e] - mn);
+                ps += w;
+                pf[c].thread_elements()[e] = half(w);
+            }
+        }
+        ps += simd_shuffle_xor(ps, 1);
+        ps += simd_shuffle_xor(ps, 8);
+        l = l * alpha + ps;
+        m = mn;
+        _Pragma("clang loop unroll(full)") for (uint j = 0; j < DB; ++j) {
+            o[j].thread_elements()[0] *= alpha;
+            o[j].thread_elements()[1] *= alpha;
+            _Pragma("clang loop unroll(full)") for (uint c = 0; c < 4; ++c) {
+                simdgroup_half8x8 vb;
+                simdgroup_load(vb, vs + c * 8 * D + 8 * j, D);  // [pos][d]
+                simdgroup_multiply_accumulate(o[j], pf[c], vb, o[j]);
+            }
+        }
+    }
+    if (!live) {
+        return;
+    }
+    const ulong slot = ((ulong)t * p.head_count + h) * p.splits + split;
+    device float* out = partial + slot * (D + 2);
+    _Pragma("clang loop unroll(full)") for (uint j = 0; j < DB; ++j) {
+        out[8 * j + fn] = o[j].thread_elements()[0];
+        out[8 * j + fn + 1] = o[j].thread_elements()[1];
+    }
+    if (fn == 0) {
+        out[D] = m;
+        out[D + 1] = l;
+    }
+}
+
+template [[host_name("attention_round_64")]] [[kernel]] decltype(attention_round<64>) attention_round<64>;
+template [[host_name("attention_round_128")]] [[kernel]] decltype(attention_round<128>) attention_round<128>;
+
 // Merges the splits' partial softmax sums: one simdgroup per (token, head).
 kernel void attention_combine(device const float* partial [[buffer(0)]], device float* out [[buffer(1)]],
                               constant AttentionParams& p [[buffer(2)]], device half* out_half [[buffer(3)]],

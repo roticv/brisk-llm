@@ -21,8 +21,8 @@ mod vision;
 pub use audio::AudioEncoder;
 pub use session::Session;
 pub use standalone::{
-    gemv_cold_seconds, gemv_q4g_cold_seconds, gemv_tq2_0_seconds, grouped_seconds, matmul, matmul_q4_0_seconds,
-    matmul_q4g, matmul_seconds, mm8,
+    attention_round, gemv_cold_seconds, gemv_q4g_cold_seconds, gemv_tq2_0_seconds, grouped_seconds, matmul,
+    matmul_q4_0_seconds, matmul_q4g, matmul_seconds, mm8,
 };
 
 /// For tests and benchmarks: a Q4_K matrix (`rows` x `cols`, GGUF blocks) repacked

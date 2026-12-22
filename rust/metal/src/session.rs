@@ -375,6 +375,8 @@ struct Kernels {
     /// By head size class (a model with two head sizes, Gemma 4, gets two of each).
     attention_by_kind: [Retained<Pipeline>; 2],
     attention_small_by_kind: [Retained<Pipeline>; 2],
+    /// attention_round for heads of 64 and of 128.
+    attention_round: [Retained<Pipeline>; 2],
     /// --kv q8: widens a layer's q8_0 rows into halves for the batched kernel.
     kv_widen: Option<Retained<Pipeline>>,
     matmul: Retained<Pipeline>,
@@ -3110,21 +3112,35 @@ impl Session {
         } else {
             0
         };
-        // A drafted round (2 to 8 tokens) with heads of at most 128 takes the batched
-        // kernel, which reads each key and value row once for all the round's tokens and
-        // query heads where the small kernel reads it once per token and block of 8 heads:
-        // lookup drafting on the M4 7-15% faster at short contexts, Muse Glimmer's drafted
-        // rounds 25-30% at 4,000-15,000 tokens. Not with wider heads (Gemma 3 and 4 slower,
+        // A drafted round (2 to 8 tokens) with heads of 64 or 128 and at most 128 query
+        // rows a key/value head takes attention_round, which reads each key and value row
+        // once a round; with other heads of at most 128 the batched kernel, which reads it
+        // once a token, where the small kernel reads it once a token and 8 heads (lookup
+        // drafting on the M4 4-89% faster with the batched kernel, Muse Glimmer's drafted
+        // rounds 25-30% at 4,000-15,000 tokens). Not with wider heads (Gemma 3 and 4 slower,
         // 3-9%), sparse attention (the small kernel walks each token's kept blocks) or
-        // --kv q8 (the batched kernel would widen the layer's whole cache every round);
-        // BRISK_ATTN_SMALL keeps the small kernel, to compare.
-        let small = n <= SMALL_BATCH
-            && (n == 1
-                || head_dim > 128
-                || c.qsa_block != 0
-                || self.k.kv_widen.is_some()
-                || env_set("BRISK_ATTN_SMALL"));
+        // --kv q8 (the other kernels would widen the layer's whole cache every round);
+        // BRISK_ATTN_SMALL keeps the small kernel and BRISK_ATTN_NO_ROUND the batched one,
+        // to compare.
+        let drafted = (2..=SMALL_BATCH).contains(&n)
+            && head_dim <= 128
+            && c.qsa_block == 0
+            && self.k.kv_widen.is_none()
+            && !env_set("BRISK_ATTN_SMALL");
+        let round = drafted
+            && matches!(head_dim, 64 | 128)
+            && n * (c.head_count as usize / kv_head_count) <= 128
+            && !env_set("BRISK_ATTN_NO_ROUND");
+        let small = n <= SMALL_BATCH && !drafted;
         let (mut splits, mut chunk) = (1u32, self.max_context.div_ceil(8) as u32 * 8);
+        if round {
+            // Splits of at least 128 positions (the partials' room), enough of them for
+            // about 64 threadgroups.
+            let span = visible - base;
+            let per = span.div_ceil(64usize.div_ceil(kv_head_count)).div_ceil(32) * 32;
+            chunk = per.max(SMALL_CHUNK) as u32;
+            splits = span.div_ceil(chunk as usize) as u32;
+        }
         if small {
             splits = (visible - base).div_ceil(SMALL_CHUNK) as u32;
             chunk = SMALL_CHUNK as u32;
@@ -3207,7 +3223,17 @@ impl Session {
             base: base as u32,
             score_stride: self.score_stride as u32,
         };
-        if small {
+        if round {
+            p.pipeline(&self.k.attention_round[(head_dim == 128) as usize]);
+            p.set_b(s.q.as_deref(), 0);
+            p.set_at(s.k_cache.as_deref(), cache_layer, 1);
+            p.set_at(s.v_cache.as_deref(), cache_layer, 2);
+            p.set_b(s.partial.as_deref(), 3);
+            p.bytes(&ap, 4);
+            let sgs = (n * (c.head_count as usize / kv_head_count)).div_ceil(8);
+            p.groups(kv_head_count * splits as usize, 32 * sgs);
+            p.checkpoint("attention_round");
+        } else if small {
             p.pipeline(&self.k.attention_small_by_kind[kind]);
             p.set_b(s.q.as_deref(), 0);
             p.set_at(s.k_cache.as_deref(), cache_layer, 1);
@@ -3293,7 +3319,7 @@ impl Session {
                 t0 += chunk_tokens;
             }
         }
-        if small {
+        if small || round {
             p.pipeline(&self.k.attention_combine);
             p.set_b(s.partial.as_deref(), 0);
             p.set_b(s.attended.as_deref(), 1);
@@ -4980,6 +5006,7 @@ fn compile(device: &Device, mc: &ModelConfig, kv: KvType) -> Result<(Retained<Li
         sigmoid_mul,
         attention_by_kind: pair(attention),
         attention_small_by_kind: pair(attention_small),
+        attention_round: [pipeline("attention_round_64")?, pipeline("attention_round_128")?],
         kv_widen: if q8 { Some(pipeline("kv_widen_q8")?) } else { None },
         matmul,
         matmul_tq2,

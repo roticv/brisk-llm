@@ -647,3 +647,94 @@ pub fn mm8(
         Ok((result, secs / iterations.max(1) as f64))
     })
 }
+
+/// For tests: a drafted round's attention on `attention_round` and `attention_combine`.
+/// `q` is [token][head][head_dim]; `k` and `v` are [kv head][row][head_dim] of `rows`
+/// rows (position p at row p % rows: a sliding layer's ring when `window` is set). The
+/// round's tokens are at positions `position0` .., their keys and values already in place;
+/// `span_end` (0: causal) lets every query see the positions before it; `chunk` (a
+/// multiple of 32, at least 128) is the positions per split. Returns [token][head][head_dim].
+pub fn attention_round(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    n: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    position0: usize,
+    rows: usize,
+    window: usize,
+    span_end: usize,
+    chunk: usize,
+) -> Result<Vec<f32>> {
+    use crate::params::AttentionParams;
+    autoreleasepool(|_| {
+        let m = StandaloneMatmul::new()?;
+        let name = if head_dim == 64 {
+            "attention_round_64"
+        } else {
+            "attention_round_128"
+        };
+        let round = StandaloneMatmul::pipeline(&m.device, &m.library, name, "attention_round")?;
+        let combine = StandaloneMatmul::pipeline(&m.device, &m.library, "attention_combine", "attention_combine")?;
+        let halves = |x: &[f32]| x.iter().map(|&f| float_to_half(f)).collect::<Vec<u16>>();
+        let qb = buffer_of(&m.device, q)?;
+        let kb = buffer_of(&m.device, &halves(k))?;
+        let vb = buffer_of(&m.device, &halves(v))?;
+        let visible = (position0 + n).max(span_end);
+        let base = if window != 0 && position0 + 1 > window {
+            (position0 + 1 - window) / 8 * 8
+        } else {
+            0
+        };
+        let splits = (visible - base).div_ceil(chunk);
+        let partial = buffer(&m.device, n * heads * splits * (head_dim + 2) * 4)?;
+        let out = buffer(&m.device, n * heads * head_dim * 4)?;
+        let p = AttentionParams {
+            n: n as u32,
+            position0: position0 as u32,
+            head_count: heads as u32,
+            kv_head_count: kv_heads as u32,
+            head_dim: head_dim as u32,
+            max_context: rows as u32,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+            write_half: 0,
+            splits: splits as u32,
+            chunk: chunk as u32,
+            block_tokens: 0,
+            window: window as u32,
+            head_blocks: 0,
+            heads: 0,
+            qsa_blocks: 0,
+            qsa_block: 0,
+            mask_stride: 0,
+            span_end: span_end as u32,
+            listed: 0,
+            base: base as u32,
+            score_stride: 0,
+        };
+        let sgs = (n * heads / kv_heads).div_ceil(8);
+        m.run(|enc| {
+            enc.setComputePipelineState(&round);
+            set(enc, &qb, 0);
+            set(enc, &kb, 1);
+            set(enc, &vb, 2);
+            set(enc, &partial, 3);
+            bytes(enc, &p, 4);
+            enc.dispatchThreadgroups_threadsPerThreadgroup(size(kv_heads * splits), size(32 * sgs));
+            enc.setComputePipelineState(&combine);
+            set(enc, &partial, 0);
+            set(enc, &out, 1);
+            bytes(enc, &p, 2);
+            set(enc, &out, 3);
+            enc.dispatchThreadgroups_threadsPerThreadgroup(size((n * heads).div_ceil(4)), size(128));
+        })?;
+        let mut result = vec![0.0f32; n * heads * head_dim];
+        // SAFETY: out holds n * heads * head_dim floats.
+        unsafe {
+            std::ptr::copy_nonoverlapping(out.contents().as_ptr().cast::<f32>(), result.as_mut_ptr(), result.len())
+        };
+        Ok(result)
+    })
+}
