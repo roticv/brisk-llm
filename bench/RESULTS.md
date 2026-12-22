@@ -24,7 +24,7 @@ Latest figures against llama.cpp Metal; the date and section hold the conditions
 | Model | Measured | Prompt, brisk / llama.cpp | Generation, brisk / llama.cpp | With a drafter, brisk / llama.cpp |
 |---|---|---:|---:|---:|
 | Qwen4-35B-A3B Q4_K_M | 2026-12-16, 12-18 | ~320 / 343 (497 / 512 tokens) | 25.1 / 24.5; at depth 24,576: 22.6 / 22.8 | prediction head, code answer: 31.0 / 31.1 |
-| Muse Glimmer 1.5 30B INT4-Q4_K | 2026-12-19 to 12-21 | 49-53 / 49-50 (512 tokens) | 6.7 / 6.45 (Q4G) | DFlash-2: 15.6 / 12.8 (Q4G; Meta's engine: 15.4) |
+| Muse Glimmer 1.5 30B INT4-Q4_K | 2026-12-19 to 12-21 | 49-53 / 49-50 (512 tokens) | 6.7 / 6.45 (Q4G) | DFlash-2: 16.9 / 12.8 (Q4G, batched attention; Meta's engine: 15.4) |
 | Inkling 2 Mini NVFP4 | 2026-12-09, 12-16 | 184.9 / 146.5 (532 / 512 tokens) | 20.4 / 16.4; at depth ~4,000: 17.2 / 9.0 | |
 | Gemma 4 26B-A4B Q4_0 | 2026-12-17 | 356 / 394-402 | 33.0-33.8 / 35.6-35.8 | |
 
@@ -810,6 +810,27 @@ A drafted round's verification (2 to 8 tokens) of a dense model ran on the multi
 
 - The gains are largest where many guesses are taken (Qwen3's and SmolLM3's reasoning took few here). Before, drafting could cost more than it saved: Llama-3.2-3B drafted at 38.8 against its plain GPU generation of about 46 (the Phase 7 table).
 - One-token decoding and long prompts are unchanged; a prompt's last few tokens, when they form a batch of 2 to 8, now take the tiles too.
+
+### Drafted rounds' attention on the batched kernel (M4, 2026-12-21)
+
+At agent depths Muse Glimmer with its drafter generated well below its short-context speed (4.5-7.1 tokens/s in the 12-19 agent runs). At 14,721 tokens of context (brisk's own source and a coding question) a drafted round took about 475 ms of GPU time, 268 ms of it in `attention_small`, against about 240 ms a round in all at a short context. That kernel takes one threadgroup per (token, key/value head, block of 8 query heads, 128 positions), so in an 8-token round with Glimmer's 16 query heads per key/value head every key and value row is read 16 times. The batched kernel (the prompt's) reads each row once for all of the round's tokens and heads.
+
+Batches of 2 to 8 tokens now take the batched kernel when the heads are at most 128 wide, except with sparse attention (Qwen4: the small kernel walks each token's kept blocks) and `--kv q8` (the batched kernel would widen the layer's whole cache every round); `BRISK_ATTN_SMALL` keeps the small kernel, to compare. Gemma 3 and 4 (heads of 256 and 512) were slower with it, 3-9%, so they keep the small kernel.
+
+Alternating with `BRISK_ATTN_SMALL`, 2 runs each, the text byte-identical in every pair (raw: `bench/results/MacBook-Air-attention-2026-12-21.md`). Lookup drafting, 200 tokens of the Rust repeat prompt; Glimmer with DFlash-2:
+
+| | small kernel | batched |
+|---|---:|---:|
+| SmolLM2-1.7B Q4_K_M | 106.8-106.9 | 198.6-204.0 |
+| Llama-3.2-1B Q4_K_M | 174.1-188.3 | 221.0-226.4 |
+| LFM2-1.2B Q4_K_M | 286.2-299.0 | 344.4 |
+| Phi-4-mini Q4_K_M | 73.1 | 81.4-81.6 |
+| Qwen3-1.7B Q4_K_M | 56.2-57.9 | 59.2-59.3 |
+| Muse Glimmer, the 300-token code answer | 15.9-16.0 | 16.9 |
+| Muse Glimmer, 4,046 tokens of context, 200 tokens | 9.9-10.8 | 13.5-14.0 |
+| Muse Glimmer, 14,721 tokens of context (one run each) | 8.6 | 11.2 |
+
+Earlier runs of the same comparison: Mistral 7B 14.2 to 18.4 (4,046 tokens of context), Llama 3.2 3B 82.7-84.5 to 95.9-96.5 and Qwen2.5 1.5B 186-191 to 196-207 (the repeat prompt). Even batched, a round at 14,721 tokens costs about 425 ms against 240 at a short context: a small-batch kernel that reads each row once and scores with simdgroup matrices is the next step.
 
 ## Coding agent
 
